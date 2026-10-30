@@ -477,6 +477,29 @@ pub fn insert_receive(port: Receiver) -> Name {
     })
 }
 
+/// A failed send restores the receive right under its original name, taking
+/// back the send rights [`move_receive`] left there. A name reused meanwhile
+/// keeps its new right, and the receive right gets a fresh name.
+pub fn restore_receive(name: Name, port: Receiver) {
+    let port = Arc::new(port);
+    let restored = with(|space| {
+        let send_refs = match space.names.remove(&name) {
+            None => 0,
+            Some(Right::Send { address, refs, .. }) if address == port.address() => refs,
+            Some(other) => {
+                space.names.insert(name, other);
+                return false;
+            }
+        };
+        let port = Arc::clone(&port);
+        space.names.insert(name, Right::Receive { port, send_refs });
+        true
+    });
+    if !restored {
+        insert(Right::Receive { port, send_refs: 0 });
+    }
+}
+
 /// Drop one user reference to `name`, removing it when the last one goes.
 ///
 /// This is `mach_port_deallocate`'s whole behaviour and the tail of several
