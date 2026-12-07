@@ -1725,7 +1725,7 @@ mod tests {
             descriptor.extend_from_slice(&1u32.to_le_bytes());
             descriptor.extend_from_slice(&carried.to_le_bytes());
             descriptor.extend_from_slice(&0u32.to_le_bytes());
-            descriptor.extend_from_slice(&[0, 0, MOVE_RECEIVE as u8, DESCRIPTOR_PORT]);
+            descriptor.extend_from_slice(&[0, 0, MOVE_RECEIVE as u8, descriptor::PORT]);
             let mut sent = message(BITS_COMPLEX, service, MACH_PORT_NULL, 7, &descriptor);
             let result = unsafe {
                 mach_msg(
