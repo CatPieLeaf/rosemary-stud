@@ -20,8 +20,10 @@
 //! * [`signal`] - what the kernel hands a signal handler.
 //! * [`memory`] - copies of this process's memory that fail instead of faulting,
 //!   and anonymous shared-memory objects.
+//! * [`affinity`] - which CPUs this thread runs on.
 //! * [`ordering`] - whether this thread runs under x86's memory model in hardware.
 
+pub mod affinity;
 pub mod errno;
 pub mod fd;
 pub mod fs;

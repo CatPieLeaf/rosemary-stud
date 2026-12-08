@@ -1,5 +1,6 @@
 //! Linux: `/proc`, `/sys` and `SO_PEERCRED`.
 
+pub mod affinity;
 pub mod memory;
 pub mod signal;
 

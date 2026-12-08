@@ -5,7 +5,27 @@ pub mod signal;
 /// Reads are `mach_vm_read_overwrite` on this task: one call, where the pipe
 /// takes two a page. Writes still go through the pipe, since `mach_vm_write`
 /// wants page-aligned source buffers.
+pub mod affinity {
+    // This host does not say which cores are which.
+    #[derive(Clone, Copy)]
+    pub enum Unrestricted {}
+
+    impl Unrestricted {
+        pub fn apply(self) {
+            match self {}
+        }
+    }
+
+    pub fn prefer_performance(_on: bool) {}
+
+    pub fn unrestricted() -> Option<Unrestricted> {
+        None
+    }
+}
+
 pub mod memory {
+    pub fn forbid_huge_pages(_address: usize, _len: usize) {}
+
     pub use crate::memory::piped::write;
 
     pub use crate::memory::named::object;

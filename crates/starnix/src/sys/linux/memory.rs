@@ -149,3 +149,8 @@ pub fn dma_buf(object: &OwnedFd, len: u64) -> io::Result<OwnedFd> {
         fd => Ok(unsafe { OwnedFd::from_raw_fd(fd) }),
     }
 }
+
+pub fn forbid_huge_pages(address: usize, len: usize) {
+    // SAFETY: advice over the caller's own mapping; it reads and writes nothing.
+    unsafe { libc::madvise(address as *mut libc::c_void, len, libc::MADV_NOHUGEPAGE) };
+}

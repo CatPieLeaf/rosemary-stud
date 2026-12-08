@@ -809,6 +809,10 @@ pub unsafe extern "C" fn yield_np() -> i32 {
     unsafe { libc::sched_yield() }
 }
 
+#[static_init::dynamic]
+static PIN_PERFORMANCE_CORES: bool =
+    std::env::var_os("ROSEMARY_PIN_PERFORMANCE_CORES").is_some_and(|value| value != "0");
+
 /// `int pthread_set_qos_class_self_np(qos_class_t, int)`.
 ///
 /// A QoS class is one name for what Linux splits across a nice value, an I/O class and
@@ -834,6 +838,12 @@ pub unsafe extern "C" fn set_qos_class_self_np(class: u32, relative: i32) -> i32
     };
     if !(QOS_MIN_RELATIVE_PRIORITY..=0).contains(&relative) {
         return qos_einval();
+    }
+    if *PIN_PERFORMANCE_CORES {
+        starnix::affinity::prefer_performance(matches!(
+            class,
+            QOS_CLASS_USER_INITIATED | QOS_CLASS_USER_INTERACTIVE
+        ));
     }
     #[cfg(target_os = "linux")]
     if let Some(nice) = nice {
@@ -1093,6 +1103,7 @@ struct Start {
     arg: u64,
     qos_class: u32,
     qos_relative_priority: i32,
+    unrestricted: Option<starnix::affinity::Unrestricted>,
     registered: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -1123,6 +1134,9 @@ extern "C" fn run(context: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
         .registered
         .store(true, std::sync::atomic::Ordering::Release);
     let _darwin = crate::tls::DarwinThread::enter();
+    if let Some(cpus) = start.unrestricted {
+        cpus.apply();
+    }
     if start.qos_class != QOS_CLASS_UNSPECIFIED || start.qos_relative_priority != 0 {
         // SAFETY: values were validated by the attribute setter.
         unsafe { set_qos_class_self_np(start.qos_class, start.qos_relative_priority) };
@@ -1171,6 +1185,7 @@ pub unsafe extern "C" fn create(out: u64, attr: u64, start: u64, arg: u64) -> i3
         arg,
         qos_class: attributes.qos_class,
         qos_relative_priority: attributes.qos_relative_priority,
+        unrestricted: starnix::affinity::unrestricted(),
         registered: std::sync::Arc::clone(&registered),
     }));
     let mut thread = null_thread();

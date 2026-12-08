@@ -126,6 +126,8 @@ impl Gpu {
         let size = length.checked_next_multiple_of(host.alignment)?;
         let base =
             starnix::memory::anonymous(size as usize, libc::PROT_READ | libc::PROT_WRITE).ok()?;
+        // With transparent huge pages one written byte would commit 2 MiB.
+        starnix::memory::forbid_huge_pages(base, size as usize);
         Some(HostPages {
             base: base.as_ptr(),
             size,

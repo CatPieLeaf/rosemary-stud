@@ -136,6 +136,12 @@ pub fn anonymous(len: usize, prot: c_int) -> io::Result<NonNull<u8>> {
     }
 }
 
+/// Keep a mapping on small pages, so that touching one byte of it commits only
+/// that page. Only advice: a refusal costs memory and nothing else.
+pub fn forbid_huge_pages(start: NonNull<u8>, len: usize) {
+    sys::memory::forbid_huge_pages(start.as_ptr() as usize, len)
+}
+
 /// Fill the address space at or above `limit` that the kernel would pick for a
 /// new mapping with inaccessible reservations, so that from now on every
 /// mapping placed at no fixed address lands below `limit`.
