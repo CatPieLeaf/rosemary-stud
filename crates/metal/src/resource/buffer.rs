@@ -88,7 +88,7 @@ static MODIFIED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// Mark `start..end` of a managed buffer as written by the CPU.
 fn mark_modified(receiver: Id, start: u64, end: u64) {
     // SAFETY: a buffer of this crate's.
-    let body = unsafe { object::body::<Buffer>(receiver) };
+    let body = unsafe { object::body_ref::<Buffer>(receiver) };
     let Some(mirror) = &body.mirror else {
         return;
     };
@@ -257,8 +257,8 @@ impl Buffer {
             .map(|mirror| (mirror.buffer.buffer, self.inner.length))
     }
 
-    /// A managed buffer's device copy and its stale range, which is cleared:
-    /// the caller carries it over.
+    /// A managed buffer's device copy and its stale ranges, which are
+    /// cleared: the caller carries them over.
     pub(crate) fn take_stale(&self) -> Option<(vk::Buffer, StaleRanges)> {
         let mirror = self.mirror.as_ref()?;
         let stale = std::mem::take(&mut *mirror.stale.lock().unwrap_or_else(|e| e.into_inner()));

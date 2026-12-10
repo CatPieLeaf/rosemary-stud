@@ -126,7 +126,10 @@ pub(super) unsafe extern "C" fn set_visibility_result_mode(
     offset: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    unsafe { EncoderHandle::of(receiver) }.call(move |encoder| set_mode(encoder, mode, offset));
+}
+
+fn set_mode(encoder: &mut Encoder, mode: u64, offset: u64) {
     if encoder.kind != Kind::Render || !encoder.in_render_pass {
         return;
     }

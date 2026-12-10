@@ -2,12 +2,28 @@ use super::*;
 
 pub(super) unsafe extern "C" fn dispatch_threadgroups(
     receiver: Id,
-    sel: Sel,
+    _sel: Sel,
     groups: MtlSize,
     per_group: MtlSize,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    unsafe { EncoderHandle::of(receiver) }
+        .call(move |encoder| dispatch(encoder, groups, per_group, false));
+}
+
+/// `-dispatchThreads:threadsPerThreadgroup:`, whose grid counts threads.
+pub(super) unsafe extern "C" fn dispatch_threads(
+    receiver: Id,
+    _sel: Sel,
+    threads: MtlSize,
+    per_group: MtlSize,
+) {
+    // SAFETY: an encoder of this crate's.
+    unsafe { EncoderHandle::of(receiver) }
+        .call(move |encoder| dispatch(encoder, threads, per_group, true));
+}
+
+fn dispatch(encoder: &mut Encoder, groups: MtlSize, per_group: MtlSize, threads: bool) {
     if encoder.kind != Kind::Compute || encoder.compute_pipeline.is_null() {
         return;
     }
@@ -36,9 +52,6 @@ pub(super) unsafe extern "C" fn dispatch_threadgroups(
     };
     // `-dispatchThreads:` counts threads; `-dispatchThreadgroups:` counts
     // groups. Metal rounds the thread form up to whole threadgroups.
-    // SAFETY: a selector the runtime owns.
-    let threads = unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes()
-        == b"dispatchThreads:threadsPerThreadgroup:";
     let counts = if threads {
         [
             (groups.width.div_ceil(per_group.width.max(1))) as u32,
@@ -91,10 +104,11 @@ pub(super) unsafe extern "C" fn dispatch_threadgroups(
 /// inside a Vulkan render pass, where this runtime records none.
 pub(super) unsafe extern "C" fn memory_barrier(receiver: Id, _sel: Sel) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    if encoder.kind == Kind::Compute && encoder.ordered.get() == Ordered::Not {
-        encoder.ordered.set(Ordered::DispatchesOwed);
-    }
+    unsafe { EncoderHandle::of(receiver) }.call(|encoder| {
+        if encoder.kind == Kind::Compute && encoder.ordered.get() == Ordered::Not {
+            encoder.ordered.set(Ordered::DispatchesOwed);
+        }
+    });
 }
 
 impl Encoder {

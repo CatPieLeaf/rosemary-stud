@@ -766,6 +766,10 @@ unsafe extern "C" fn drawable_layer(receiver: Id, _sel: Sel) -> Id {
 
 unsafe extern "C" fn drawable_present(receiver: Id, _sel: Sel) {
     if submit(receiver) {
+        // SAFETY: a drawable of this crate's.
+        let gpu = unsafe { object::body_ref::<Drawable>(receiver) }.gpu;
+        // What renders it was committed, and is on the queue once recorded.
+        gpu.recorder.wait_for_commits();
         enqueue(objc::arc::retain(receiver));
     }
 }
