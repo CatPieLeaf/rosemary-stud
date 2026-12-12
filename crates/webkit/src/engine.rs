@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 
 use objc::object::Id;
@@ -150,8 +150,130 @@ fn pump() {
         item();
     }
     crate::web_view::tick(engine);
+    watch_glib(engine.api);
     restore_guest_gl();
     objc::arc::pool_pop(pool);
+}
+
+/// WebKit's side in this process (its web process's messages, network replies, the web view
+/// compositor's frame callbacks) runs on GLib's default context, which only turns when the
+/// client pumps its events. An idle client sleeps a slice between pumps, and every web frame
+/// crosses the context twice, so each waited for those slices. What the context waits on is
+/// handed to a watcher thread, which wakes the client's run loop as soon as any of it is ready.
+fn watch_glib(api: &wpe::Api) {
+    let context = unsafe { (api.g_main_context_default)() };
+    if context.is_null() || unsafe { (api.g_main_context_acquire)(context) } == 0 {
+        return;
+    }
+    let mut priority: c_int = 0;
+    let ready = unsafe { (api.g_main_context_prepare)(context, &mut priority) } != 0;
+    let mut timeout: c_int = -1;
+    let empty = libc::pollfd { fd: -1, events: 0, revents: 0 };
+    let mut fds = vec![empty; 16];
+    loop {
+        let wanted = unsafe {
+            (api.g_main_context_query)(context, priority, &mut timeout, fds.as_mut_ptr(), fds.len() as c_int)
+        };
+        let wanted = usize::try_from(wanted).unwrap_or(0);
+        if wanted <= fds.len() {
+            fds.truncate(wanted);
+            break;
+        }
+        fds.resize(wanted, empty);
+    }
+    unsafe { (api.g_main_context_release)(context) };
+    glib_watcher::watch(fds, if ready { 0 } else { timeout });
+}
+
+#[cfg(target_os = "linux")]
+mod glib_watcher {
+    use std::ffi::c_int;
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    struct Watch {
+        fds: Vec<libc::pollfd>,
+        timeout: c_int,
+        generation: u64,
+    }
+
+    struct Watcher {
+        watch: Mutex<Watch>,
+        changed: Condvar,
+        /// Written when a newer set replaces the one being polled.
+        interrupt: c_int,
+    }
+
+    fn watcher() -> Option<&'static Watcher> {
+        static WATCHER: OnceLock<Option<Watcher>> = OnceLock::new();
+        WATCHER
+            .get_or_init(|| {
+                let interrupt = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+                if interrupt < 0 {
+                    return None;
+                }
+                let spawned = std::thread::Builder::new()
+                    .name("rosemary-glib-watch".into())
+                    .spawn(run);
+                spawned.is_ok().then_some(Watcher {
+                    watch: Mutex::new(Watch { fds: Vec::new(), timeout: -1, generation: 0 }),
+                    changed: Condvar::new(),
+                    interrupt,
+                })
+            })
+            .as_ref()
+    }
+
+    pub(super) fn watch(fds: Vec<libc::pollfd>, timeout: c_int) {
+        let Some(watcher) = watcher() else {
+            return;
+        };
+        {
+            let mut watch = watcher.watch.lock().unwrap_or_else(|e| e.into_inner());
+            watch.fds = fds;
+            watch.timeout = timeout;
+            watch.generation += 1;
+        }
+        watcher.changed.notify_one();
+        let one: u64 = 1;
+        unsafe { libc::write(watcher.interrupt, (&one as *const u64).cast(), 8) };
+    }
+
+    fn run() {
+        let watcher = loop {
+            if let Some(watcher) = watcher() {
+                break watcher;
+            }
+            std::thread::yield_now();
+        };
+        let mut seen = 0;
+        loop {
+            let (mut fds, timeout, generation) = {
+                let mut watch = watcher.watch.lock().unwrap_or_else(|e| e.into_inner());
+                while watch.generation == seen {
+                    watch = watcher.changed.wait(watch).unwrap_or_else(|e| e.into_inner());
+                }
+                (watch.fds.clone(), watch.timeout, watch.generation)
+            };
+            fds.push(libc::pollfd { fd: watcher.interrupt, events: libc::POLLIN, revents: 0 });
+            let polled = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+            let interrupted = fds.last().is_some_and(|fd| fd.revents & libc::POLLIN != 0);
+            if interrupted {
+                let mut drained: u64 = 0;
+                unsafe { libc::read(watcher.interrupt, (&mut drained as *mut u64).cast(), 8) };
+            }
+            let ready = fds[..fds.len() - 1].iter().any(|fd| fd.revents != 0);
+            if ready || (polled == 0 && !interrupted) {
+                // Woken once per set; the pump that follows hands over the next.
+                seen = generation;
+                super::wake();
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod glib_watcher {
+    pub(super) fn watch(_fds: Vec<libc::pollfd>, _timeout: std::ffi::c_int) {}
 }
 
 /// WPE binds EGL directly, bypassing SDL's TLS. Unbind before restoring the

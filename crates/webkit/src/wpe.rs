@@ -72,6 +72,11 @@ macro_rules! api {
 
 api! {
     g_main_context_iteration: fn(Ptr, c_int) -> c_int;
+    g_main_context_default: fn() -> Ptr;
+    g_main_context_acquire: fn(Ptr) -> c_int;
+    g_main_context_release: fn(Ptr);
+    g_main_context_prepare: fn(Ptr, *mut c_int) -> c_int;
+    g_main_context_query: fn(Ptr, c_int, *mut c_int, *mut libc::pollfd, c_int) -> c_int;
     g_object_unref: fn(Ptr);
     g_object_ref: fn(Ptr) -> Ptr;
     g_signal_connect_data: fn(Ptr, *const c_char, Ptr, Ptr, Ptr, c_int) -> u64;
