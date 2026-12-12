@@ -160,13 +160,19 @@ fn pump() {
 /// client pumps its events. An idle client sleeps a slice between pumps, and every web frame
 /// crosses the context twice, so each waited for those slices. What the context waits on is
 /// handed to a watcher thread, which wakes the client's run loop as soon as any of it is ready.
+///
+/// Only `g_main_context_query`, never `g_main_context_prepare`: a source's prepare can start
+/// something its check has to finish (WPE's Wayland source registers as a reader of its display,
+/// and libwayland then waits for that reader before anyone else may read), and a prepare with no
+/// check after it left the next roundtrip waiting forever. The query reports the descriptors and
+/// the timeout the last iteration's own prepare worked out, and arms GLib's wakeup descriptor for
+/// work added from other threads.
 fn watch_glib(api: &wpe::Api) {
     let context = unsafe { (api.g_main_context_default)() };
     if context.is_null() || unsafe { (api.g_main_context_acquire)(context) } == 0 {
         return;
     }
-    let mut priority: c_int = 0;
-    let ready = unsafe { (api.g_main_context_prepare)(context, &mut priority) } != 0;
+    let priority = c_int::MAX;
     let mut timeout: c_int = -1;
     let empty = libc::pollfd { fd: -1, events: 0, revents: 0 };
     let mut fds = vec![empty; 16];
@@ -182,7 +188,7 @@ fn watch_glib(api: &wpe::Api) {
         fds.resize(wanted, empty);
     }
     unsafe { (api.g_main_context_release)(context) };
-    glib_watcher::watch(fds, if ready { 0 } else { timeout });
+    glib_watcher::watch(fds, timeout);
 }
 
 #[cfg(target_os = "linux")]
