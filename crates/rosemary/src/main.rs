@@ -598,7 +598,13 @@ fn claim_application(
                 false => Launch::Open,
             },
         ),
-        false => (rosemary::bundle::enclosing(executable)?, Launch::Direct),
+        // Only the bundle's own executable is the application: a helper beside
+        // it, such as a crash handler, is not another instance of it.
+        false => {
+            let bundle = rosemary::bundle::enclosing(executable)?;
+            let main = foundation::bundle::Layout::at(&bundle)?.executable;
+            (main.file_name() == executable.file_name()).then_some((bundle, Launch::Direct))?
+        }
     };
     server_cli::configure();
     let urls: Vec<String> = args
