@@ -2839,7 +2839,6 @@ pub(crate) fn live_metal_occlusion(
     scene
         .iter()
         .enumerate()
-        .filter(|(_, layer)| layer.layer & NATIVE_SOURCE_BIT == 0)
         .map(|(index, layer)| {
             let metal = Rect {
                 x: i64::from(layer.frame.x),
@@ -2847,10 +2846,14 @@ pub(crate) fn live_metal_occlusion(
                 width: i64::from(layer.frame.width),
                 height: i64::from(layer.frame.height),
             };
+            // A native layer is only covered by the titlebar drawn over content,
+            // as on macOS, where it sits above the window's views.
+            let native_source = layer.layer & NATIVE_SOURCE_BIT != 0;
             let mut covered: Vec<Rect> = scene[index + 1..]
                 .iter()
                 .filter(|native| {
-                    native.layer & NATIVE_SOURCE_BIT != 0
+                    !native_source
+                        && native.layer & NATIVE_SOURCE_BIT != 0
                         && opaque.contains(&native.native_owner)
                         && native.opacity >= 1.0
                         // Rounded clips are not fully covered by any rectangle.
