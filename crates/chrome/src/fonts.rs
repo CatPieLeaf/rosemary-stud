@@ -136,21 +136,6 @@ fn face_from_pattern(pattern: &FcPattern, path: &str, index: usize) -> Option<Fa
 }
 
 /// Everything a family lookup considers, application fonts first.
-/// Builds the system font list and loads the regular UI font with its
-/// fallbacks on a thread of its own, so the first text an application draws
-/// does not stop its main thread while every installed font is scanned and the
-/// large fallback files are read. A caller that needs either sooner waits for
-/// the same work.
-pub fn prewarm() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("font-cache".into()).spawn(|| {
-            system_faces();
-            let _ = crate::text::Font::system(400);
-        });
-    });
-}
-
 pub fn all_faces() -> Vec<FaceInfo> {
     let mut faces = REGISTERED.lock().unwrap_or_else(|e| e.into_inner()).clone();
     faces.extend(system_faces().iter().cloned());

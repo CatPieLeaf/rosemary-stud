@@ -110,7 +110,6 @@ unsafe extern "C" fn shared_application(class: Id, _sel: Sel) -> Id {
         publish(initialized);
     }
     register_application_fonts();
-    crate::fonts::prewarm();
     shared()
 }
 
