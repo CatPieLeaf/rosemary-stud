@@ -3995,12 +3995,19 @@ unsafe extern "C" fn make_first_responder(receiver: Id, _sel: Sel, responder: Id
 /// SDL leaves it disabled by default. Key events still arrive in that state,
 /// which made text appear to work at the engine layer while every committed
 /// character and IME composition was silently absent from the text client.
+///
+/// Only a responder that interpreted its last key as text turns it on: a game
+/// bounces focus off and back to its text client on every click, and starting
+/// text input then made some compositors hand the next key over as a press and
+/// release at once, losing a key the player was still holding.
+/// [`follow_key_interpretation`] turns it on once the client takes typing.
 fn update_text_input(receiver: Id) {
     let Some(host) = text_input_host(receiver) else {
         return;
     };
     let window = window_of(receiver);
-    match crate::text::is_input_client(window.first_responder) {
+    let responder = window.first_responder;
+    match crate::text::is_input_client(responder) && crate::text::accepts_host_text(responder) {
         true => {
             set_text_input_area(window, host);
             sdl3::video::start_text_input(host);
