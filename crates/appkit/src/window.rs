@@ -2637,6 +2637,10 @@ thread_local! {
     /// Sizes asked of SDL windows since the run loop last turned, the latest
     /// for each.
     static SIZES: std::cell::RefCell<Vec<(usize, i32, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// For each window resized here, the size it had before and the size it
+    /// was given, until the window system reports some third size.
+    static REPLACED: std::cell::RefCell<Vec<(usize, (i32, i32), (i32, i32))>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Ask for `window` to be `width` by `height` once this turn of the run loop
@@ -2661,8 +2665,54 @@ pub(crate) fn apply_requested_sizes() {
         if window_for(window).is_null() || sdl3::video::window_size(window) == Some((width, height)) {
             continue;
         }
+        let was = sdl3::video::window_size(window);
         sdl3::video::set_window_size(window, width, height);
+        // Only a size the window took has an answer that can come late; one the
+        // window system held it back from is the size it keeps.
+        REPLACED.with(|replaced| {
+            let mut replaced = replaced.borrow_mut();
+            replaced.retain(|(other, _, _)| {
+                *other != window as usize && !window_for(*other as sdl3::Window).is_null()
+            });
+            if let Some(was) = was
+                && sdl3::video::window_size(window) == Some((width, height))
+            {
+                replaced.push((window as usize, was, (width, height)));
+            }
+        });
     }
+}
+
+/// Whether `window` reported as `width` by `height` is the window system
+/// answering a size since replaced here, and if so, ask for the newer one again.
+/// A dialog laid out in two turns - Qt sets it one pixel tall and then back -
+/// asks for both sizes, and the answer to the first can come after the second
+/// was sent: taken as the window's size, it left the dialog one pixel tall.
+pub(crate) fn resize_is_stale(window: sdl3::Window, width: i32, height: i32) -> bool {
+    let newer = REPLACED.with(|replaced| {
+        let mut replaced = replaced.borrow_mut();
+        let at = replaced
+            .iter()
+            .position(|(other, _, _)| *other == window as usize)?;
+        let (_, was, asked) = replaced[at];
+        if (width, height) == asked {
+            return None;
+        }
+        if (width, height) != was || is_fullscreen(window) {
+            replaced.remove(at);
+            return None;
+        }
+        Some(asked)
+    });
+    let Some((asked_width, asked_height)) = newer else {
+        return false;
+    };
+    trace!(
+        "{window:p} reported {width}x{height}, a size since replaced; asking for \
+         {asked_width}x{asked_height} again"
+    );
+    sdl3::video::set_window_size(window, asked_width, asked_height);
+    true
 }
 
 unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, rect: NSRect) {

@@ -512,6 +512,9 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             width,
             height,
         } => {
+            if window::resize_is_stale(sdl3::video::window_from_id(window), width, height) {
+                return;
+            }
             sdl3::video::invalidate_presentation_window(window, &window::sdl_windows());
             // The content view follows the window, as it does on
             // `-setContentView:` and for the same reason: a view that kept its
