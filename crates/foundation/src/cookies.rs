@@ -416,21 +416,41 @@ unsafe extern "C" fn cookies_with_response_header_fields(
             continue;
         }
         // SAFETY: an `NSString`.
-        let header = unsafe { text(value as Id) };
-        let parsed = parse_set_cookie(&header, &host);
-        trace(format_args!(
-            "+cookiesWithResponseHeaderFields: {host}: {} -> {}",
-            attributes(&header),
-            match &parsed {
-                Some(cookie) => format!("{}@{} {}", cookie.name, cookie.domain, life(cookie)),
-                None => "nothing".to_string(),
+        let joined = unsafe { text(value as Id) };
+        for header in split_set_cookie(&joined) {
+            let parsed = parse_set_cookie(header, &host);
+            trace(format_args!(
+                "+cookiesWithResponseHeaderFields: {host}: {} -> {}",
+                attributes(&header),
+                match &parsed {
+                    Some(cookie) => format!("{}@{} {}", cookie.name, cookie.domain, life(cookie)),
+                    None => "nothing".to_string(),
+                }
+            ));
+            if let Some(cookie) = parsed {
+                made.push(make_cookie(cookie) as CFTypeRef);
             }
-        ));
-        if let Some(cookie) = parsed {
-            made.push(make_cookie(cookie) as CFTypeRef);
         }
     }
     objc::arc::autorelease(owning_array(&made))
+}
+
+/// The cookies in a `Set-Cookie` value that joined several with ", ". A comma
+/// also sits inside an `Expires` date, so a piece starts a cookie only where
+/// its first part is a `name=value` pair.
+fn split_set_cookie(joined: &str) -> Vec<&str> {
+    let mut cookies = Vec::new();
+    let mut start = 0;
+    for (comma, _) in joined.match_indices(',') {
+        let next = &joined[comma + 1..];
+        let first = next.split(';').next().unwrap_or_default();
+        if first.contains('=') {
+            cookies.push(joined[start..comma].trim());
+            start = comma + 1;
+        }
+    }
+    cookies.push(joined[start..].trim());
+    cookies
 }
 
 fn parse_set_cookie(header: &str, host: &str) -> Option<Cookie> {
@@ -891,6 +911,18 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splits_joined_set_cookie_values_but_not_dates() {
+        assert_eq!(
+            split_set_cookie("a=1; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Path=/, b=2; Secure"),
+            [
+                "a=1; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Path=/",
+                "b=2; Secure"
+            ]
+        );
+        assert_eq!(split_set_cookie("a=1"), ["a=1"]);
+    }
 
     #[test]
     fn each_app_keeps_its_own_jar() {

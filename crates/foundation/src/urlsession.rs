@@ -389,7 +389,7 @@ unsafe extern "C" fn all_header_fields(receiver: Id, _sel: Sel) -> Id {
 }
 
 fn headers_dictionary(headers: &[(String, String)]) -> Id {
-    let pairs: Vec<(CFTypeRef, CFTypeRef)> = headers
+    let pairs: Vec<(CFTypeRef, CFTypeRef)> = merged_headers(headers)
         .iter()
         .map(|(name, value)| {
             (
@@ -412,6 +412,25 @@ fn headers_dictionary(headers: &[(String, String)]) -> Id {
         }
         corefoundation::api::CFAutorelease(dictionary) as Id
     }
+}
+
+/// A field repeated in a message, such as `Set-Cookie`, is one entry whose
+/// values are joined by ", ", under the name it first arrived with.
+fn merged_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    let mut merged: Vec<(String, String)> = Vec::new();
+    for (name, value) in headers {
+        match merged
+            .iter_mut()
+            .find(|(seen, _)| seen.eq_ignore_ascii_case(name))
+        {
+            Some((_, values)) => {
+                values.push_str(", ");
+                values.push_str(value);
+            }
+            None => merged.push((name.clone(), value.clone())),
+        }
+    }
+    merged
 }
 
 unsafe extern "C" fn response_url(receiver: Id, _sel: Sel) -> Id {
