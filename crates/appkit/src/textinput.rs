@@ -36,6 +36,8 @@ pub const TYPE_KEYBOARD_LAYOUT: &str = "TISTypeKeyboardLayout";
 
 /// The identifier and name of the one source, which a guest displays and files
 /// preferences under.
+// FIXME (ACCURACY): the ID and name stay US while the layout data is the host's
+// (`crate::uchr::layout`); SDL does not name the host layout.
 pub(crate) const SOURCE_ID: &str = "com.apple.keylayout.US";
 const SOURCE_NAME: &str = "U.S.";
 const SOURCE_BUNDLE_ID: &str = "com.apple.CarbonComponents";
@@ -88,8 +90,8 @@ pub unsafe extern "C" fn TISCopyInputMethodKeyboardLayoutOverride() -> CFTypeRef
 /// `TISCopyCurrentKeyboardLayoutInputSource`, and the two ASCII-capable
 /// spellings beside it.
 ///
-/// One source, and it is a US keyboard layout: the current input source, the
-/// current layout and the ASCII-capable fallback cannot disagree here.
+/// One source, typing the host's layout: the current input source, the current
+/// layout and the ASCII-capable fallback cannot disagree here.
 pub unsafe extern "C" fn TISCopyCurrentKeyboardLayoutInputSource() -> CFTypeRef {
     retained(current_source())
 }
@@ -266,9 +268,14 @@ fn language_list() -> CFTypeRef {
 /// One object for the process, because the caller is handed it rather than a
 /// copy and may hold the byte pointer for as long as it runs.
 fn layout_data() -> CFTypeRef {
-    static DATA: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    shared(&DATA, || {
-        corefoundation::collections::new_data(crate::uchr::layout().to_vec())
+    static HOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static US: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let (slot, layout) = match crate::uchr::host_layout() {
+        Some(layout) => (&HOST, layout),
+        None => (&US, crate::uchr::us_layout()),
+    };
+    shared(slot, || {
+        corefoundation::collections::new_data(layout.to_vec())
     })
 }
 

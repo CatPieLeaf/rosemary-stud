@@ -94,7 +94,7 @@ const TERMINATORS: [char; 5] = ['\u{00B4}', '\u{0060}', '\u{02C6}', '\u{02DC}', 
 /// type something. The option columns are US ANSI's, which is where the layout
 /// stops being a rearrangement of ASCII and has to be transcribed.
 #[rustfmt::skip]
-static PRINTABLE: &[(u16, char, char, Opt, char)] = &[
+static PRINTABLE: &[Row] = &[
     (vk::ANSI_A, 'a', 'A', Ch('å'), 'Å'),
     (vk::ANSI_B, 'b', 'B', Ch('∫'), 'ı'),
     (vk::ANSI_C, 'c', 'C', Ch('ç'), 'Ç'),
@@ -320,12 +320,12 @@ fn state_of(table: Table) -> (bool, bool, bool) {
 }
 
 /// One table's 128 entries.
-fn build_table(table: Table) -> Vec<Cell> {
+fn build_table(table: Table, rows: &[Row]) -> Vec<Cell> {
     let (shift_on, caps_on, option_on) = state_of(table);
     let mut cells = vec![Cell::None; TABLE_SIZE];
-    for (key, plain, shift, option, shift_option) in PRINTABLE {
+    for (key, plain, shift, option, shift_option) in rows {
         // Caps lock shifts the keys that type a letter and no others.
-        let shifted = shift_on != (caps_on && plain.is_ascii_alphabetic());
+        let shifted = shift_on != (caps_on && plain.is_alphabetic());
         let out = match (table, option_on, shifted) {
             (Table::Control, ..) => match CONTROL.iter().find(|(k, _)| k == key) {
                 Some((_, c)) => Cell::Char(*c),
@@ -428,13 +428,73 @@ impl Blob {
 /// byte order of the process that reads it and every architecture this runtime
 /// serves is little-endian. It is not the big-endian resource fork of the same
 /// name.
+/// The host keyboard's layout, so a guest translating key codes (Qt's shortcut
+/// mapper among them) gets AZERTY's or ABNT's characters rather than US ones.
+///
+/// Built once SDL answers for the keymap; before that, the US layout stands in
+/// uncached.
+// ponytail: built once, so a layout switched mid-session is not seen; rebuild on
+// SDL's keymap-changed event and post the input-source notification if needed.
 pub fn layout() -> &'static [u8] {
-    static LAYOUT: OnceLock<Vec<u8>> = OnceLock::new();
-    LAYOUT.get_or_init(build)
+    host_layout().unwrap_or_else(us_layout)
 }
 
-fn build() -> Vec<u8> {
-    let tables: Vec<Vec<Cell>> = TABLES.iter().map(|t| build_table(*t)).collect();
+/// The host's layout, once SDL can say what it is.
+pub fn host_layout() -> Option<&'static [u8]> {
+    static LAYOUT: OnceLock<Vec<u8>> = OnceLock::new();
+    if let Some(layout) = LAYOUT.get() {
+        return Some(layout);
+    }
+    let rows = host_rows()?;
+    Some(LAYOUT.get_or_init(|| build(&rows)))
+}
+
+pub fn us_layout() -> &'static [u8] {
+    static US: OnceLock<Vec<u8>> = OnceLock::new();
+    US.get_or_init(|| build(PRINTABLE))
+}
+
+type Row = (u16, char, char, Opt, char);
+
+/// The printable keys as the host's keymap types them: plain, Shift, AltGr and
+/// Shift+AltGr, AltGr being the level a Mac's Option is. A key the keymap leaves
+/// empty keeps its US row. `None` while SDL cannot answer at all.
+// FIXME (ACCURACY): a host dead key is its bare accent here, not a dead state.
+fn host_rows() -> Option<Vec<Row>> {
+    use sdl3::keycodes::keymod;
+    let typed = |scancode: u32, modifiers: u16| {
+        sdl3::video::key_from_scancode(scancode, modifiers)
+            .and_then(char::from_u32)
+            .filter(|c| !c.is_control() && *c != '\0')
+            // A scalar with the index tag bits would read back as an index, and
+            // a sequence for it is not written here.
+            .filter(|c| (*c as u32) & u32::from(output::TEST_FOR_INDEX) == 0)
+    };
+    // Until video is up SDL answers with its default US keymap.
+    if !sdl3::video::video_up() {
+        return None;
+    }
+    Some(
+        PRINTABLE
+            .iter()
+            .map(|row| {
+                let Some(scancode) = crate::keymap::scancode_of(row.0) else {
+                    return *row;
+                };
+                let Some(plain) = typed(scancode, 0) else {
+                    return *row;
+                };
+                let shift = typed(scancode, keymod::SHIFT).unwrap_or(plain);
+                let option = typed(scancode, keymod::MODE).unwrap_or(plain);
+                let shift_option = typed(scancode, keymod::MODE | keymod::SHIFT).unwrap_or(shift);
+                (row.0, plain, shift, Ch(option), shift_option)
+            })
+            .collect(),
+    )
+}
+
+fn build(rows: &[Row]) -> Vec<u8> {
+    let tables: Vec<Vec<Cell>> = TABLES.iter().map(|t| build_table(*t, rows)).collect();
 
     let mut keys: Vec<Cell> = Vec::new();
     for cell in tables.iter().flatten() {
@@ -830,6 +890,11 @@ pub unsafe fn translate(
 mod tests {
     use super::*;
 
+    /// The US layout, so these tests do not depend on the host's keymap.
+    fn layout() -> &'static [u8] {
+        us_layout()
+    }
+
     /// Translate against the built layout, as the guest does.
     fn typed_with(code: u16, modifiers: u8, options: u32, state: &mut u32) -> String {
         // SAFETY: this module's own resource.
@@ -1046,7 +1111,7 @@ mod tests {
     #[test]
     fn no_character_is_mistaken_for_an_index() {
         for table in TABLES {
-            for cell in build_table(table) {
+            for cell in build_table(table, PRINTABLE) {
                 if let Cell::Char(c) | Cell::Compose(c) = cell {
                     let out = char_output(c);
                     assert_ne!(out, output::NONE, "{c:?} is not a single scalar");
