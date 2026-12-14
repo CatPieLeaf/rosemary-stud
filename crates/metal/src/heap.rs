@@ -1,4 +1,5 @@
-use std::sync::Mutex;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Mutex, OnceLock};
 
 use ash::{Device, vk};
 use static_init::dynamic;
@@ -20,6 +21,78 @@ fn dedicate_everything() -> bool {
 }
 
 /// Where one buffer lives.
+/// What the freeing thread is asked to do.
+enum Release {
+    Memory {
+        device: vk::Device,
+        unmap: Option<vk::PFN_vkUnmapMemory>,
+        free: vk::PFN_vkFreeMemory,
+        memory: vk::DeviceMemory,
+    },
+    Settled(Sender<()>),
+}
+
+// Freeing device memory can sleep in the driver and on the kernel's mmap lock,
+// and a game lets go of resources mid-frame, so the free runs on a thread of
+// its own.
+fn releases() -> &'static Mutex<Sender<Release>> {
+    static RELEASES: OnceLock<Mutex<Sender<Release>>> = OnceLock::new();
+    RELEASES.get_or_init(|| {
+        let (sender, receiver) = channel::<Release>();
+        std::thread::Builder::new()
+            .name("metal-release".into())
+            .spawn(move || {
+                for release in receiver {
+                    match release {
+                        Release::Memory {
+                            device,
+                            unmap,
+                            free,
+                            memory,
+                        } => unsafe {
+                            if let Some(unmap) = unmap {
+                                unmap(device, memory);
+                            }
+                            free(device, memory, std::ptr::null());
+                        },
+                        Release::Settled(done) => drop(done.send(())),
+                    }
+                }
+            })
+            .expect("spawn the Metal release thread");
+        Mutex::new(sender)
+    })
+}
+
+/// Unmaps (if `mapped`) and frees `memory` once nothing ahead of it is
+/// still being freed. The device outlives the process's resources.
+pub(crate) fn release(device: &Device, memory: vk::DeviceMemory, mapped: bool) {
+    let functions = device.fp_v1_0();
+    let release = Release::Memory {
+        device: device.handle(),
+        unmap: mapped.then_some(functions.unmap_memory),
+        free: functions.free_memory,
+        memory,
+    };
+    releases()
+        .lock()
+        .expect("Metal releases")
+        .send(release)
+        .expect("the Metal release thread");
+}
+
+/// Waits until every memory released so far is back with the driver, for an
+/// allocation that failed and may fit once it is.
+pub(crate) fn settle() {
+    let (done, settled) = channel();
+    releases()
+        .lock()
+        .expect("Metal releases")
+        .send(Release::Settled(done))
+        .expect("the Metal release thread");
+    let _ = settled.recv();
+}
+
 #[derive(Clone, Copy)]
 pub struct Allocation {
     pub memory: vk::DeviceMemory,
@@ -121,6 +194,7 @@ impl Heap {
                     // and every buffer that was is destroyed and idle.
                     unsafe { self.release_memory(device, memory) };
                 }
+                settle();
                 match self.block(device, size) {
                     Ok(block) => (block, true),
                     Err(second) => {
@@ -217,14 +291,7 @@ impl Heap {
     ///
     /// No live buffer may be bound into `memory`.
     unsafe fn release_memory(&self, device: &Device, memory: vk::DeviceMemory) {
-        // SAFETY: the caller guarantees the memory is idle; it is mapped
-        // exactly when the heap maps its blocks.
-        unsafe {
-            if self.mapped {
-                device.unmap_memory(memory);
-            }
-            device.free_memory(memory, None);
-        }
+        release(device, memory, self.mapped);
     }
 
     fn block(&self, device: &Device, size: u64) -> Result<Block, String> {
