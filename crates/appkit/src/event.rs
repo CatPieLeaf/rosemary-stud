@@ -802,6 +802,12 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             }
             let buttons = crate::button::with_delivered(buttons);
             let held = crate::button::held(buttons);
+            // FIXME (ACCURACY): a drag carries no warp jump. Guests take a lock warp's
+            // jump back out of a plain move but not out of a drag.
+            let warped = match held {
+                Some(_) => (0.0, 0.0),
+                None => warped,
+            };
             // A disassociated pointer reports the deltas and none of the
             // movement: the location a guest reads back is where the cursor was
             // when it broke the link, which is what CoreGraphics does and what
