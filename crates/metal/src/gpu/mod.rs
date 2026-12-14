@@ -273,6 +273,8 @@ pub struct Gpu {
     host_import: Option<host::HostImport>,
     /// Bytes of host pages imported, for `ROSEMARY_METAL_STATS`.
     host_imported: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(crate) refuse_host_import: bool,
 }
 
 /// What importing a dma-buf as an image takes.
@@ -394,6 +396,11 @@ pub(crate) static TEST_WITHOUT_DYNAMIC_RENDERING: AtomicBool = AtomicBool::new(f
 /// buffer keeps on a discrete GPU are tested on an integrated one.
 #[cfg(test)]
 pub(crate) static TEST_WITHOUT_UNIFIED_MEMORY: AtomicBool = AtomicBool::new(false);
+
+/// Makes the next device refuse every host memory import, as a driver which
+/// lists `VK_EXT_external_memory_host` but cannot pin user memory does.
+#[cfg(test)]
+pub(crate) static TEST_REFUSE_HOST_IMPORT: AtomicBool = AtomicBool::new(false);
 
 /// How many occlusion queries one pool holds; a command buffer which needs
 /// more takes another pool.
@@ -1000,7 +1007,7 @@ impl Gpu {
             vk::Sampler::null()
         };
 
-        Ok(Self {
+        let mut gpu = Self {
             device,
             physical,
             queue_family,
@@ -1065,8 +1072,12 @@ impl Gpu {
             dmabuf,
             host_import,
             host_imported: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            refuse_host_import: TEST_REFUSE_HOST_IMPORT.load(std::sync::atomic::Ordering::Acquire),
             calibration,
-        })
+        };
+        gpu.check_host_import();
+        Ok(gpu)
     }
 }
 

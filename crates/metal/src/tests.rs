@@ -946,6 +946,43 @@ fn a_large_shared_buffer_is_seen_through_its_host_pages() {
     }
 }
 
+/// A driver may list host memory import and refuse every import. A large
+/// shared buffer bound to a kernel must still be the guest's bytes there.
+#[test]
+fn a_large_shared_buffer_binds_where_host_import_is_refused() {
+    isolate_metal_fixture!();
+    gpu::TEST_REFUSE_HOST_IMPORT.store(true, Ordering::Release);
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    assert!(gpu_of(device).expect("a GPU").refuse_host_import);
+    let library = source_library(device, TEST_KERNEL);
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let function = new_function_with_name(
+            library,
+            std::ptr::null(),
+            foundation::string::from_str("clear"),
+        );
+        let mut error = std::ptr::null_mut();
+        let pipeline = new_compute_pipeline(device, std::ptr::null(), function, &mut error);
+        assert!(!pipeline.is_null());
+        let large = new_buffer(device, std::ptr::null(), 4 << 20, 0);
+        let contents = object::body::<resource::Buffer>(large).inner.contents;
+        let queue = new_command_queue(device, std::ptr::null());
+        let command = send(queue, "commandBuffer");
+        let encoder = send(command, "computeCommandEncoder");
+        send_with_object(encoder, "setComputePipelineState:", pipeline);
+        set_buffer_at(encoder, large, 0, 0);
+        dispatch(encoder, 1);
+        send_void(encoder, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        assert_eq!(std::ptr::read(contents as *const u32), 42);
+        objc::arc::release(large);
+    }
+}
+
 /// Bytes a large shared buffer copy reads, written by the host after the copy
 /// was encoded but before commit, never importing the source.
 #[test]
