@@ -201,6 +201,24 @@ unsafe fn entry<T: Copy>(handle: Ptr, name: &str) -> Option<T> {
 }
 
 /// The library's entry points, or why there are none.
+/// Loads the library on a thread of its own, so that the first web view does
+/// not wait on the main thread while hundreds of megabytes are read from disk
+/// and relocated. `RTLD_LOCAL` keeps its symbols out of the global scope until
+/// [`api`] asks for it, as it would have without this.
+pub fn preload() {
+    let _ = std::thread::Builder::new()
+        .name("webkit-preload".into())
+        .spawn(|| {
+            // SAFETY: a NUL-terminated soname, never closed, as in `api`.
+            unsafe {
+                libc::dlopen(
+                    c"libWPEWebKit-2.0.so.1".as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL,
+                )
+            };
+        });
+}
+
 pub fn api() -> Result<&'static Api, &'static str> {
     static API: OnceLock<Result<Api, &'static str>> = OnceLock::new();
     API.get_or_init(|| {

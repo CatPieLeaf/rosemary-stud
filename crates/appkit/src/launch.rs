@@ -188,8 +188,28 @@ fn decode(bytes: &[u8]) -> Option<Message> {
 /// Start taking what is handed to this application, those that arrived while
 /// it launched first. Called at the end of `-finishLaunching`, which is when a
 /// Mac starts delivering an application's queued events.
+/// Work held back until the application has launched, so that it does not
+/// compete with launching for the dynamic loader; `None` once it has.
+static AFTER_LAUNCH: std::sync::Mutex<Option<Vec<fn()>>> = std::sync::Mutex::new(Some(Vec::new()));
+
+/// Runs `work` once the application has finished launching, or now if it has.
+pub fn after_launch(work: fn()) {
+    let mut pending = AFTER_LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+    match pending.as_mut() {
+        Some(pending) => pending.push(work),
+        None => {
+            drop(pending);
+            work();
+        }
+    }
+}
+
 pub(crate) fn finished_launching() {
     darwin::appmailbox::consume(arrived);
+    let pending = AFTER_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()).take();
+    for work in pending.into_iter().flatten() {
+        work();
+    }
 }
 
 /// A message from the mailbox's thread: handled on the main thread.

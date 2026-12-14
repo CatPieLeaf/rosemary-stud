@@ -88,6 +88,7 @@ pub fn bootstrap() {
         data_store::install();
         web_view::install();
         legacy::install();
+        appkit::launch::after_launch(wpe::preload);
 
         let preferences = corefoundation::base::abstract_class(c"WebPreferences", None);
         class_methods!(preferences, {
