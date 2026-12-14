@@ -536,14 +536,18 @@ pub fn scancode_of(vk: u16) -> Option<u32> {
         .map(|(scancode, _)| *scancode)
 }
 
-/// The key code a key event reports. Symbols follow the layout, so the key
-/// that types `/` is slash wherever it sits (ABNT2 has it beside Right Shift);
-/// letters and everything else keep their place, as a Mac's do, so movement
-/// keys stay where they are on AZERTY and QWERTZ. AltGr's symbols count too
-/// (ABNT2 types `/` with AltGr+Q); Shift's do not, its key is the unshifted one.
+/// The key code a key event reports. Keys keep their place, as a Mac's do: the
+/// key left of 1 is grave on ABNT, where it types `'`, so it still opens what
+/// grave opens, and movement stays put on AZERTY and QWERTZ. A key with no place
+/// on a US keyboard (ABNT2's `/` beside Right Shift) reports the symbol it types,
+/// and so does AltGr (ABNT types `/` with AltGr+Q); Shift's do not.
 pub fn key_code(scancode: u32, key: u32, sdl_modifiers: u16) -> u16 {
-    let key = match sdl_modifiers & keymod::MODE {
-        0 => key,
+    let place = virtual_key(scancode);
+    let off_us = matches!(place, vk::ISO_SECTION | vk::JIS_UNDERSCORE | vk::JIS_YEN)
+        || scancode == scancode::KP_DIVIDE;
+    let key = match (sdl_modifiers & keymod::MODE, off_us) {
+        (0, false) => return place,
+        (0, true) => key,
         _ => typed_key(scancode, key, sdl_modifiers & !keymod::SHIFT),
     };
     let symbol = match char::from_u32(keypad_character(key).unwrap_or(key)) {
@@ -558,11 +562,11 @@ pub fn key_code(scancode: u32, key: u32, sdl_modifiers: u16) -> u16 {
         Some('=') => vk::ANSI_EQUAL,
         Some(',') => vk::ANSI_COMMA,
         Some('.') => vk::ANSI_PERIOD,
-        _ => return virtual_key(scancode),
+        _ => return place,
     };
     // A modifier or command chord is about the key's place, not its symbol.
     match is_modifier(scancode) {
-        true => virtual_key(scancode),
+        true => place,
         false => symbol,
     }
 }
@@ -630,7 +634,16 @@ pub mod flags {
 
 /// The guest's `NSEventModifierFlags` for the host's held modifiers.
 pub fn modifiers(sdl_modifiers: u16) -> u64 {
-    flags_of(guest_modifiers(sdl_modifiers))
+    flags_of(guest_modifiers(without_altgr(sdl_modifiers)))
+}
+
+/// AltGr picks a level of the layout, as Option does on a Mac's, where it is not
+/// also a held Option: ABNT's AltGr+Q is a bare `/`, not Option-`/`.
+fn without_altgr(sdl_modifiers: u16) -> u16 {
+    match sdl_modifiers & keymod::MODE {
+        0 => sdl_modifiers,
+        _ => sdl_modifiers & !keymod::RALT,
+    }
 }
 
 /// `SDL_Keymod` bits already in the guest's terms, as AppKit flags.
@@ -701,7 +714,7 @@ mod carbon {
 /// Carbon's bits. Qt's key mapper asks this rather than `+[NSEvent modifierFlags]`.]
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn GetCurrentKeyModifiers() -> u32 {
-    let held = guest_modifiers(sdl3::video::keyboard_modifiers());
+    let held = guest_modifiers(without_altgr(sdl3::video::keyboard_modifiers()));
     [
         (keymod::GUI, carbon::CMD_KEY),
         (keymod::SHIFT, carbon::SHIFT_KEY),
@@ -773,10 +786,18 @@ mod layout_tests {
     use super::*;
 
     #[test]
-    fn symbols_follow_the_layout_and_letters_keep_their_place() {
-        // ABNT2: the key beside Right Shift types `/`, the US slash key `;`.
+    fn keys_keep_their_place_and_keys_off_a_us_keyboard_report_their_symbol() {
+        // ABNT2: the key beside Right Shift types `/`; the US slash key types
+        // `;` and keeps its place, as on a Mac.
         assert_eq!(key_code(scancode::INTERNATIONAL1, '/' as u32, 0), vk::ANSI_SLASH);
-        assert_eq!(key_code(scancode::SLASH, ';' as u32, 0), vk::ANSI_SEMICOLON);
+        assert_eq!(key_code(scancode::SLASH, ';' as u32, 0), vk::ANSI_SLASH);
+        // ABNT: the key left of 1 types `'` and is still grave.
+        assert_eq!(key_code(scancode::GRAVE, '\'' as u32, 0), vk::ANSI_GRAVE);
+        // AZERTY: the key in M's place types `,` and stays M.
+        assert_eq!(key_code(scancode::M, ',' as u32, 0), vk::ANSI_M);
+        // AltGr is a layout level, not Option; a plain Right Alt still is.
+        assert_eq!(modifiers(keymod::RALT | keymod::MODE) & flags::OPTION, 0);
+        assert_ne!(modifiers(keymod::RALT) & flags::OPTION, 0);
         // AZERTY: the key in W's place types `z`, and stays W.
         assert_eq!(key_code(scancode::W, 'z' as u32, 0), vk::ANSI_W);
         // The numpad's slash is slash too; its digits keep their place.
