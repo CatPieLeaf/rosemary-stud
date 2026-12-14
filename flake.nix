@@ -25,7 +25,9 @@
           pkgs = pkgsFor system;
           # nixpkgs' rustc can trail the 1.99 this tree needs.
           toolchain = pkgs.rust-bin.stable.latest.minimal;
-          craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
+          craneLib = ((crane.mkLib pkgs).overrideToolchain toolchain).overrideScope (final: prev: {
+            stdenvSelector = p: p.clangStdenv;
+          });
           steamclient = pkgs.callPackage ./nix/steamclient.nix { };
           rosemary = buildType:
             pkgs.callPackage ./nix/package.nix {
