@@ -42,7 +42,14 @@ pub(crate) fn open(unit: &mut Unit, handle: *mut c_void) -> i32 {
         Some(stream) => {
             unit.capture = stream;
             unit.recorded = 0;
-            SUCCESS
+            unit.capture_burst = 0;
+            unit.capture_epoch += 1;
+            let (epoch, handle) = (unit.capture_epoch, handle as usize);
+            let period = crate::pace::period(slice_frames() as usize, spec.freq as f64);
+            match crate::pace::every(period, move || deliver(handle, epoch)) {
+                true => SUCCESS,
+                false => CANNOT_DO_IN_CURRENT_CONTEXT,
+            }
         }
         None => CANNOT_DO_IN_CURRENT_CONTEXT,
     };
@@ -75,43 +82,59 @@ pub(crate) unsafe fn destroy(stream: sdl3::AudioStream) {
 unsafe extern "C" fn record(
     userdata: *mut c_void,
     stream: sdl3::AudioStream,
-    _additional: i32,
+    additional: i32,
     _total: i32,
 ) {
     let Some(unit) = crate::unit_for(userdata) else {
         return;
     };
-    let _darwin = darwin::tls::DarwinThread::enter();
+    // Not waited for: SDL holds the stream's lock here, and the pacing thread
+    // holds the unit's while it reads the stream.
+    let mut unit = match unit.try_lock() {
+        Ok(unit) => unit,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if unit.capture == stream {
+        unit.capture_burst = unit.capture_burst.max(additional.max(0) as usize);
+    }
+}
+
+/// One period's slices for the unit opened as `epoch`; `false` once it is gone.
+fn deliver(handle: usize, epoch: u64) -> bool {
+    let Some(unit) = crate::unit_for(handle as *mut c_void) else {
+        return false;
+    };
+    let mut sent = 0;
     loop {
         let (callback, frames, now) = {
-            // `try_lock`, because stopping or disposing the unit holds the lock
-            // while SDL waits for this callback. Whatever is left stays in the
-            // stream until the next call.
-            let mut unit = match unit.try_lock() {
-                Ok(unit) => unit,
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return,
-            };
-            if !unit.running || unit.capture != stream {
-                return;
+            let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
+            let stream = unit.capture;
+            if unit.capture_epoch != epoch || stream.is_null() {
+                return false;
+            }
+            if !unit.running {
+                return true;
             }
             let format = format(&unit);
             let frame_bytes =
                 format.channels_per_frame as usize * format.bits_per_channel as usize / 8;
             let frames = slice_frames() as usize;
             let bytes = frames * frame_bytes;
-            // SAFETY: a stream this crate opened.
-            if bytes == 0 || unsafe { sdl3::audio::available(stream) } < bytes {
-                return;
+            // SAFETY: the unit's own open stream, which its lock keeps open.
+            let available = unsafe { sdl3::audio::available(stream) };
+            if bytes == 0 || !crate::pace::another(available, bytes, unit.capture_burst, sent) {
+                return true;
             }
             let mut captured = std::mem::take(&mut unit.captured);
             captured.resize(bytes, 0);
-            // SAFETY: as above, and a live buffer.
+            // SAFETY: as above.
             let got = unsafe { sdl3::audio::get(stream, &mut captured) };
             unit.captured = captured;
             if got < bytes {
-                return;
+                return true;
             }
+            sent += 1;
             let Some(callback) = unit.input_callback else {
                 continue;
             };
@@ -126,8 +149,8 @@ unsafe extern "C" fn record(
             (callback, frames, now)
         };
         let mut action = 0u32;
-        // SAFETY: a host-callable pointer this runtime was handed, called
-        // without the unit's lock so that it can render this unit.
+        // SAFETY: the guest's input callback, called outside the unit's lock
+        // so it can render from the unit.
         unsafe {
             (callback.proc)(
                 callback.ref_con,
@@ -141,15 +164,6 @@ unsafe extern "C" fn record(
     }
 }
 
-/// `AudioUnitRender` on element 1: copy out the slice last recorded.
-///
-/// A buffer with a null `mData` is pointed at one of the unit's own, as Apple's
-/// unit does.
-///
-/// # Safety
-///
-/// `list` must be a writable `AudioBufferList` with `mNumberBuffers` buffers,
-/// each writable for its `mDataByteSize` unless its `mData` is null.
 pub(crate) unsafe fn render(unit: &mut Unit, frames: u32, list: *mut AudioBufferList) -> i32 {
     let format = format(unit);
     let channels = format.channels_per_frame as usize;

@@ -237,6 +237,10 @@ struct Proc {
     stream: sdl3::AudioStream,
     /// Frames handed to it so far, which is the `mSampleTime` it integrates.
     rendered: u64,
+    /// The most SDL has recorded at once, and which start of `stream` the
+    /// pacing thread delivers for.
+    burst: usize,
+    epoch: u64,
 }
 
 // SAFETY: as `crate::Unit` - the stream is SDL's own handle, used only through
@@ -1062,6 +1066,8 @@ pub unsafe extern "C" fn AudioDeviceCreateIOProcID(
         client_data,
         stream: std::ptr::null_mut(),
         rendered: 0,
+        burst: 0,
+        epoch: 0,
     }));
     let handle = Arc::as_ptr(&registration) as *mut c_void;
     PROCS
@@ -1130,6 +1136,20 @@ pub unsafe extern "C" fn AudioDeviceStart(object: ObjectId, id: *mut c_void) -> 
         return UNSUPPORTED;
     };
     started.stream = stream;
+    started.burst = 0;
+    started.epoch += 1;
+    if device.id == INPUT_DEVICE {
+        let (epoch, id) = (started.epoch, id as usize);
+        let period = crate::pace::period(device.buffer_frames() as usize, device.sample_rate);
+        if !crate::pace::every(period, move || deliver(id, epoch)) {
+            started.stream = std::ptr::null_mut();
+            drop(started);
+            // SAFETY: opened above and never handed out.
+            unsafe { sdl3::audio::destroy(stream) };
+            crate::trace::say(format_args!("start device {object}"), UNSUPPORTED);
+            return UNSUPPORTED;
+        }
+    }
     // Outside the lock, for the reason `stop` gives.
     drop(started);
     // SAFETY: a stream this crate just opened.
@@ -1283,33 +1303,55 @@ unsafe extern "C" fn drive(
 unsafe extern "C" fn capture(
     userdata: *mut c_void,
     stream: sdl3::AudioStream,
-    _additional: i32,
+    additional: i32,
     _total: i32,
 ) {
     let Some(registration) = proc_for(userdata) else {
         return;
     };
-    // Held across the guest's call, as in `drive`.
+    // Not waited for: SDL holds the stream's lock here, and the pacing thread
+    // holds the registration's while it reads the stream.
+    let mut registration = match registration.try_lock() {
+        Ok(registration) => registration,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if registration.stream == stream {
+        registration.burst = registration.burst.max(additional.max(0) as usize);
+    }
+}
+
+/// One period's buffers for the IOProc started as `epoch`; `false` once it
+/// has stopped.
+fn deliver(id: usize, epoch: u64) -> bool {
+    let Some(registration) = proc_for(id as *mut c_void) else {
+        return false;
+    };
     let mut registration = registration.lock().unwrap_or_else(|e| e.into_inner());
-    // On SDL's thread, as in `drive`.
-    let _darwin = darwin::tls::DarwinThread::enter();
-    if registration.stream.is_null() {
-        return;
+    let stream = registration.stream;
+    if registration.epoch != epoch || stream.is_null() {
+        return false;
     }
     let device = registration.device;
     let frames = device.buffer_frames() as usize;
     let mut captured = vec![0u8; frames * device.frame_bytes()];
-    // SAFETY: a stream this crate opened.
-    while unsafe { sdl3::audio::available(stream) } >= captured.len() {
-        // SAFETY: as above, and a live buffer.
+    let mut sent = 0;
+    // SAFETY: the registration's own open stream, which its lock keeps open.
+    while crate::pace::another(
+        unsafe { sdl3::audio::available(stream) },
+        captured.len(),
+        registration.burst,
+        sent,
+    ) {
+        // SAFETY: as above.
         if unsafe { sdl3::audio::get(stream, &mut captured) } < captured.len() {
             break;
         }
+        sent += 1;
         let list = list_over(device.channels, &mut captured);
         let mut output = empty_list();
         let now = timestamp(registration.rendered);
-        // SAFETY: as in `drive`. The output list is empty, as it is for a
-        // device with no output stream.
+        // SAFETY: the guest's IOProc with the client data it registered.
         unsafe {
             (registration.call)(
                 device.id,
@@ -1323,6 +1365,7 @@ unsafe extern "C" fn capture(
         };
         registration.rendered += frames as u64;
     }
+    true
 }
 
 #[cfg(test)]
