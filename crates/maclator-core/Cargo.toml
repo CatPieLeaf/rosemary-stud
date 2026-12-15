@@ -7,3 +7,5 @@ description = "Guest ARM64 CPU model, decoder and reference interpreter for Macl
 [dependencies]
 yaxpeax-arch = "0.3"
 yaxpeax-arm = "0.5"
+
+[lints]

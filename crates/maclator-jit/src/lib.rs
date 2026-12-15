@@ -5,6 +5,18 @@
 //! cache, invalidation. Blocks can also come from the AOT cache (`aot.rs`).
 
 pub mod emit;
+#[cfg(test)]
+mod budget_flags_selftest;
+#[cfg(test)]
+mod csel_selftest;
+#[cfg(test)]
+mod fp_mode_selftest;
+#[cfg(test)]
+mod loop_selftest;
+#[cfg(test)]
+mod selftest;
+#[cfg(test)]
+mod signal_budget_selftest;
 
 use emit::{StubKind, Unit, EXIT_CONTINUE, EXIT_PENDING, EXIT_SVC, HELPER_COMMPAGE, HELPER_INTERP};
 use iced_x86::BlockEncoderOptions;
@@ -251,7 +263,9 @@ fn note_fallback_exec(insn: u32) {
         for (k, n) in v.iter().take(60) {
             out.push_str(&format!("{n:>12} {k}\n"));
         }
-        let _ = std::fs::write(format!("/tmp/maclator-hist-{}.txt", std::process::id()), out);
+        if let Some(path) = std::env::var_os("MACLATOR_FALLBACK_HIST") {
+            let _ = std::fs::write(path, out);
+        }
     }
 }
 
@@ -743,5 +757,39 @@ pub fn run(cpu: &mut Cpu, mut on_exit: OnExit) {
         }
         cpu.exit_reason = EXIT_CONTINUE;
         cpu.exit_data = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Differential runs against the interpreter; one test per upstream class.
+    macro_rules! classes {
+        ($($name:ident => $class:literal, $count:literal;)*) => {$(
+            #[test]
+            fn $name() {
+                super::selftest::run_selftest($class, $count);
+            }
+        )*};
+    }
+    classes! {
+        dpimm => "dpimm", 20000;
+        dpreg => "dpreg", 20000;
+        ldst => "ldst", 20000;
+        branch => "branch", 20000;
+        fma => "fma", 20000;
+        operandcache => "operandcache", 2000;
+        branchcache => "branchcache", 2000;
+        fuse => "fuse", 2000;
+        fuse2 => "fuse2", 2000;
+        blocks => "blocks", 2000;
+        cselchain => "cselchain", 2000;
+        fp_modes => "fp-modes", 2000;
+        loopcache => "loopcache", 2000;
+        budgetflags => "budgetflags", 0;
+        signal_budget => "signal-budget", 0;
+        fmla_vector => "bf20fc00:0e20cc00", 20000;
+        ext => "bfe08400:2e000000", 20000;
+        barriers => "fffff01f:d503301f", 2000;
+        ordered_ldst => "mem:3fbf7c00:089f7c00", 20000;
     }
 }
