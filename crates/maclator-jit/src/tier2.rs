@@ -152,6 +152,8 @@ enum Flow {
     Jump(u64),
     /// Goes to the target or falls through.
     Branch(u64),
+    /// BL to a known target.
+    Link(u64),
     /// Calls out of the region; the callee returns to the next instruction.
     Call,
     /// BR: anywhere execution has been.
@@ -164,7 +166,7 @@ fn flow(pc: u64, insn: u32) -> Flow {
     if insn & 0x7C00_0000 == 0x1400_0000 {
         let target = pc.wrapping_add((sext((insn & 0x03FF_FFFF) as u64, 26) << 2) as u64);
         return if insn & 0x8000_0000 != 0 {
-            Flow::Call
+            Flow::Link(target)
         } else {
             Flow::Jump(target)
         };
@@ -198,6 +200,9 @@ fn flow(pc: u64, insn: u32) -> Flow {
 struct RegionCode {
     entry: u64,
     insns: BTreeMap<u64, u32>,
+    /// Return addresses of the BLs whose leaf callees are inlined; RET
+    /// continues at the one that matches x30.
+    links: Vec<u64>,
     /// Where tier 1 may come in: branch targets, fall-throughs after branches,
     /// and returns from calls.
     entries: Vec<u64>,
@@ -208,10 +213,55 @@ struct RegionCode {
 /// The loop through `entry`: instructions in its page that `entry` reaches
 /// and that reach `entry` back. A BR may go to any pc in `seen`, the
 /// profile of where execution has been.
+/// `ret`, through x30.
+const RET_X30: u32 = 0xD65F_03C0;
+
+/// The RETs of the leaf function at `start`, when it can be inlined: it
+/// stays in `page`, calls nothing, leaves only by `ret` and never writes
+/// x30, so the link a BL put there is still the return address.
+fn leaf(start: u64, page: u64, read: &dyn Fn(u64) -> Option<u32>) -> Option<Vec<u64>> {
+    let mut seen = BTreeSet::new();
+    let mut rets = Vec::new();
+    let mut work = vec![start];
+    while let Some(pc) = work.pop() {
+        if pc >> PAGE_SHIFT != page {
+            return None;
+        }
+        if !seen.insert(pc) {
+            continue;
+        }
+        let insn = read(pc)?;
+        let fields = if is_ldst(insn) {
+            [bits(insn, 4, 0), bits(insn, 9, 5), bits(insn, 14, 10)]
+        } else {
+            [bits(insn, 4, 0); 3]
+        };
+        if insn != RET_X30 && fields.contains(&30) {
+            return None;
+        }
+        match flow(pc, insn) {
+            Flow::Next => work.push(pc + 4),
+            Flow::Jump(t) => work.push(t),
+            Flow::Branch(t) => work.extend([t, pc + 4]),
+            Flow::Leave if insn == RET_X30 => rets.push(pc),
+            _ => return None,
+        }
+    }
+    Some(rets)
+}
+
+/// A load or store; its base (writeback) and second register can change.
+fn is_ldst(insn: u32) -> bool {
+    insn & 0x0A00_0000 == 0x0800_0000
+}
+
 fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Option<RegionCode> {
     let page = entry >> PAGE_SHIFT;
     let mut insns = BTreeMap::new();
     let mut succ: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut links = Vec::new();
+    let mut inlined = BTreeSet::new();
+    let mut rets = BTreeSet::new();
     let mut work = vec![entry];
     while let Some(pc) = work.pop() {
         if insns.contains_key(&pc) || pc >> PAGE_SHIFT != page {
@@ -223,6 +273,15 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Opti
             Flow::Next => vec![pc + 4],
             Flow::Jump(t) => vec![t],
             Flow::Branch(t) => vec![t, pc + 4],
+            Flow::Link(t) => match leaf(t, page, read) {
+                Some(r) => {
+                    rets.extend(r);
+                    links.push(pc + 4);
+                    inlined.insert(pc);
+                    vec![t, pc + 4]
+                }
+                None => vec![pc + 4],
+            },
             Flow::Call => vec![pc + 4],
             Flow::Indirect => seen
                 .iter()
@@ -233,6 +292,11 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Opti
         };
         work.extend(next.iter().copied());
         succ.insert(pc, next);
+    }
+    for r in &rets {
+        if let Some(next) = succ.get_mut(r) {
+            next.extend(links.iter().copied());
+        }
     }
     let mut pred: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for (&from, tos) in &succ {
@@ -254,10 +318,11 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Opti
     insns.retain(|pc, _| back.contains(pc));
     // A loop that calls out leaves tier 2 every iteration and pays the state
     // copy each time; tier 1's chained blocks do better there.
-    if insns
-        .iter()
-        .any(|(&pc, &insn)| flow(pc, insn) == Flow::Call)
-    {
+    if insns.iter().any(|(&pc, &insn)| match flow(pc, insn) {
+        Flow::Call => true,
+        Flow::Link(_) => !inlined.contains(&pc),
+        _ => false,
+    }) {
         return None;
     }
     let indirect: Vec<u64> = if insns.values().any(|&i| i & 0xFFFF_FC1F == 0xD61F_0000) {
@@ -273,16 +338,18 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Opti
     for (&pc, &insn) in &insns {
         let after = match flow(pc, insn) {
             Flow::Jump(t) => vec![t],
-            Flow::Branch(t) => vec![t, pc + 4],
+            Flow::Branch(t) | Flow::Link(t) => vec![t, pc + 4],
             Flow::Call => vec![pc + 4],
             _ => vec![],
         };
         entries.extend(after.into_iter().filter(|t| insns.contains_key(t)));
     }
     let entries = entries.into_iter().collect();
+    links.retain(|l| insns.contains_key(l));
     Some(RegionCode {
         entry,
         insns,
+        links,
         entries,
         indirect,
     })
@@ -314,6 +381,8 @@ impl RegionCode {
     /// field; the others are never read or written, so they stay in `Cpu`.
     fn regs(&self) -> Vec<usize> {
         let mut used = [false; 32];
+        // BL writes the link register without naming it.
+        used[30] = !self.links.is_empty();
         for &insn in self.insns.values() {
             for r in [
                 bits(insn, 4, 0),
@@ -617,6 +686,10 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 _ => vec![],
             };
             merges.extend(targets.into_iter().filter(|&t| t <= pc));
+            // Callee code is reached from every call site, links from every RET.
+            if let Flow::Link(t) = flow(pc, insn) {
+                merges.extend([t, pc + 4]);
+            }
         }
         for &pc in &pcs {
             let blk = self.blocks[&pc];
@@ -1363,7 +1436,21 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 .wrapping_add((sext((insn & 0x03FF_FFFF) as u64, 26) << 2) as u64);
             let link = self.b.ins().iconst(I64, (self.pc + 4) as i64);
             self.w(30, link);
-            return self.leave_to(target);
+            return self.goto(target);
+        }
+        // An inlined callee's RET continues at the call site's link.
+        if insn & 0xFFFF_FC1F == 0xD65F_0000 && !self.region.links.is_empty() {
+            let target = self.r(bits(insn, 9, 5), I64);
+            for link in self.region.links.clone() {
+                let hit = self.b.ins().icmp_imm_u(IntCC::Equal, target, link as i64);
+                let back = self.b.create_block();
+                let next = self.b.create_block();
+                self.b.ins().brif(hit, back, &[], next, &[]);
+                self.b.switch_to_block(back);
+                self.goto(link);
+                self.b.switch_to_block(next);
+            }
+            return self.leave(target, EXIT_CONTINUE, 0);
         }
         // BR, BLR, RET (no pointer authentication).
         if insn & 0xFF9F_FC1F == 0xD61F_0000 || insn & 0xFFFF_FC1F == 0xD65F_0000 {
@@ -2417,6 +2504,53 @@ mod tests {
         let f: extern "sysv64" fn(*mut Cpu) = unsafe { std::mem::transmute(host as usize) };
         f(&mut *t);
         assert_eq!(state(&r), state(&t));
+        unsafe { libc::munmap(page as *mut libc::c_void, 2 << PAGE_SHIFT) };
+    }
+
+    #[test]
+    fn loop_calling_leaf_stays_in_region() {
+        const BL_LEAF: u32 = 0x9400_0004; // bl .+16
+        const SUBS: u32 = 0xF100_079C; // subs x28, x28, #1
+        const BNE_START: u32 = 0x54FF_FFC1; // b.ne .-8
+        const ADD_X0: u32 = 0x9100_0400; // add x0, x0, #1
+        let code = [BL_LEAF, SUBS, BNE_START, SVC_OUT, ADD_X0, RET_X30];
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 << PAGE_SHIFT,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_ANON | libc::MAP_PRIVATE,
+                -1,
+                0,
+            ) as u64
+        };
+        let start = (page + (1 << PAGE_SHIFT) - 1) & !((1 << PAGE_SHIFT) - 1);
+        for (i, w) in code.iter().enumerate() {
+            unsafe { ((start + i as u64 * 4) as *mut u32).write(*w) };
+        }
+        let read = |a: u64| Some(unsafe { (a as *const u32).read() });
+        let region = discover(start, &read, &[]).expect("leaf call inlined");
+        assert_eq!(region.links, vec![start + 4]);
+        let code = compile(&region).expect("lifted");
+        let host = {
+            let _g = crate::TRANSLATE.lock().unwrap();
+            place(&code)
+        };
+        let mut init = Cpu::new();
+        init.x[COUNTER as usize] = 5;
+        init.pc = start;
+        init.budget = crate::JIT_BUDGET;
+        let mut r = crate::cpu_clone(&init);
+        while r.pc != start + 12 {
+            interp::step(&mut r).unwrap();
+        }
+        let mut t = crate::cpu_clone(&init);
+        t.budget = init.budget;
+        // SAFETY: `compile` built this function for `extern "sysv64" fn(*mut Cpu)`.
+        let f: extern "sysv64" fn(*mut Cpu) = unsafe { std::mem::transmute(host as usize) };
+        f(&mut *t);
+        assert_eq!(state(&r), state(&t));
+        assert_eq!(t.x[0], 5);
         unsafe { libc::munmap(page as *mut libc::c_void, 2 << PAGE_SHIFT) };
     }
 
