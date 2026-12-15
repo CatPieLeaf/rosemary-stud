@@ -44,7 +44,11 @@ pub struct Cpu {
     pub thread: u64,
     /// Instruction budget used to bound time spent in chained code.
     pub budget: u64,
-    pub _pad1: [u64; 2],
+    /// Host stack pointer when generated code was entered; guest calls made as
+    /// host calls sit below it, and every exit drops them by restoring it.
+    pub host_sp: u64,
+    /// Lowest host stack pointer at which a guest call may still be a host call.
+    pub host_sp_limit: u64,
     /// Host function pointers called by generated code.
     pub helpers: [u64; HELPER_SLOTS],
 }
@@ -71,6 +75,8 @@ pub mod off {
     pub const JIT_EXIT: usize = offset_of!(Cpu, jit_exit);
     pub const IBTC: usize = offset_of!(Cpu, ibtc);
     pub const BUDGET: usize = offset_of!(Cpu, budget);
+    pub const HOST_SP: usize = offset_of!(Cpu, host_sp);
+    pub const HOST_SP_LIMIT: usize = offset_of!(Cpu, host_sp_limit);
     pub const HELPERS: usize = offset_of!(Cpu, helpers);
     pub const fn xreg(n: usize) -> usize {
         X + n * 8

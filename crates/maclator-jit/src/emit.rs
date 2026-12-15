@@ -108,6 +108,12 @@ pub struct Unit {
     /// Actual guest register accesses emitted by the preflight translator.
     /// Operand encodings may contain immediates or XZR; count the real uses.
     pub gpr_uses: [u32; 32],
+    /// Return sites of calls made as host calls: guest pc and the label where
+    /// a return lands, which is also an entry for that pc.
+    pub returns: Vec<(u64, CodeLabel)>,
+    /// Instruction counts of the block's parts after each call, last first;
+    /// each return site charges the budget for its part.
+    segments: Vec<usize>,
 }
 
 // r14 holds the chained execution budget; helpers preserve it under SysV.
@@ -239,6 +245,8 @@ impl Unit {
             loop_body: None,
             allow_loop_cache: true,
             gpr_uses: [0; 32],
+            returns: Vec::new(),
+            segments: Vec::new(),
         }
     }
 
@@ -895,6 +903,12 @@ pub fn is_terminator(insn: u32) -> bool {
         || (insn & 0xFFF8_F0E0 == 0xD508_7020)   // IC IVAU (runtime must see it)
 }
 
+/// BL returns to the next instruction (see `call_direct`), so a block goes on
+/// past it.
+fn ends_block(insn: u32) -> bool {
+    is_terminator(insn) && insn & 0xFC00_0000 != 0x9400_0000
+}
+
 fn block_words(u: &Unit, pc: u64, read: &dyn Fn(u64) -> Option<u32>) -> Vec<u32> {
     let mut words = Vec::new();
     for i in 0..MAX_BLOCK_INSNS {
@@ -902,7 +916,7 @@ fn block_words(u: &Unit, pc: u64, read: &dyn Fn(u64) -> Option<u32>) -> Vec<u32>
         if i != 0 && u.labels.contains_key(&cur) { break; }
         let Some(w) = read(cur) else { break };
         words.push(w);
-        if is_terminator(w) { break; }
+        if ends_block(w) { break; }
     }
     words
 }
@@ -923,6 +937,8 @@ fn loop_plan(u: &Unit, pc: u64, words: &[u32], read: &dyn Fn(u64) -> Option<u32>
     -> Option<([u8; NCREGS], [u8; 8])>
 {
     if !u.allow_loop_cache || !loop_cache() || u.no_internal_jumps || words.len() < 2 { return None; }
+    // A call inside would clobber the mapping.
+    if words.iter().any(|&w| is_terminator(w) && !ends_block(w)) { return None; }
     let last_pc = pc + (words.len() as u64 - 1) * 4;
     if direct_target(last_pc, *words.last()?) != Some(pc) { return None; }
     let mut probe = Unit::new(StubKind::Plain, u.commpage_checks);
@@ -973,10 +989,43 @@ fn loop_plan(u: &Unit, pc: u64, words: &[u32], read: &dyn Fn(u64) -> Option<u32>
     Some((top(&g), if vectors_ok { top(&v) } else { [0xff; 8] }))
 }
 
+/// Bound chained execution, including backedges that stay in this unit.
+/// Memory remains authoritative at this boundary; resume at `pc`.
+fn charge_budget(u: &mut Unit, insns: usize, pc: u64) {
+    if register_budget() {
+        u.a.sub(r14, budget_charge(insns) as i32).unwrap();
+    } else {
+        u.a.sub(qword_ptr(r15 + off::BUDGET), budget_charge(insns) as i32).unwrap();
+    }
+    if cold_budget() {
+        let cold = u.a.create_label();
+        u.a.jb(cold).unwrap();
+        u.budget_exits.push((cold, pc));
+    } else {
+        let mut ready = u.a.create_label();
+        u.a.jae(ready).unwrap();
+        {
+            let mut e = E { u, pc, fuse_in: None };
+            e.st_pc_and_exit(pc);
+        }
+        u.a.set_label(&mut ready).unwrap();
+    }
+}
+
 /// Translate one basic block starting at `pc` into `u`. The caller must have
 /// created and registered the label for `pc` if it wants intra-unit jumps.
 /// Returns the guest address just past the block.
 pub fn emit_block(u: &mut Unit, pc: u64, read: &dyn Fn(u64) -> Option<u32>) -> u64 {
+    let end = emit_block_words(u, pc, read);
+    // A return site the block ends at only leaves for `end`; as the entry for
+    // `end` it would lead back to itself.
+    if u.returns.last().is_some_and(|&(next, _)| next == end) {
+        u.returns.pop();
+    }
+    end
+}
+
+fn emit_block_words(u: &mut Unit, pc: u64, read: &dyn Fn(u64) -> Option<u32>) -> u64 {
     let words = block_words(u, pc, read);
     let plan = loop_plan(u, pc, &words, read);
     u.fuse = None;
@@ -991,7 +1040,7 @@ pub fn emit_block(u: &mut Unit, pc: u64, read: &dyn Fn(u64) -> Option<u32>) -> u
         while u.look.len() < LOOKAHEAD {
             let Some(w) = read(c2) else { break };
             u.look.push(w);
-            if is_terminator(w) {
+            if ends_block(w) {
                 break;
             }
             c2 += 4;
@@ -1017,26 +1066,10 @@ pub fn emit_block(u: &mut Unit, pc: u64, read: &dyn Fn(u64) -> Option<u32>) -> u
         LOOP_CACHE_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if vectors != [0xff; 8] { VECTOR_LOOP_CACHE_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     }
-    // Bound chained execution, including backedges that stay in this unit.
-    // Memory remains authoritative at this boundary; resume at the entry PC.
-    if register_budget() {
-        u.a.sub(r14, budget_charge(words.len()) as i32).unwrap();
-    } else {
-        u.a.sub(qword_ptr(r15 + off::BUDGET), budget_charge(words.len()) as i32).unwrap();
-    }
-    if cold_budget() {
-        let cold = u.a.create_label();
-        u.a.jb(cold).unwrap();
-        u.budget_exits.push((cold, pc));
-    } else {
-        let mut ready = u.a.create_label();
-        u.a.jae(ready).unwrap();
-        {
-            let mut e = E { u, pc, fuse_in: None };
-            e.st_pc_and_exit(pc);
-        }
-        u.a.set_label(&mut ready).unwrap();
-    }
+    let mut parts = words.split_inclusive(|&w| is_terminator(w) && !ends_block(w)).map(<[u32]>::len);
+    let first = parts.next().unwrap_or(0);
+    u.segments = parts.rev().collect();
+    charge_budget(u, first, pc);
     let mut cur = pc;
     let mut count = 0;
     loop {
@@ -1070,7 +1103,7 @@ pub fn emit_block(u: &mut Unit, pc: u64, read: &dyn Fn(u64) -> Option<u32>) -> u
             }
         }
         let mut e = E { u, pc: cur, fuse_in };
-        let term = is_terminator(insn);
+        let term = ends_block(insn);
         e.u.insns_translated += 1;
         let translated = e.translate(insn);
         e.u.dead_flags = false;
@@ -1088,7 +1121,7 @@ pub fn emit_block(u: &mut Unit, pc: u64, read: &dyn Fn(u64) -> Option<u32>) -> u
         }
         // slide the lookahead window to start at the next instruction
         if !u.look.is_empty() {
-            let last_was_term = is_terminator(*u.look.last().unwrap());
+            let last_was_term = ends_block(*u.look.last().unwrap());
             u.look.remove(0);
             if !last_was_term && u.look.len() < LOOKAHEAD {
                 if let Some(w) = read(cur + 4 * u.look.len() as u64 + 4) {
@@ -1918,6 +1951,8 @@ impl<'a> E<'a> {
             let target = pc.wrapping_add((sext((insn & 0x03ff_ffff) as u64, 26) << 2) as u64);
             if insn & 0x8000_0000 != 0 {
                 self.st_imm(30, next);
+                self.call_direct(target, next);
+                return true;
             }
             self.goto(target);
             return true;
@@ -1998,7 +2033,7 @@ impl<'a> E<'a> {
             if opc & 1 != 0 {
                 self.st_imm(30, next);
             }
-            self.indirect(opc == 2);
+            self.indirect(opc == 2, (opc & 1 != 0).then_some(next));
             return true;
         }
         if insn & 0xFFE0_001F == 0xD400_0001 {
@@ -2049,7 +2084,13 @@ impl<'a> E<'a> {
                     }
                     return true;
                 }
-                6 | 7 => return true, // ISB, SB
+                // A return after ISB must find code written meanwhile, which a
+                // waiting call's return site in this block would not.
+                6 => {
+                    a!(self, mov(rsp, qword_ptr(r15 + off::HOST_SP)));
+                    return true;
+                }
+                7 => return true, // SB
                 _ => return false,
             }
         }
@@ -2093,8 +2134,20 @@ impl<'a> E<'a> {
 
     /// Indirect branch to the guest address in rax via the per-thread
     /// indirect-branch table; misses go to the dispatcher.
-    fn indirect(&mut self, _is_ret: bool) {
+    /// Branches to the guest address in rax through the IBTC. A RET whose target is
+    /// the newest guest call made as a host call returns to it with a host `ret`, so
+    /// the processor's return predictor applies; BLR (`link` set) is such a call.
+    fn indirect(&mut self, is_ret: bool, link: Option<u64>) {
         let mut l_miss = self.new_label();
+        if is_ret {
+            let mut l_reset = self.new_label();
+            a!(self, cmp(rax, qword_ptr(rsp + 8)));
+            a!(self, jne(l_reset));
+            a!(self, ret());
+            // Returning elsewhere (longjmp, unwinding): the waiting calls are stale.
+            self.u.a.set_label(&mut l_reset).unwrap();
+            a!(self, mov(rsp, qword_ptr(r15 + off::HOST_SP)));
+        }
         a!(self, mov(rcx, rax));
         a!(self, shr(ecx, 2));
         a!(self, and(ecx, (crate::IBTC_SIZE - 1) as i32));
@@ -2102,6 +2155,11 @@ impl<'a> E<'a> {
         a!(self, add(rcx, qword_ptr(r15 + off::IBTC)));
         a!(self, cmp(rax, qword_ptr(rcx)));
         a!(self, jne(l_miss));
+        if let Some(next) = link {
+            let mut l_jump = self.new_label();
+            self.host_call(next, l_jump, |e| a!(e, call(qword_ptr(rcx + 8))));
+            self.u.a.set_label(&mut l_jump).unwrap();
+        }
         a!(self, jmp(qword_ptr(rcx + 8)));
         self.u.a.set_label(&mut l_miss).unwrap();
         a!(self, mov(qword_ptr(r15 + off::PC), rax));
@@ -2109,6 +2167,55 @@ impl<'a> E<'a> {
         a!(self, mov(qword_ptr(r15 + off::EXIT_DATA), 0));
         let exit = self.u.exit_label;
         a!(self, jmp(exit));
+    }
+
+    /// BL as a host call through a patchable slot; the callee's RET returns
+    /// here and the block goes on at `next`. Past the stack limit, or before
+    /// the slot is linked, it goes through the dispatcher, keeping no frame.
+    fn call_direct(&mut self, target: u64, next: u64) {
+        let cont = self.u.a.create_label();
+        let slot = self.u.a.create_label();
+        a!(self, cmp(rsp, qword_ptr(r15 + off::HOST_SP_LIMIT)));
+        a!(self, jbe(cont));
+        self.mov_imm(rdx, next);
+        a!(self, push(rdx));
+        if self.u.stub_kind == StubKind::Patchable {
+            a!(self, call(qword_ptr(slot)));
+        } else {
+            a!(self, call(cont));
+        }
+        self.u.stubs.push(Stub { target, cont, slot });
+        a!(self, add(rsp, 8));
+        // Also where a return without a waiting frame enters, so it is a block
+        // entry in all but the label.
+        let mut entry = self.u.a.create_label();
+        self.u.a.set_label(&mut entry).unwrap();
+        self.u.returns.push((next, entry));
+        let insns = self.u.segments.pop().unwrap_or(0);
+        charge_budget(self.u, insns, next);
+        // The callee used the cache registers; Cpu memory is current.
+        self.u.rc = RegCache::new();
+        self.u.vc = [0xff; 8];
+        self.u.rc_frozen = true;
+    }
+
+    /// A guest call as a host call: pushes the guest return address `next`, then
+    /// `call`s (emitted by `call`) so the callee's RET can `ret` here. Past the stack
+    /// limit it goes to `plain`, an ordinary jump. Each call takes 16 bytes, keeping
+    /// `rsp` aligned for helpers.
+    fn host_call(&mut self, next: u64, plain: CodeLabel, call: impl FnOnce(&mut Self)) {
+        a!(self, cmp(rsp, qword_ptr(r15 + off::HOST_SP_LIMIT)));
+        a!(self, jbe(plain));
+        self.mov_imm(rdx, next);
+        a!(self, push(rdx));
+        call(self);
+        a!(self, add(rsp, 8));
+        // Through a slot, never an internal jump: if the code after the call is
+        // invalidated meanwhile, unlinking the slot sends this return to the dispatcher.
+        let internal = self.u.no_internal_jumps;
+        self.u.no_internal_jumps = true;
+        self.goto(next);
+        self.u.no_internal_jumps = internal;
     }
 
     // ---------------- loads and stores ----------------

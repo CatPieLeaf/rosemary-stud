@@ -128,6 +128,28 @@ fn bridge(func: u64, entry: u64) -> Option<Vec<u8>> {
     if crate::emit::register_budget() {
         a.mov(r14, qword_ptr(r15 + off::BUDGET)).ok()?;
     }
+    // Continuing at the newest waiting guest call's return address returns to
+    // it; elsewhere chains through the IBTC. Waiting calls survive either way,
+    // since an exit need not be a RET.
+    let mut exit = a.create_label();
+    let mut lookup = a.create_label();
+    a.cmp(qword_ptr(r15 + off::EXIT_REASON), EXIT_CONTINUE as i32)
+        .ok()?;
+    a.jne(exit).ok()?;
+    a.mov(rax, qword_ptr(r15 + off::PC)).ok()?;
+    a.cmp(rax, qword_ptr(rsp + 8)).ok()?;
+    a.jne(lookup).ok()?;
+    a.ret().ok()?;
+    a.set_label(&mut lookup).ok()?;
+    a.mov(rcx, rax).ok()?;
+    a.shr(ecx, 2).ok()?;
+    a.and(ecx, (crate::IBTC_SIZE - 1) as i32).ok()?;
+    a.shl(ecx, 4).ok()?;
+    a.add(rcx, qword_ptr(r15 + off::IBTC)).ok()?;
+    a.cmp(rax, qword_ptr(rcx)).ok()?;
+    a.jne(exit).ok()?;
+    a.jmp(qword_ptr(rcx + 8)).ok()?;
+    a.set_label(&mut exit).ok()?;
     a.jmp(qword_ptr(r15 + off::JIT_EXIT)).ok()?;
     a.assemble(0).ok()
 }

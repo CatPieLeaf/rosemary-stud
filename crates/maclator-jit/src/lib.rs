@@ -70,6 +70,7 @@ std::arch::global_asm!(
     concat!(".globl ", sym!("maclator_jit_enter_memory")),
     concat!(".globl ", sym!("maclator_jit_exit_register")),
     concat!(".globl ", sym!("maclator_jit_exit_memory")),
+    concat!(".globl ", sym!("maclator_jit_anchor")),
     ".p2align 4",
     concat!(sym!("maclator_jit_enter_register"), ":"),
     "push rbp",
@@ -79,8 +80,15 @@ std::arch::global_asm!(
     "push r13",
     "push r14",
     "push r15",
-    "sub rsp, 8",
+    // An outer entry's anchor, for entries nested on one Cpu.
+    "push qword ptr [rdi + {host_sp}]",
+    // The anchor: a waiting-call frame for guest pc 0, so a RET compares
+    // with the top frame unconditionally.
+    "push 0",
+    concat!("lea rax, [rip + ", sym!("maclator_jit_anchor"), "]"),
+    "push rax",
     "mov r15, rdi",
+    "mov [r15 + {host_sp}], rsp",
     "mov r14, [r15 + {budget}]",
     "jmp rsi",
     ".p2align 4",
@@ -92,14 +100,24 @@ std::arch::global_asm!(
     "push r13",
     "push r14",
     "push r15",
-    "sub rsp, 8",
+    // An outer entry's anchor, for entries nested on one Cpu.
+    "push qword ptr [rdi + {host_sp}]",
+    // The anchor: a waiting-call frame for guest pc 0, so a RET compares
+    // with the top frame unconditionally.
+    "push 0",
+    concat!("lea rax, [rip + ", sym!("maclator_jit_anchor"), "]"),
+    "push rax",
     "mov r15, rdi",
+    "mov [r15 + {host_sp}], rsp",
     "jmp rsi",
     ".p2align 4",
     concat!(sym!("maclator_jit_exit_register"), ":"),
     "mov [r15 + {budget}], r14",
     concat!(sym!("maclator_jit_exit_memory"), ":"),
-    "add rsp, 8",
+    // Drops guest calls still waiting as host frames.
+    "mov rsp, [r15 + {host_sp}]",
+    "add rsp, 16",
+    "pop qword ptr [r15 + {host_sp}]",
     "pop r15",
     "pop r14",
     "pop r13",
@@ -107,7 +125,20 @@ std::arch::global_asm!(
     "pop rbx",
     "pop rbp",
     "ret",
+    ".p2align 4",
+    // A guest return to pc 0 reached the anchor; the dispatcher faults it.
+    concat!(sym!("maclator_jit_anchor"), ":"),
+    "mov [r15 + {pc}], rax",
+    "mov qword ptr [r15 + {reason}], {cont}",
+    "mov qword ptr [r15 + {data}], 0",
+    "jmp [r15 + {jit_exit}]",
     budget = const maclator_core::cpu::off::BUDGET,
+    host_sp = const maclator_core::cpu::off::HOST_SP,
+    pc = const maclator_core::cpu::off::PC,
+    reason = const maclator_core::cpu::off::EXIT_REASON,
+    data = const maclator_core::cpu::off::EXIT_DATA,
+    jit_exit = const maclator_core::cpu::off::JIT_EXIT,
+    cont = const emit::EXIT_CONTINUE,
 );
 
 extern "C" {
@@ -117,8 +148,56 @@ extern "C" {
     fn maclator_jit_exit_memory();
 }
 
+/// Lowest host stack pointer at which generated code may still make a guest call
+/// a host call: halfway between this thread's first entry and its stack bottom,
+/// leaving the rest to host code the guest calls into. `u64::MAX` (never) when
+/// the host does not report the stack holding this frame.
+fn host_sp_limit() -> u64 {
+    thread_local! {
+        static LIMIT: u64 = {
+            let probe = 0u8;
+            let sp = &raw const probe as u64;
+            match stack_bounds() {
+                Some((low, high)) if (low..high).contains(&sp) => low + (sp - low) / 2,
+                _ => u64::MAX,
+            }
+        };
+    }
+    LIMIT.with(|l| *l)
+}
+
+/// The calling thread's host stack as `low..high`.
+fn stack_bounds() -> Option<(u64, u64)> {
+    #[cfg(target_vendor = "apple")]
+    {
+        // SAFETY: the calling thread.
+        let (top, size) = unsafe {
+            let me = libc::pthread_self();
+            (libc::pthread_get_stackaddr_np(me) as u64, libc::pthread_get_stacksize_np(me) as u64)
+        };
+        Some((top.checked_sub(size)?, top))
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        // SAFETY: a zeroed attribute object is what pthread_getattr_np fills in,
+        // and it is only read on success.
+        unsafe {
+            let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+            if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) != 0 {
+                return None;
+            }
+            let mut low = std::ptr::null_mut();
+            let mut size = 0;
+            let ok = libc::pthread_attr_getstack(&attr, &mut low, &mut size) == 0;
+            libc::pthread_attr_destroy(&mut attr);
+            ok.then(|| (low as u64, low as u64 + size as u64))
+        }
+    }
+}
+
 #[inline(always)]
 unsafe fn maclator_jit_enter(cpu: *mut Cpu, code: u64) {
+    unsafe { (*cpu).host_sp_limit = host_sp_limit() };
     if emit::register_budget() {
         maclator_jit_enter_register(cpu, code);
     } else {
@@ -150,6 +229,8 @@ struct UnitRec {
     lo: u64,
     hi: u64,
     alive: bool,
+    /// Return sites inside the unit that are entries for their guest pc.
+    returns: Vec<(u64, u64)>,
 }
 
 /// Bookkeeping that makes invalidation precise: which units cover which guest
@@ -386,14 +467,19 @@ fn translate_inner(pc: u64) -> u64 {
     }
     // The last block can run up to MAX_BLOCK_INSNS instructions past its label.
     let hi = hi + (emit::MAX_BLOCK_INSNS as u64 + 1) * 4;
+    let returns: Vec<(u64, u64)> = u.returns.iter().map(|(next, l)| (*next, res.label_ip(l).expect("return label"))).collect();
     let id = ix.units.len() as u32;
-    ix.units.push(UnitRec { entry: pc, host: at, lo, hi, alive: true });
+    ix.units.push(UnitRec { entry: pc, host: at, lo, hi, alive: true, returns: returns.clone() });
     for page in (lo >> 14)..=((hi - 1) >> 14) {
         ix.pages.entry(page).or_default().push(id);
     }
     drop(ix_guard);
     let mut g = BLOCKS.write().unwrap();
-    g.get_or_insert_with(FastMap::default).insert(pc, at);
+    let blocks = g.get_or_insert_with(FastMap::default);
+    blocks.insert(pc, at);
+    for (next, host) in returns {
+        blocks.entry(next).or_insert(host);
+    }
     at
 }
 
@@ -440,20 +526,24 @@ pub fn invalidate_range(addr: u64, len: u64) {
     }
     let mut blocks = BLOCKS.write().unwrap();
     for id in victims {
-        let (entry, host) = {
+        let entries = {
             let u = &mut ix.units[id as usize];
             u.alive = false;
-            (u.entry, u.host)
+            let mut e = std::mem::take(&mut u.returns);
+            e.push((u.entry, u.host));
+            e
         };
-        if let Some(m) = blocks.as_mut() {
-            if m.get(&entry) == Some(&host) {
-                m.remove(&entry);
+        for (entry, host) in entries {
+            if let Some(m) = blocks.as_mut() {
+                if m.get(&entry) == Some(&host) {
+                    m.remove(&entry);
+                }
             }
-        }
-        if let Some(slots) = ix.incoming.remove(&host) {
-            for slot in slots {
-                if let Some(cont) = ix.slot_cont.get(&slot) {
-                    unsafe { std::ptr::write_volatile(slot as *mut u64, *cont) };
+            if let Some(slots) = ix.incoming.remove(&host) {
+                for slot in slots {
+                    if let Some(cont) = ix.slot_cont.get(&slot) {
+                        unsafe { std::ptr::write_volatile(slot as *mut u64, *cont) };
+                    }
                 }
             }
         }
@@ -493,7 +583,7 @@ pub(crate) fn promote(pc: u64, host: u64, lo: u64, hi: u64) {
         }
     }
     let id = ix.units.len() as u32;
-    ix.units.push(UnitRec { entry: pc, host, lo, hi, alive: true });
+    ix.units.push(UnitRec { entry: pc, host, lo, hi, alive: true, returns: Vec::new() });
     for page in (lo >> 14)..=((hi - 1) >> 14) {
         ix.pages.entry(page).or_default().push(id);
     }
@@ -820,7 +910,8 @@ mod tests {
             1
         }
         let code = [svc(HANDLED), SUBS, BNE_START, svc(STOP as u32)];
-        let page = vec![0u32; 1024];
+        // Leaked: translations are keyed by address and outlive a test.
+        let page = vec![0u32; 1024].leak();
         let start = (page.as_ptr() as u64 + 63) & !63;
         for (i, w) in code.iter().enumerate() {
             unsafe { ((start + i as u64 * 4) as *mut u32).write(*w) };
@@ -841,6 +932,108 @@ mod tests {
         });
         assert_eq!(cpu.x[0], ROUNDS);
         assert!(exited < ROUNDS / 2, "{exited} of {ROUNDS} left the JIT");
+    }
+
+    fn run_words(code: &[u32], setup: impl FnOnce(&mut Cpu)) -> Box<Cpu> {
+        const STOP: u16 = 1;
+        // Leaked: translations are keyed by address and outlive a test.
+        let page = vec![0u32; 1024].leak();
+        let start = (page.as_ptr() as u64 + 63) & !63;
+        for (i, w) in code.iter().enumerate() {
+            unsafe { ((start + i as u64 * 4) as *mut u32).write(*w) };
+        }
+        let mut cpu = Cpu::new();
+        cpu.pc = start;
+        setup(&mut cpu);
+        super::run(&mut cpu, &mut |_: &mut Cpu, exit: Exit| match exit {
+            Exit::Svc(STOP) => false,
+            other => panic!("unexpected {other:?}"),
+        });
+        cpu
+    }
+
+    const SVC_STOP: u32 = 0xD400_0021;
+    const SVC_BAD: u32 = 0xD400_0041;
+    const RET: u32 = 0xD65F_03C0;
+
+    /// Recursion deeper than the host-call stack allowance still returns to
+    /// every caller.
+    #[test]
+    fn deep_recursion_returns_to_each_caller() {
+        const DEPTH: u64 = 200_000;
+        let code = [
+            0x9400_0002, // bl f
+            SVC_STOP,
+            0xB400_00C1, // f: cbz x1, done
+            0xF81F_0FFE, // str x30, [sp, #-16]!
+            0xD100_0421, // sub x1, x1, #1
+            0x97FF_FFFD, // bl f
+            0xF841_07FE, // ldr x30, [sp], #16
+            0x9100_0400, // add x0, x0, #1
+            RET,         // done
+        ];
+        let stack = vec![0u64; DEPTH as usize * 2 + 16];
+        let cpu = run_words(&code, |cpu| {
+            cpu.x[1] = DEPTH;
+            cpu.x[31] = (stack.as_ptr() as u64 + stack.len() as u64 * 8) & !15;
+        });
+        assert_eq!(cpu.x[0], DEPTH);
+    }
+
+    /// Code after a call sees the registers the callee wrote.
+    #[test]
+    fn code_after_call_sees_callee_writes() {
+        const ROUNDS: u64 = 100_000;
+        let code = [
+            0xD280_00A1, // loop: mov x1, #5
+            0x9100_0422, // add x2, x1, #1
+            0x9400_0005, // bl f
+            0x8B01_0000, // add x0, x0, x1
+            0xF100_079C, // subs x28, x28, #1
+            0x54FF_FF61, // b.ne loop
+            SVC_STOP,
+            0xD280_00E1, // f: mov x1, #7
+            RET,
+        ];
+        let cpu = run_words(&code, |cpu| cpu.x[28] = ROUNDS);
+        assert_eq!(cpu.x[0], 7 * ROUNDS);
+    }
+
+    /// A block ending right after a call leaves for the next block; the return
+    /// site is no entry for it, which would lead back to itself.
+    #[test]
+    fn call_ending_a_full_block_is_no_entry() {
+        let mut code = vec![0x9100_0463u32; crate::emit::MAX_BLOCK_INSNS - 1]; // add x3, x3, #1
+        code.push(0x9400_0002); // bl f
+        code.push(SVC_STOP);
+        code.push(RET); // f
+        // Leaked: translations are keyed by address and outlive a test.
+        let page = vec![0u32; 1024].leak();
+        let start = (page.as_ptr() as u64 + 63) & !63;
+        for (i, w) in code.iter().enumerate() {
+            unsafe { ((start + i as u64 * 4) as *mut u32).write(*w) };
+        }
+        let u = super::emit_unit(start, 0);
+        assert!(u.returns.is_empty());
+    }
+
+    /// A RET to somewhere other than its call site (longjmp) goes there.
+    #[test]
+    fn return_elsewhere_skips_the_call_site() {
+        const ROUNDS: u64 = 100_000;
+        let code = [
+            0x9400_0003, // loop: bl f
+            SVC_BAD,
+            SVC_BAD,
+            0x1000_005E, // f: adr x30, other
+            RET,
+            0x9100_0400, // other: add x0, x0, #1
+            0xF100_079C, // subs x28, x28, #1
+            0x54FF_FF21, // b.ne loop
+            SVC_STOP,
+        ];
+        let cpu = run_words(&code, |cpu| cpu.x[28] = ROUNDS);
+        assert_eq!(cpu.x[0], ROUNDS);
     }
 
     // Differential runs against the interpreter; one test per upstream class.
