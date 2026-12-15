@@ -796,6 +796,53 @@ pub fn run(cpu: &mut Cpu, mut on_exit: OnExit) {
 
 #[cfg(test)]
 mod tests {
+    use maclator_core::cpu::Cpu;
+    use maclator_core::interp::Exit;
+
+    /// Once translated, an `svc` the embedder's handler takes runs inline
+    /// instead of reaching `on_exit`.
+    #[test]
+    fn handled_svc_continues_inline() {
+        const HANDLED: u32 = 7;
+        const STOP: u16 = 1;
+        const ROUNDS: u64 = 100_000;
+        const SUBS: u32 = 0xF100_079C; // subs x28, x28, #1
+        const BNE_START: u32 = 0x54FF_FFC1; // b.ne .-8
+        const fn svc(imm: u32) -> u32 {
+            0xD400_0001 | (imm << 5)
+        }
+        extern "C" fn handler(cpu: *mut Cpu, imm: u32, _next: u64) -> u64 {
+            if imm != HANDLED {
+                return 0;
+            }
+            // SAFETY: the JIT passes the running Cpu.
+            unsafe { (*cpu).x[0] += 1 };
+            1
+        }
+        let code = [svc(HANDLED), SUBS, BNE_START, svc(STOP as u32)];
+        let page = vec![0u32; 1024];
+        let start = (page.as_ptr() as u64 + 63) & !63;
+        for (i, w) in code.iter().enumerate() {
+            unsafe { ((start + i as u64 * 4) as *mut u32).write(*w) };
+        }
+        let mut cpu = Cpu::new();
+        cpu.pc = start;
+        cpu.x[28] = ROUNDS;
+        cpu.helpers[crate::emit::HELPER_SVC] = handler as *const () as usize as u64;
+        let mut exited = 0;
+        super::run(&mut cpu, &mut |cpu: &mut Cpu, exit: Exit| match exit {
+            Exit::Svc(imm) if imm as u32 == HANDLED => {
+                exited += 1;
+                cpu.x[0] += 1;
+                true
+            }
+            Exit::Svc(STOP) => false,
+            other => panic!("unexpected {other:?}"),
+        });
+        assert_eq!(cpu.x[0], ROUNDS);
+        assert!(exited < ROUNDS / 2, "{exited} of {ROUNDS} left the JIT");
+    }
+
     // Differential runs against the interpreter; one test per upstream class.
     macro_rules! classes {
         ($($name:ident => $class:literal, $count:literal;)*) => {$(

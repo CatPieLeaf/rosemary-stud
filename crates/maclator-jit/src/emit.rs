@@ -26,6 +26,9 @@ const _: () = {
 
 pub const HELPER_INTERP: usize = 0;
 pub const HELPER_COMMPAGE: usize = 1;
+/// The embedder's `svc` handler, `fn(cpu, imm, next_pc) -> handled`; when
+/// it handles one, execution continues without leaving the JIT.
+pub const HELPER_SVC: usize = 2;
 
 pub const EXIT_CONTINUE: u64 = 0;
 pub const EXIT_SVC: u64 = 1;
@@ -2001,6 +2004,19 @@ impl<'a> E<'a> {
         if insn & 0xFFE0_001F == 0xD400_0001 {
             // SVC
             let imm = bits(insn, 20, 5);
+            let mut slow = self.u.a.create_label();
+            a!(self, cmp(qword_ptr(r15 + off::helper(HELPER_SVC)), 0));
+            a!(self, je(slow));
+            a!(self, mov(rdi, r15));
+            a!(self, mov(esi, imm));
+            self.mov_imm(rdx, next);
+            a!(self, call(qword_ptr(r15 + off::helper(HELPER_SVC))));
+            self.rc_clear();
+            self.vc_reload();
+            a!(self, test(eax, eax));
+            a!(self, jz(slow));
+            self.goto(next);
+            a!(self, set_label(&mut slow));
             self.mov_imm(rax, next);
             a!(self, mov(qword_ptr(r15 + off::PC), rax));
             a!(self, mov(qword_ptr(r15 + off::EXIT_REASON), EXIT_SVC as i32));
