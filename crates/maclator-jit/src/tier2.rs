@@ -546,8 +546,21 @@ impl<'a, 'b> Lifter<'a, 'b> {
         self.b.def_var(self.exit[0], pc);
         self.b.def_var(self.exit[1], r);
         self.b.def_var(self.exit[2], d);
-        let blk = *self.exit_block.get_or_insert_with(|| self.b.create_block());
+        let blk = match self.exit_block {
+            Some(blk) => blk,
+            None => {
+                let blk = self.cold_block();
+                *self.exit_block.insert(blk)
+            }
+        };
         self.b.ins().jump(blk, &[]);
+    }
+
+    /// A block off the hot path, laid out after it.
+    fn cold_block(&mut self) -> Block {
+        let blk = self.b.create_block();
+        self.b.set_cold_block(blk);
+        blk
     }
 
     /// Stores state, the next pc and the exit, and returns.
@@ -643,7 +656,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 .ins()
                 .icmp_imm_u(IntCC::UnsignedLessThan, budget, charge);
             let stay = self.b.create_block();
-            let exit = self.b.create_block();
+            let exit = self.cold_block();
             self.b.ins().brif(out, exit, &[], stay, &[]);
             self.b.switch_to_block(exit);
             self.leave_to(target);
@@ -658,7 +671,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
     fn dispatch(&mut self, target: Value) {
         let lo = *self.region.insns.keys().next().unwrap();
         let hi = *self.region.insns.keys().last().unwrap();
-        let other = self.b.create_block();
+        let other = self.cold_block();
         let mut switch = Switch::new();
         let mut arms = Vec::new();
         for pc in (lo..=hi).step_by(4) {
@@ -1035,9 +1048,13 @@ impl<'a, 'b> Lifter<'a, 'b> {
         self.b.def_var(self.interp[0], word);
         self.b.def_var(self.interp[1], pc);
         self.interp_next.insert(self.pc + 4);
-        let blk = *self
-            .interp_block
-            .get_or_insert_with(|| self.b.create_block());
+        let blk = match self.interp_block {
+            Some(blk) => blk,
+            None => {
+                let blk = self.cold_block();
+                *self.interp_block.insert(blk)
+            }
+        };
         self.b.ins().jump(blk, &[]);
     }
 
@@ -1065,7 +1082,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
             .ins()
             .call_indirect(sig, helper, &[self.cpu, word, pc]);
         let pending = self.b.inst_results(call)[0];
-        let stop = self.b.create_block();
+        let stop = self.cold_block();
         let go = self.b.create_block();
         self.b.ins().brif(pending, stop, &[], go, &[]);
         self.b.switch_to_block(stop);
@@ -1210,6 +1227,11 @@ impl<'a, 'b> Lifter<'a, 'b> {
             return self.interpret(insn);
         };
         let src = self.r(rn, ty);
+        if opc != 1 {
+            let res = self.extract(src, opc == 0, size, immr, imms, ty);
+            self.w(rd, res);
+            return self.fallthrough();
+        }
         let rot = if immr == 0 {
             src
         } else {
@@ -1236,6 +1258,68 @@ impl<'a, 'b> Lifter<'a, 'b> {
         };
         self.w(rd, res);
         self.fallthrough();
+    }
+
+    /// SBFM/UBFM as their aliases do it: an extend, a shift, or a field
+    /// extract or insert-in-zero as a mask and two shifts.
+    fn extract(
+        &mut self,
+        src: Value,
+        signed: bool,
+        size: u32,
+        immr: u32,
+        imms: u32,
+        ty: Type,
+    ) -> Value {
+        let mask = |len: u32| {
+            if len >= 64 {
+                -1i64
+            } else {
+                ((1u64 << len) - 1) as i64
+            }
+        };
+        if immr == 0 && matches!(imms, 7 | 15 | 31) && imms + 1 < size {
+            let narrow = [I8, I16, I32][(imms / 8).min(2) as usize];
+            let narrow = if imms == 31 { I32 } else { narrow };
+            let v = self.b.ins().ireduce(narrow, src);
+            return if signed {
+                self.b.ins().sextend(ty, v)
+            } else {
+                self.b.ins().uextend(ty, v)
+            };
+        }
+        if imms >= immr {
+            // xBFX, LSR, ASR: bits imms..immr to the bottom.
+            let len = imms - immr + 1;
+            if signed {
+                let up = size - 1 - imms;
+                let v = if up == 0 {
+                    src
+                } else {
+                    self.b.ins().ishl_imm_u(src, up as i64)
+                };
+                return self.b.ins().sshr_imm_u(v, (size - len) as i64);
+            }
+            let v = if immr == 0 {
+                src
+            } else {
+                self.b.ins().ushr_imm_u(src, immr as i64)
+            };
+            return if len == size {
+                v
+            } else {
+                self.b.ins().band_imm_u(v, mask(len))
+            };
+        }
+        // xBFIZ, LSL: the low imms+1 bits moved up to size-immr.
+        let len = imms + 1;
+        let v = if signed {
+            let v = self.b.ins().ishl_imm_u(src, (size - len) as i64);
+            self.b.ins().sshr_imm_u(v, (size - len) as i64)
+        } else {
+            self.b.ins().band_imm_u(src, mask(len))
+        };
+        self.b.ins().ishl_imm_u(v, (size - immr) as i64)
     }
 
     fn branch_sys(&mut self, insn: u32) {
@@ -1856,7 +1940,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
     fn fp(&mut self, insn: u32, op: impl FnOnce(&mut Self) -> Option<(u32, Value, Value)>) {
         let default = self.b.use_var(self.fp_default);
         let fast = self.b.create_block();
-        let slow = self.b.create_block();
+        let slow = self.cold_block();
         self.b.ins().brif(default, fast, &[], slow, &[]);
         self.b.switch_to_block(fast);
         if let Some((rd, res, nan)) = op(self) {
@@ -2339,6 +2423,11 @@ mod tests {
     #[test]
     fn data_processing_immediate() {
         assert!(differential(0x1C00_0000, 0x1000_0000, 20000, false) > 0);
+    }
+
+    #[test]
+    fn bitfield_moves() {
+        assert!(differential(0x1F80_0000, 0x1300_0000, 20000, false) > 0);
     }
 
     #[test]
