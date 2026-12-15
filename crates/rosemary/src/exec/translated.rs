@@ -5,6 +5,7 @@
 
 use std::cell::Cell;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use machish::fixups::SymbolRef;
 use machish::loader::Loader;
@@ -41,8 +42,13 @@ const fn svc(imm: u16) -> u32 {
 /// The guest-visible stubs and the host functions they stand for.
 struct Stubs {
     base: u64,
-    hosts: Mutex<Vec<u64>>,
 }
+
+/// Host functions by import index; a process has one stub table.
+static HOSTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// `HOSTS` for lookups on every import call, which must not take a lock.
+static HOST_FNS: [AtomicU64; MAX_IMPORTS] = [const { AtomicU64::new(0) }; MAX_IMPORTS];
 
 impl Stubs {
     fn new() -> Result<Self, VmError> {
@@ -67,10 +73,7 @@ impl Stubs {
                 ),
             });
         }
-        let stubs = Stubs {
-            base: base as u64,
-            hosts: Mutex::new(Vec::new()),
-        };
+        let stubs = Stubs { base: base as u64 };
         stubs.write(0, &[svc(RETURN_SVC), RET]);
         Ok(stubs)
     }
@@ -89,7 +92,7 @@ impl Stubs {
     }
 
     fn stub_for(&self, host: u64) -> u64 {
-        let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hosts = HOSTS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = hosts.iter().position(|&h| h == host) {
             return self.base + (i as u64 + 1) * STUB_BYTES;
         }
@@ -99,14 +102,15 @@ impl Stubs {
             "more function imports than the stub page holds"
         );
         hosts.push(host);
+        HOST_FNS[index].store(host, Ordering::Release);
         let slot = index as u64 + 1;
         self.write(slot, &[movz_x16(index as u32), svc(IMPORT_SVC), RET]);
         self.base + slot * STUB_BYTES
     }
 
-    fn host(&self, index: u64) -> Option<u64> {
-        let hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
-        hosts.get(index as usize).copied()
+    fn host(index: u64) -> Option<u64> {
+        let host = HOST_FNS.get(index as usize)?.load(Ordering::Acquire);
+        (host != 0).then_some(host)
     }
 }
 
@@ -214,11 +218,12 @@ impl Translated {
             *slot = arg;
         }
         cpu.x[30] = self.stubs.return_address();
+        cpu.helpers[maclator_jit::emit::HELPER_SVC] = host_svc as *const () as usize as u64;
         cpu.x[31] = sp;
         cpu.pc = entry;
         let mut failure = None;
         let mut on_exit = |cpu: &mut Cpu, exit: Exit| match exit {
-            Exit::Svc(IMPORT_SVC) => match self.call_host(cpu) {
+            Exit::Svc(IMPORT_SVC) => match Self::call_host(cpu) {
                 Ok(()) => true,
                 Err(e) => {
                     failure = Some(e);
@@ -240,14 +245,11 @@ impl Translated {
 
     // ponytail: integer and pointer arguments in x0-x5 only; floating point
     // arguments and results, and the seventh argument on, need the ABI table.
-    fn call_host(&self, cpu: &mut Cpu) -> Result<(), VmError> {
-        let host = self
-            .stubs
-            .host(cpu.x[16])
-            .ok_or_else(|| VmError::Interpret {
-                pc: cpu.pc,
-                what: format!("import stub {} has no host function", cpu.x[16]),
-            })?;
+    fn call_host(cpu: &mut Cpu) -> Result<(), VmError> {
+        let host = Stubs::host(cpu.x[16]).ok_or_else(|| VmError::Interpret {
+            pc: cpu.pc,
+            what: format!("import stub {} has no host function", cpu.x[16]),
+        })?;
         // SAFETY: the address a provider resolved for a function import.
         let f: extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64 =
             unsafe { std::mem::transmute(host as usize as *const ()) };
@@ -308,4 +310,13 @@ impl Execution for Translated {
     fn objc_realizer(&self) -> &dyn crate::objc::Realizer {
         unimplemented!("Objective-C for arm64 guests")
     }
+}
+
+/// Calls an import's host function from translated code without leaving
+/// the JIT; anything else, or a failing call, takes the exit path, which
+/// reports it.
+extern "C" fn host_svc(cpu: *mut Cpu, imm: u32, _next: u64) -> u64 {
+    // SAFETY: the JIT passes the Cpu of the thread it is running.
+    let cpu = unsafe { &mut *cpu };
+    (imm == IMPORT_SVC as u32 && Translated::call_host(cpu).is_ok()) as u64
 }
