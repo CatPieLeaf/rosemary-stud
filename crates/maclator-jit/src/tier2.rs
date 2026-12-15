@@ -8,16 +8,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
 
-use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{I8, I16, I32, I64};
-use cranelift_codegen::ir::{AbiParam, Block, Function, InstBuilder, MemFlagsData, Signature, Type, UserFuncName, Value};
+use cranelift_codegen::Context;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::types::{
+    F32, F32X4, F64, F64X2, I8, I8X16, I16, I16X8, I32, I32X4, I64, I64X2,
+};
+use cranelift_codegen::ir::{
+    AbiParam, AtomicRmwOp, Block, ConstantData, Endianness, Function, InstBuilder, MemFlagsData,
+    Signature, Type, UserFuncName, Value,
+};
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
-use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
-use maclator_core::cpu::{off, Cpu};
+use maclator_core::cpu::{Cpu, off};
 
-use crate::emit::{EXIT_CONTINUE, EXIT_PENDING, EXIT_SVC, HELPER_INTERP};
+use crate::emit::{EXIT_CONTINUE, EXIT_PENDING, EXIT_SVC, HELPER_INTERP, native_fma};
 
 /// Regions stay inside their entry's guest page, the unit maclator tracks
 /// translations and invalidation by.
@@ -30,7 +35,9 @@ static TRIED: Mutex<Option<BTreeSet<u64>>> = Mutex::new(None);
 
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MACLATOR_TIER2").as_deref() != Ok("0") && !crate::commpage_checks())
+    *ON.get_or_init(|| {
+        std::env::var("MACLATOR_TIER2").as_deref() != Ok("0") && !crate::commpage_checks()
+    })
 }
 
 /// `pc` was where a budget ran out: compile its loop once, if it has one,
@@ -46,27 +53,50 @@ pub fn sample(pc: u64) {
         }
     }
     let read = crate::guest_reader();
-    let Some(region) = discover(pc, &read) else { return };
+    let page = pc >> PAGE_SHIFT;
+    let seen = crate::translated_in(page << PAGE_SHIFT, (page + 1) << PAGE_SHIFT);
+    let Some(region) = discover(pc, &read, &seen) else {
+        return;
+    };
     let Some(code) = compile(&region) else { return };
-    let cache = crate::code_cache();
-    let func = cache.alloc(code.len() as u64);
-    // SAFETY: freshly allocated space in the RWX code cache.
-    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), func as *mut u8, code.len()) };
     let lo = *region.insns.keys().next().unwrap();
     let hi = *region.insns.keys().last().unwrap() + 4;
+    let bridges = {
+        // Tier 1 assembles at the cache cursor under this lock and asserts
+        // nothing else allocated meanwhile.
+        let _g = crate::TRANSLATE.lock().unwrap();
+        let func = place(&code);
+        let stubs: Option<Vec<(u64, u64)>> = region
+            .entries
+            .iter()
+            .map(|&e| Some((e, place(&bridge(func, e)?))))
+            .collect();
+        let Some(stubs) = stubs else { return };
+        stubs
+    };
     let mut tried = TRIED.lock().unwrap();
     let tried = tried.get_or_insert_with(BTreeSet::new);
-    for &entry in &region.entries {
-        let Some(stub) = bridge(func, entry) else { return };
-        let at = cache.alloc(stub.len() as u64);
-        // SAFETY: as above.
-        unsafe { std::ptr::copy_nonoverlapping(stub.as_ptr(), at as *mut u8, stub.len()) };
+    for (entry, at) in bridges {
         crate::promote(entry, at, lo, hi);
         tried.insert(entry);
     }
     if std::env::var_os("MACLATOR_STATS").is_some() {
-        eprintln!("[maclator] tier2: {:#x}: {} insns, {} entries, {} bytes", pc, region.insns.len(), region.entries.len(), code.len());
+        eprintln!(
+            "[maclator] tier2: {:#x}: {} insns, {} entries, {} bytes",
+            pc,
+            region.insns.len(),
+            region.entries.len(),
+            code.len()
+        );
     }
+}
+
+/// Copies `code` into the code cache; the caller holds `TRANSLATE`.
+fn place(code: &[u8]) -> u64 {
+    let at = crate::code_cache().alloc(code.len() as u64);
+    // SAFETY: freshly allocated space in the RWX code cache.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
+    at
 }
 
 /// Forgets which pcs were tried in written guest code.
@@ -124,6 +154,8 @@ enum Flow {
     Branch(u64),
     /// Calls out of the region; the callee returns to the next instruction.
     Call,
+    /// BR: anywhere execution has been.
+    Indirect,
     /// Leaves the region (register branches, svc, system).
     Leave,
 }
@@ -131,11 +163,19 @@ enum Flow {
 fn flow(pc: u64, insn: u32) -> Flow {
     if insn & 0x7C00_0000 == 0x1400_0000 {
         let target = pc.wrapping_add((sext((insn & 0x03FF_FFFF) as u64, 26) << 2) as u64);
-        return if insn & 0x8000_0000 != 0 { Flow::Call } else { Flow::Jump(target) };
+        return if insn & 0x8000_0000 != 0 {
+            Flow::Call
+        } else {
+            Flow::Jump(target)
+        };
     }
     if insn & 0xFF00_0010 == 0x5400_0000 {
         let target = pc.wrapping_add((sext(bits(insn, 23, 5) as u64, 19) << 2) as u64);
-        return if bits(insn, 3, 0) >= 14 { Flow::Jump(target) } else { Flow::Branch(target) };
+        return if bits(insn, 3, 0) >= 14 {
+            Flow::Jump(target)
+        } else {
+            Flow::Branch(target)
+        };
     }
     if insn & 0x7E00_0000 == 0x3400_0000 {
         return Flow::Branch(pc.wrapping_add((sext(bits(insn, 23, 5) as u64, 19) << 2) as u64));
@@ -145,6 +185,9 @@ fn flow(pc: u64, insn: u32) -> Flow {
     }
     if insn & 0xFFFF_FC1F == 0xD63F_0000 {
         return Flow::Call;
+    }
+    if insn & 0xFFFF_FC1F == 0xD61F_0000 {
+        return Flow::Indirect;
     }
     if crate::emit::is_terminator(insn) {
         return Flow::Leave;
@@ -158,11 +201,14 @@ struct RegionCode {
     /// Where tier 1 may come in: branch targets, fall-throughs after branches,
     /// and returns from calls.
     entries: Vec<u64>,
+    /// Region pcs a BR has been seen to reach.
+    indirect: Vec<u64>,
 }
 
 /// The loop through `entry`: instructions in its page that `entry` reaches
-/// and that reach `entry` back.
-fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>) -> Option<RegionCode> {
+/// and that reach `entry` back. A BR may go to any pc in `seen`, the
+/// profile of where execution has been.
+fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Option<RegionCode> {
     let page = entry >> PAGE_SHIFT;
     let mut insns = BTreeMap::new();
     let mut succ: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
@@ -178,6 +224,11 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>) -> Option<RegionCode>
             Flow::Jump(t) => vec![t],
             Flow::Branch(t) => vec![t, pc + 4],
             Flow::Call => vec![pc + 4],
+            Flow::Indirect => seen
+                .iter()
+                .copied()
+                .filter(|t| t >> PAGE_SHIFT == page)
+                .collect(),
             Flow::Leave => vec![],
         };
         work.extend(next.iter().copied());
@@ -203,10 +254,22 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>) -> Option<RegionCode>
     insns.retain(|pc, _| back.contains(pc));
     // A loop that calls out leaves tier 2 every iteration and pays the state
     // copy each time; tier 1's chained blocks do better there.
-    if insns.iter().any(|(&pc, &insn)| flow(pc, insn) == Flow::Call) {
+    if insns
+        .iter()
+        .any(|(&pc, &insn)| flow(pc, insn) == Flow::Call)
+    {
         return None;
     }
+    let indirect: Vec<u64> = if insns.values().any(|&i| i & 0xFFFF_FC1F == 0xD61F_0000) {
+        seen.iter()
+            .copied()
+            .filter(|t| insns.contains_key(t))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut entries = BTreeSet::from([entry]);
+    entries.extend(indirect.iter().copied());
     for (&pc, &insn) in &insns {
         let after = match flow(pc, insn) {
             Flow::Jump(t) => vec![t],
@@ -217,16 +280,47 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>) -> Option<RegionCode>
         entries.extend(after.into_iter().filter(|t| insns.contains_key(t)));
     }
     let entries = entries.into_iter().collect();
-    Some(RegionCode { entry, insns, entries })
+    Some(RegionCode {
+        entry,
+        insns,
+        entries,
+        indirect,
+    })
+}
+
+/// SIMD&FP data processing, or a load or store of a vector register.
+fn touches_v(insn: u32) -> bool {
+    (insn >> 25) & 7 == 7 || (insn & 0x0A00_0000 == 0x0800_0000 && bit(insn, 26) != 0)
 }
 
 impl RegionCode {
+    /// Vector registers named by the region's SIMD&FP instructions.
+    fn vregs(&self) -> Vec<usize> {
+        let mut used = [false; 32];
+        for &insn in self.insns.values().filter(|&&i| touches_v(i)) {
+            for r in [
+                bits(insn, 4, 0),
+                bits(insn, 9, 5),
+                bits(insn, 14, 10),
+                bits(insn, 20, 16),
+            ] {
+                used[r as usize] = true;
+            }
+        }
+        (0..32).filter(|&i| used[i]).collect()
+    }
+
     /// Every register an instruction of the region names in any operand
     /// field; the others are never read or written, so they stay in `Cpu`.
     fn regs(&self) -> Vec<usize> {
         let mut used = [false; 32];
         for &insn in self.insns.values() {
-            for r in [bits(insn, 4, 0), bits(insn, 9, 5), bits(insn, 14, 10), bits(insn, 20, 16)] {
+            for r in [
+                bits(insn, 4, 0),
+                bits(insn, 9, 5),
+                bits(insn, 14, 10),
+                bits(insn, 20, 16),
+            ] {
                 used[r as usize] = true;
             }
         }
@@ -240,7 +334,10 @@ fn isa() -> Option<&'static OwnedTargetIsa> {
         let mut flags = settings::builder();
         flags.set("opt_level", "speed").ok()?;
         flags.set("preserve_frame_pointers", "false").ok()?;
-        cranelift_native::builder().ok()?.finish(settings::Flags::new(flags)).ok()
+        cranelift_native::builder()
+            .ok()?
+            .finish(settings::Flags::new(flags))
+            .ok()
     })
     .as_ref()
 }
@@ -263,7 +360,12 @@ fn compile(region: &RegionCode) -> Option<Vec<u8>> {
     b.seal_all_blocks();
     b.finalize(isa.frontend_config());
     let mut ctx = Context::for_function(func);
-    let code = ctx.compile(&**isa, &mut Default::default()).ok()?;
+    let code = match ctx.compile(&**isa, &mut Default::default()) {
+        Ok(code) => code,
+        // A lifter bug, not a region property: tests must see it.
+        Err(e) if cfg!(test) => panic!("tier 2 built invalid IR: {:?}", e.inner),
+        Err(_) => return None,
+    };
     if !code.buffer.relocs().is_empty() {
         return None;
     }
@@ -275,11 +377,57 @@ struct Lifter<'a, 'b> {
     region: &'a RegionCode,
     cpu: Value,
     x: [Variable; 32],
+    v: [Variable; 32],
+    /// FPCR is the default, so host FP gives the guest's rounding.
+    fp_default: Variable,
     nzcv: [Variable; 4],
+    /// Operands of the last flag-setting operation and its `Kind::tag`.
+    fa: Variable,
+    fb: Variable,
+    fkind: Variable,
+    /// The kind here when every path agrees on it; `None` reads `fkind`.
+    kind: Option<Kind>,
+    /// The kind on every edge into a pc so far; `None` where they disagree.
+    edge_kinds: BTreeMap<u64, Option<Kind>>,
     budget: Variable,
+    /// The next pc, exit reason and exit data for the exit block.
+    exit: [Variable; 3],
+    exit_block: Option<Block>,
+    /// The instruction word and pc for the shared interpreter block.
+    interp: [Variable; 2],
+    interp_block: Option<Block>,
+    /// Where interpreted instructions continue; their kind is only known at
+    /// run time, as the shared block joins them late.
+    interp_next: BTreeSet<u64>,
     blocks: BTreeMap<u64, Block>,
     pc: u64,
     interpreted: usize,
+}
+
+/// What the guest's NZCV currently is: materialized in the flag variables,
+/// or still the operands of the last flag-setting operation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Mat,
+    Sub(bool),
+    Add(bool),
+    Logic(bool),
+}
+
+impl Kind {
+    const ALL: [Kind; 7] = [
+        Kind::Mat,
+        Kind::Sub(false),
+        Kind::Sub(true),
+        Kind::Add(false),
+        Kind::Add(true),
+        Kind::Logic(false),
+        Kind::Logic(true),
+    ];
+
+    fn tag(self) -> i64 {
+        Kind::ALL.iter().position(|&k| k == self).unwrap() as i64
+    }
 }
 
 const N: usize = 0;
@@ -292,16 +440,54 @@ fn mem() -> MemFlagsData {
     MemFlagsData::trusted()
 }
 
+/// `Cpu::v` is only 8-byte aligned.
+fn vmem() -> MemFlagsData {
+    MemFlagsData::new().with_notrap()
+}
+
+fn guest() -> MemFlagsData {
+    MemFlagsData::new()
+}
+
 impl<'a, 'b> Lifter<'a, 'b> {
     fn new(b: &'a mut FunctionBuilder<'b>, region: &'a RegionCode) -> Self {
         let x = std::array::from_fn(|_| b.declare_var(I64));
+        let v = std::array::from_fn(|_| b.declare_var(I8X16));
+        let fp_default = b.declare_var(I8);
         let nzcv = std::array::from_fn(|_| b.declare_var(I8));
+        let fa = b.declare_var(I64);
+        let fb = b.declare_var(I64);
+        let fkind = b.declare_var(I8);
         let budget = b.declare_var(I64);
+        let exit = std::array::from_fn(|_| b.declare_var(I64));
+        let interp = std::array::from_fn(|_| b.declare_var(I64));
         let entry = b.create_block();
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
         let cpu = b.block_params(entry)[0];
-        Lifter { b, region, cpu, x, nzcv, budget, blocks: BTreeMap::new(), pc: 0, interpreted: 0 }
+        Lifter {
+            b,
+            region,
+            cpu,
+            x,
+            v,
+            fp_default,
+            nzcv,
+            fa,
+            fb,
+            fkind,
+            kind: Some(Kind::Mat),
+            edge_kinds: BTreeMap::new(),
+            exit,
+            exit_block: None,
+            interp,
+            interp_block: None,
+            interp_next: BTreeSet::new(),
+            budget,
+            blocks: BTreeMap::new(),
+            pc: 0,
+            interpreted: 0,
+        }
     }
 
     fn load_state(&mut self) {
@@ -309,10 +495,26 @@ impl<'a, 'b> Lifter<'a, 'b> {
             let v = self.b.ins().load(I64, mem(), self.cpu, off::xreg(i) as i32);
             self.b.def_var(self.x[i], v);
         }
+        for i in self.region.vregs() {
+            let v = self
+                .b
+                .ins()
+                .load(I8X16, vmem(), self.cpu, off::vreg(i) as i32);
+            self.b.def_var(self.v[i], v);
+        }
+        let fpcr = self.b.ins().load(I64, mem(), self.cpu, off::FPCR as i32);
+        let default = self.b.ins().icmp_imm_s(IntCC::Equal, fpcr, 0);
+        self.b.def_var(self.fp_default, default);
         for f in 0..4 {
-            let v = self.b.ins().load(I8, mem(), self.cpu, FLAG_OFFSETS[f] as i32);
+            let v = self
+                .b
+                .ins()
+                .load(I8, mem(), self.cpu, FLAG_OFFSETS[f] as i32);
             self.b.def_var(self.nzcv[f], v);
         }
+        let mat = self.b.ins().iconst(I8, Kind::Mat.tag());
+        self.b.def_var(self.fkind, mat);
+        self.kind = Some(Kind::Mat);
         let v = self.b.ins().load(I64, mem(), self.cpu, off::BUDGET as i32);
         self.b.def_var(self.budget, v);
     }
@@ -322,22 +524,46 @@ impl<'a, 'b> Lifter<'a, 'b> {
             let v = self.b.use_var(self.x[i]);
             self.b.ins().store(mem(), v, self.cpu, off::xreg(i) as i32);
         }
+        for i in self.region.vregs() {
+            let v = self.b.use_var(self.v[i]);
+            self.b.ins().store(vmem(), v, self.cpu, off::vreg(i) as i32);
+        }
+        let flags = self.materialized();
         for f in 0..4 {
-            let v = self.b.use_var(self.nzcv[f]);
-            self.b.ins().store(mem(), v, self.cpu, FLAG_OFFSETS[f] as i32);
+            self.b
+                .ins()
+                .store(mem(), flags[f], self.cpu, FLAG_OFFSETS[f] as i32);
         }
         let v = self.b.use_var(self.budget);
         self.b.ins().store(mem(), v, self.cpu, off::BUDGET as i32);
     }
 
-    /// Stores state, the next pc and the exit, and returns to the dispatcher.
+    /// Leaves for the dispatcher through the region's one exit block, so
+    /// the state stores exist once rather than at every exit.
     fn leave(&mut self, pc: Value, reason: u64, data: u64) {
-        self.store_state();
-        self.b.ins().store(mem(), pc, self.cpu, off::PC as i32);
         let r = self.b.ins().iconst(I64, reason as i64);
-        self.b.ins().store(mem(), r, self.cpu, off::EXIT_REASON as i32);
         let d = self.b.ins().iconst(I64, data as i64);
-        self.b.ins().store(mem(), d, self.cpu, off::EXIT_DATA as i32);
+        self.b.def_var(self.exit[0], pc);
+        self.b.def_var(self.exit[1], r);
+        self.b.def_var(self.exit[2], d);
+        let blk = *self.exit_block.get_or_insert_with(|| self.b.create_block());
+        self.b.ins().jump(blk, &[]);
+    }
+
+    /// Stores state, the next pc and the exit, and returns.
+    fn finish_exit(&mut self) {
+        let Some(blk) = self.exit_block else { return };
+        self.b.switch_to_block(blk);
+        self.kind = None;
+        self.store_state();
+        for (var, at) in self
+            .exit
+            .into_iter()
+            .zip([off::PC, off::EXIT_REASON, off::EXIT_DATA])
+        {
+            let v = self.b.use_var(var);
+            self.b.ins().store(mem(), v, self.cpu, at as i32);
+        }
         self.b.ins().return_(&[]);
     }
 
@@ -347,6 +573,10 @@ impl<'a, 'b> Lifter<'a, 'b> {
     }
 
     fn lift(&mut self) {
+        // The operands are only read under their own kind; any value will do.
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.def_var(self.fa, zero);
+        self.b.def_var(self.fb, zero);
         self.load_state();
         let pcs: Vec<u64> = self.region.insns.keys().copied().collect();
         for &pc in &pcs {
@@ -361,14 +591,34 @@ impl<'a, 'b> Lifter<'a, 'b> {
         let unknown = self.b.create_block();
         switch.emit(self.b, at, unknown);
         self.b.switch_to_block(unknown);
-        self.b.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+        self.b
+            .ins()
+            .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+        // Where control can arrive from later code or from outside, the
+        // kind is only known at run time.
+        let mut merges: BTreeSet<u64> = self.region.entries.iter().copied().collect();
+        for (&pc, &insn) in &self.region.insns {
+            let targets = match flow(pc, insn) {
+                Flow::Jump(t) | Flow::Branch(t) => vec![t],
+                Flow::Indirect => self.region.indirect.clone(),
+                _ => vec![],
+            };
+            merges.extend(targets.into_iter().filter(|&t| t <= pc));
+        }
         for &pc in &pcs {
             let blk = self.blocks[&pc];
             self.b.switch_to_block(blk);
             self.pc = pc;
+            self.kind = if merges.contains(&pc) || self.interp_next.contains(&pc) {
+                None
+            } else {
+                self.edge_kinds.get(&pc).copied().flatten()
+            };
             let insn = self.region.insns[&pc];
             self.insn(insn);
         }
+        self.finish_interp();
+        self.finish_exit();
     }
 
     /// Continues at `target`: inside the region by a jump, charging the
@@ -378,12 +628,20 @@ impl<'a, 'b> Lifter<'a, 'b> {
             self.leave_to(target);
             return;
         };
+        let here = self.kind;
+        let joined = self.edge_kinds.entry(target).or_insert(here);
+        if *joined != here {
+            *joined = None;
+        }
         if target <= self.pc {
             let charge = ((self.pc - target) / 4 + 1) as i64;
             let budget = self.b.use_var(self.budget);
             let left = self.b.ins().iadd_imm_s(budget, -charge);
             self.b.def_var(self.budget, left);
-            let out = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, budget, charge);
+            let out = self
+                .b
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThan, budget, charge);
             let stay = self.b.create_block();
             let exit = self.b.create_block();
             self.b.ins().brif(out, exit, &[], stay, &[]);
@@ -392,6 +650,37 @@ impl<'a, 'b> Lifter<'a, 'b> {
             self.b.switch_to_block(stay);
         }
         self.b.ins().jump(blk, &[]);
+    }
+
+    /// A BR inside the region: a jump table over the region's words, so the
+    /// host predicts it like the guest's own table; targets the profile saw
+    /// are charged like direct branches, anything else leaves.
+    fn dispatch(&mut self, target: Value) {
+        let lo = *self.region.insns.keys().next().unwrap();
+        let hi = *self.region.insns.keys().last().unwrap();
+        let other = self.b.create_block();
+        let mut switch = Switch::new();
+        let mut arms = Vec::new();
+        for pc in (lo..=hi).step_by(4) {
+            let arm = if self.region.indirect.contains(&pc) {
+                let arm = self.b.create_block();
+                arms.push((pc, arm));
+                arm
+            } else {
+                other
+            };
+            switch.set_entry(((pc - lo) / 4) as u128, arm);
+        }
+        // Misaligned or out-of-range targets rotate to an index past the table.
+        let rel = self.b.ins().iadd_imm_s(target, -(lo as i64));
+        let index = self.b.ins().rotr_imm_u(rel, 2);
+        switch.emit(self.b, index, other);
+        for (pc, arm) in arms {
+            self.b.switch_to_block(arm);
+            self.goto(pc);
+        }
+        self.b.switch_to_block(other);
+        self.leave(target, EXIT_CONTINUE, 0);
     }
 
     fn branch(&mut self, cond: Value, target: u64) {
@@ -410,7 +699,11 @@ impl<'a, 'b> Lifter<'a, 'b> {
 
     /// A constant of `ty`, zero-extended as Cranelift wants narrow ones.
     fn k(&mut self, ty: Type, v: i64) -> Value {
-        let v = if ty == I64 { v } else { v & ((1i64 << ty.bits()) - 1) };
+        let v = if ty == I64 {
+            v
+        } else {
+            v & ((1i64 << ty.bits()) - 1)
+        };
         self.b.ins().iconst(ty, v)
     }
 
@@ -427,7 +720,11 @@ impl<'a, 'b> Lifter<'a, 'b> {
     /// Register `n` as `ty`; 31 is the stack pointer.
     fn rsp(&mut self, n: u32, ty: Type) -> Value {
         let v = self.b.use_var(self.x[n as usize]);
-        if ty == I64 { v } else { self.b.ins().ireduce(ty, v) }
+        if ty == I64 {
+            v
+        } else {
+            self.b.ins().ireduce(ty, v)
+        }
     }
 
     fn widen(&mut self, v: Value) -> Value {
@@ -450,21 +747,114 @@ impl<'a, 'b> Lifter<'a, 'b> {
         self.b.def_var(self.x[n as usize], v);
     }
 
-    fn flag(&mut self, f: usize) -> Value {
-        self.b.use_var(self.nzcv[f])
-    }
-
     fn set_flags(&mut self, n: Value, z: Value, c: Value, v: Value) {
         for (f, val) in [(N, n), (Z, z), (C, c), (V, v)] {
             self.b.def_var(self.nzcv[f], val);
         }
+        let mat = self.b.ins().iconst(I8, Kind::Mat.tag());
+        self.b.def_var(self.fkind, mat);
+        self.kind = Some(Kind::Mat);
+    }
+
+    /// Records a flag-setting operation without computing NZCV.
+    fn set_lazy(&mut self, kind: Kind, a: Value, b: Value) {
+        let a = self.widen(a);
+        let b = self.widen(b);
+        self.b.def_var(self.fa, a);
+        self.b.def_var(self.fb, b);
+        let tag = self.b.ins().iconst(I8, kind.tag());
+        self.b.def_var(self.fkind, tag);
+        self.kind = Some(kind);
     }
 
     fn set_nz(&mut self, res: Value) {
+        let wide = self.b.func.dfg.value_type(res) == I64;
+        self.set_lazy(Kind::Logic(wide), res, res);
+    }
+
+    /// The recorded operands at their width.
+    fn operands(&mut self, wide: bool) -> (Value, Value) {
+        let a = self.b.use_var(self.fa);
+        let b = self.b.use_var(self.fb);
+        if wide {
+            (a, b)
+        } else {
+            (self.b.ins().ireduce(I32, a), self.b.ins().ireduce(I32, b))
+        }
+    }
+
+    /// NZCV of a `kind` operation on `a` and `b`.
+    fn compute(&mut self, kind: Kind, a: Value, b: Value) -> [Value; 4] {
+        let zero = self.b.ins().iconst(I8, 0);
+        let (res, c, v) = match kind {
+            Kind::Sub(_) => {
+                let r = self.b.ins().isub(a, b);
+                let c = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, a, b);
+                let x = self.b.ins().bxor(a, b);
+                let y = self.b.ins().bxor(a, r);
+                let both = self.b.ins().band(x, y);
+                (
+                    r,
+                    c,
+                    self.b.ins().icmp_imm_s(IntCC::SignedLessThan, both, 0),
+                )
+            }
+            Kind::Add(_) => {
+                let r = self.b.ins().iadd(a, b);
+                let c = self.b.ins().icmp(IntCC::UnsignedLessThan, r, a);
+                let x = self.b.ins().bxor(a, r);
+                let y = self.b.ins().bxor(b, r);
+                let both = self.b.ins().band(x, y);
+                (
+                    r,
+                    c,
+                    self.b.ins().icmp_imm_s(IntCC::SignedLessThan, both, 0),
+                )
+            }
+            _ => (a, zero, zero),
+        };
         let n = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, res, 0);
         let z = self.b.ins().icmp_imm_s(IntCC::Equal, res, 0);
-        let zero = self.b.ins().iconst(I8, 0);
-        self.set_flags(n, z, zero, zero);
+        [n, z, c, v]
+    }
+
+    fn compute_recorded(&mut self, kind: Kind) -> [Value; 4] {
+        if kind == Kind::Mat {
+            return std::array::from_fn(|f| self.b.use_var(self.nzcv[f]));
+        }
+        let wide = matches!(kind, Kind::Sub(true) | Kind::Add(true) | Kind::Logic(true));
+        let (a, b) = self.operands(wide);
+        self.compute(kind, a, b)
+    }
+
+    /// NZCV as values, computed from the recorded operation if need be.
+    fn materialized(&mut self) -> [Value; 4] {
+        if let Some(kind) = self.kind {
+            return self.compute_recorded(kind);
+        }
+        let join = self.b.create_block();
+        for _ in 0..4 {
+            self.b.append_block_param(join, I8);
+        }
+        let tag = self.b.use_var(self.fkind);
+        let mut switch = Switch::new();
+        let mut arms = Vec::new();
+        for kind in Kind::ALL {
+            let arm = self.b.create_block();
+            switch.set_entry(kind.tag() as u128, arm);
+            arms.push((kind, arm));
+        }
+        let mat = arms[0].1;
+        switch.emit(self.b, tag, mat);
+        for (kind, arm) in arms {
+            self.b.switch_to_block(arm);
+            let flags = self.compute_recorded(kind);
+            let args: Vec<_> = flags.iter().map(|&v| v.into()).collect();
+            self.b.ins().jump(join, &args);
+        }
+        self.b.switch_to_block(join);
+        let p = self.b.block_params(join);
+        [p[0], p[1], p[2], p[3]]
     }
 
     fn not8(&mut self, v: Value) -> Value {
@@ -472,27 +862,54 @@ impl<'a, 'b> Lifter<'a, 'b> {
     }
 
     fn cond(&mut self, c: u32) -> Value {
+        // A condition on the compare that set the flags is one host compare.
+        if let Some(Kind::Sub(wide)) = self.kind {
+            let cc = match c {
+                0 => Some(IntCC::Equal),
+                1 => Some(IntCC::NotEqual),
+                2 => Some(IntCC::UnsignedGreaterThanOrEqual),
+                3 => Some(IntCC::UnsignedLessThan),
+                8 => Some(IntCC::UnsignedGreaterThan),
+                9 => Some(IntCC::UnsignedLessThanOrEqual),
+                10 => Some(IntCC::SignedGreaterThanOrEqual),
+                11 => Some(IntCC::SignedLessThan),
+                12 => Some(IntCC::SignedGreaterThan),
+                13 => Some(IntCC::SignedLessThanOrEqual),
+                _ => None,
+            };
+            if let Some(cc) = cc {
+                let (a, b) = self.operands(wide);
+                return self.b.ins().icmp(cc, a, b);
+            }
+        }
+        if let Some(Kind::Logic(wide)) = self.kind {
+            let cc = match c {
+                0 => Some(IntCC::Equal),
+                1 => Some(IntCC::NotEqual),
+                4 | 11 => Some(IntCC::SignedLessThan),
+                5 | 10 => Some(IntCC::SignedGreaterThanOrEqual),
+                12 => Some(IntCC::SignedGreaterThan),
+                13 => Some(IntCC::SignedLessThanOrEqual),
+                _ => None,
+            };
+            if let Some(cc) = cc {
+                let (r, _) = self.operands(wide);
+                return self.b.ins().icmp_imm_s(cc, r, 0);
+            }
+        }
+        let [n, z, cf, v] = self.materialized();
         let base = match c >> 1 {
-            0 => self.flag(Z),
-            1 => self.flag(C),
-            2 => self.flag(N),
-            3 => self.flag(V),
+            0 => z,
+            1 => cf,
+            2 => n,
+            3 => v,
             4 => {
-                let c = self.flag(C);
-                let z = self.flag(Z);
                 let nz = self.not8(z);
-                self.b.ins().band(c, nz)
+                self.b.ins().band(cf, nz)
             }
-            5 => {
-                let n = self.flag(N);
-                let v = self.flag(V);
-                self.b.ins().icmp(IntCC::Equal, n, v)
-            }
+            5 => self.b.ins().icmp(IntCC::Equal, n, v),
             6 => {
-                let n = self.flag(N);
-                let v = self.flag(V);
                 let ge = self.b.ins().icmp(IntCC::Equal, n, v);
-                let z = self.flag(Z);
                 let nz = self.not8(z);
                 self.b.ins().band(ge, nz)
             }
@@ -523,17 +940,24 @@ impl<'a, 'b> Lifter<'a, 'b> {
     }
 
     fn add_sub(&mut self, x: Value, y: Value, sub: bool, set: bool) -> Value {
-        if !set {
-            return if sub { self.b.ins().isub(x, y) } else { self.b.ins().iadd(x, y) };
-        }
-        if sub {
-            let ny = self.b.ins().bnot(y);
-            let one = self.b.ins().iconst(I8, 1);
-            self.add_with_carry(x, ny, one, true)
+        let res = if sub {
+            self.b.ins().isub(x, y)
         } else {
-            let zero = self.b.ins().iconst(I8, 0);
-            self.add_with_carry(x, y, zero, true)
+            self.b.ins().iadd(x, y)
+        };
+        if set {
+            let wide = self.b.func.dfg.value_type(x) == I64;
+            self.set_lazy(
+                if sub {
+                    Kind::Sub(wide)
+                } else {
+                    Kind::Add(wide)
+                },
+                x,
+                y,
+            );
         }
+        res
     }
 
     fn shift(&mut self, v: Value, ty: u32, amount: u32) -> Value {
@@ -557,10 +981,22 @@ impl<'a, 'b> Lifter<'a, 'b> {
             v
         } else {
             let narrow = self.b.ins().ireduce(from, v);
-            if option & 4 != 0 { self.b.ins().sextend(I64, narrow) } else { self.b.ins().uextend(I64, narrow) }
+            if option & 4 != 0 {
+                self.b.ins().sextend(I64, narrow)
+            } else {
+                self.b.ins().uextend(I64, narrow)
+            }
         };
-        let shifted = if shift != 0 { self.b.ins().ishl_imm_u(ext, shift as i64) } else { ext };
-        if ty == I64 { shifted } else { self.b.ins().ireduce(ty, shifted) }
+        let shifted = if shift != 0 {
+            self.b.ins().ishl_imm_u(ext, shift as i64)
+        } else {
+            ext
+        };
+        if ty == I64 {
+            shifted
+        } else {
+            self.b.ins().ireduce(ty, shifted)
+        }
     }
 
     fn address(&mut self, v: Value) -> Value {
@@ -575,6 +1011,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
             0b1010 | 0b1011 => self.branch_sys(insn),
             0b0101 | 0b1101 => self.dp_reg(insn),
             0b0100 | 0b0110 | 0b1100 | 0b1110 => self.ldst(insn),
+            0b0111 | 0b1111 => self.fp_simd(insn),
             _ => self.interpret(insn),
         }
     }
@@ -586,6 +1023,28 @@ impl<'a, 'b> Lifter<'a, 'b> {
             self.leave_to(self.pc);
             return;
         }
+        self.call_interp(insn);
+    }
+
+    /// The interpreter runs `insn` on flushed state, then the region goes
+    /// on at the next instruction. All sites share one block, so the state
+    /// flush exists once per region.
+    fn call_interp(&mut self, insn: u32) {
+        let word = self.b.ins().iconst(I64, insn as i64);
+        let pc = self.b.ins().iconst(I64, self.pc as i64);
+        self.b.def_var(self.interp[0], word);
+        self.b.def_var(self.interp[1], pc);
+        self.interp_next.insert(self.pc + 4);
+        let blk = *self
+            .interp_block
+            .get_or_insert_with(|| self.b.create_block());
+        self.b.ins().jump(blk, &[]);
+    }
+
+    fn finish_interp(&mut self) {
+        let Some(blk) = self.interp_block else { return };
+        self.b.switch_to_block(blk);
+        self.kind = None;
         self.store_state();
         let ptr = self.b.func.dfg.value_type(self.cpu);
         let mut sig = Signature::new(CallConv::SystemV);
@@ -594,10 +1053,17 @@ impl<'a, 'b> Lifter<'a, 'b> {
         sig.params.push(AbiParam::new(I64));
         sig.returns.push(AbiParam::new(I64));
         let sig = self.b.import_signature(sig);
-        let helper = self.b.ins().load(ptr, mem(), self.cpu, off::helper(HELPER_INTERP) as i32);
-        let word = self.b.ins().iconst(I32, insn as i64);
-        let pc = self.b.ins().iconst(I64, self.pc as i64);
-        let call = self.b.ins().call_indirect(sig, helper, &[self.cpu, word, pc]);
+        let helper = self
+            .b
+            .ins()
+            .load(ptr, mem(), self.cpu, off::helper(HELPER_INTERP) as i32);
+        let word = self.b.use_var(self.interp[0]);
+        let word = self.b.ins().ireduce(I32, word);
+        let pc = self.b.use_var(self.interp[1]);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(sig, helper, &[self.cpu, word, pc]);
         let pending = self.b.inst_results(call)[0];
         let stop = self.b.create_block();
         let go = self.b.create_block();
@@ -606,7 +1072,26 @@ impl<'a, 'b> Lifter<'a, 'b> {
         self.b.ins().return_(&[]);
         self.b.switch_to_block(go);
         self.load_state();
-        self.fallthrough();
+        let next = self.b.ins().iadd_imm_s(pc, 4);
+        let mut switch = Switch::new();
+        let mut arms = Vec::new();
+        for &t in &self.interp_next.clone() {
+            let arm = self.b.create_block();
+            switch.set_entry(t as u128, arm);
+            arms.push((t, arm));
+        }
+        let unknown = self.b.create_block();
+        switch.emit(self.b, next, unknown);
+        for (t, arm) in arms {
+            self.b.switch_to_block(arm);
+            self.kind = Some(Kind::Mat);
+            self.pc = t - 4;
+            self.goto(t);
+        }
+        self.b.switch_to_block(unknown);
+        self.b
+            .ins()
+            .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
     }
 
     fn dp_imm(&mut self, insn: u32) {
@@ -632,11 +1117,21 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 let a = self.rsp(rn, ty);
                 let y = self.k(ty, imm);
                 let res = self.add_sub(a, y, sub, set);
-                if set { self.w(rd, res) } else { self.wsp(rd, res) }
+                if set {
+                    self.w(rd, res)
+                } else {
+                    self.wsp(rd, res)
+                }
             }
             0b100 => {
                 let datasize = if sf { 64 } else { 32 };
-                let Some((wmask, _)) = maclator_core::interp::decode_bit_masks(bit(insn, 22), bits(insn, 15, 10), bits(insn, 21, 16), true, datasize) else {
+                let Some((wmask, _)) = maclator_core::interp::decode_bit_masks(
+                    bit(insn, 22),
+                    bits(insn, 15, 10),
+                    bits(insn, 21, 16),
+                    true,
+                    datasize,
+                ) else {
                     return self.interpret(insn);
                 };
                 let a = self.r(rn, ty);
@@ -665,14 +1160,17 @@ impl<'a, 'b> Lifter<'a, 'b> {
                     2 => self.k(ty, imm as i64),
                     3 => {
                         let old = self.r(rd, ty);
-                        let kept = self.b.ins().band_imm_u(old, !((0xFFFFu64) << (hw * 16)) as i64);
+                        let kept = self
+                            .b
+                            .ins()
+                            .band_imm_u(old, !((0xFFFFu64) << (hw * 16)) as i64);
                         self.b.ins().bor_imm_u(kept, imm as i64)
                     }
                     _ => return self.interpret(insn),
                 };
                 self.w(rd, res);
             }
-            0b110 => self.bitfield(insn, sf, ty, rd, rn),
+            0b110 => return self.bitfield(insn, sf, ty, rd, rn),
             0b111 => {
                 if bit(insn, 21) != 0 || bits(insn, 30, 29) != 0 || bit(insn, 22) != bit(insn, 31) {
                     return self.interpret(insn);
@@ -703,14 +1201,20 @@ impl<'a, 'b> Lifter<'a, 'b> {
         let opc = bits(insn, 30, 29);
         let immr = bits(insn, 21, 16);
         let imms = bits(insn, 15, 10);
-        if opc == 3 || bit(insn, 22) != bit(insn, 31) {
+        if opc == 3 || bit(insn, 22) != bit(insn, 31) || immr >= size || imms >= size {
             return self.interpret(insn);
         }
-        let Some((wmask, tmask)) = maclator_core::interp::decode_bit_masks(bit(insn, 22), imms, immr, false, size) else {
+        let Some((wmask, tmask)) =
+            maclator_core::interp::decode_bit_masks(bit(insn, 22), imms, immr, false, size)
+        else {
             return self.interpret(insn);
         };
         let src = self.r(rn, ty);
-        let rot = if immr == 0 { src } else { self.b.ins().rotr_imm_u(src, immr as i64) };
+        let rot = if immr == 0 {
+            src
+        } else {
+            self.b.ins().rotr_imm_u(src, immr as i64)
+        };
         let bot = self.b.ins().band_imm_u(rot, wmask as i64);
         let res = match opc {
             0 => {
@@ -743,22 +1247,36 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 } else if insn & 0x7E00_0000 == 0x3400_0000 {
                     let ty = if bit(insn, 31) != 0 { I64 } else { I32 };
                     let v = self.r(bits(insn, 4, 0), ty);
-                    let cc = if bit(insn, 24) != 0 { IntCC::NotEqual } else { IntCC::Equal };
+                    let cc = if bit(insn, 24) != 0 {
+                        IntCC::NotEqual
+                    } else {
+                        IntCC::Equal
+                    };
                     self.b.ins().icmp_imm_s(cc, v, 0)
                 } else {
                     let b = (bit(insn, 31) << 5) | bits(insn, 23, 19);
                     let v = self.r(bits(insn, 4, 0), I64);
                     let t = self.b.ins().band_imm_u(v, 1i64 << b);
-                    let cc = if bit(insn, 24) != 0 { IntCC::NotEqual } else { IntCC::Equal };
+                    let cc = if bit(insn, 24) != 0 {
+                        IntCC::NotEqual
+                    } else {
+                        IntCC::Equal
+                    };
                     self.b.ins().icmp_imm_s(cc, t, 0)
                 };
                 return self.branch(cond, t);
             }
-            Flow::Next | Flow::Call | Flow::Leave => {}
+            Flow::Indirect if !self.region.indirect.is_empty() => {
+                let target = self.r(bits(insn, 9, 5), I64);
+                return self.dispatch(target);
+            }
+            _ => {}
         }
         // BL: link and leave for the callee.
         if insn & 0xFC00_0000 == 0x9400_0000 {
-            let target = self.pc.wrapping_add((sext((insn & 0x03FF_FFFF) as u64, 26) << 2) as u64);
+            let target = self
+                .pc
+                .wrapping_add((sext((insn & 0x03FF_FFFF) as u64, 26) << 2) as u64);
             let link = self.b.ins().iconst(I64, (self.pc + 4) as i64);
             self.w(30, link);
             return self.leave_to(target);
@@ -858,7 +1376,11 @@ impl<'a, 'b> Lifter<'a, 'b> {
             let a = self.rsp(rn, ty);
             let m = self.extend(rm, bits(insn, 15, 13), shift, ty);
             let res = self.add_sub(a, m, bit(insn, 30) != 0, set);
-            if set { self.w(rd, res) } else { self.wsp(rd, res) }
+            if set {
+                self.w(rd, res)
+            } else {
+                self.wsp(rd, res)
+            }
             return self.fallthrough();
         }
         if op1 == 0 {
@@ -872,7 +1394,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 if bit(insn, 30) != 0 {
                     m = self.b.ins().bnot(m);
                 }
-                let c = self.flag(C);
+                let c = self.materialized()[C];
                 let res = self.add_with_carry(a, m, c, bit(insn, 29) != 0);
                 self.w(rd, res);
             }
@@ -884,17 +1406,20 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 } else {
                     self.r(rm, ty)
                 };
-                let saved: [Value; 4] = std::array::from_fn(|f| self.b.use_var(self.nzcv[f]));
                 let holds = self.cond(bits(insn, 15, 12));
-                self.add_sub(a, m, bit(insn, 30) != 0, true);
+                let wide = ty == I64;
+                let kind = if bit(insn, 30) != 0 {
+                    Kind::Sub(wide)
+                } else {
+                    Kind::Add(wide)
+                };
+                let computed = self.compute(kind, a, m);
                 let nzcv = bits(insn, 3, 0);
-                for (f, shift) in [(N, 3), (Z, 2), (C, 1), (V, 0)] {
-                    let computed = self.b.use_var(self.nzcv[f]);
-                    let imm = self.b.ins().iconst(I8, ((nzcv >> shift) & 1) as i64);
-                    let v = self.b.ins().select(holds, computed, imm);
-                    self.b.def_var(self.nzcv[f], v);
-                }
-                let _ = saved;
+                let picked: [Value; 4] = std::array::from_fn(|f| {
+                    let imm = self.b.ins().iconst(I8, ((nzcv >> (3 - f)) & 1) as i64);
+                    self.b.ins().select(holds, computed[f], imm)
+                });
+                self.set_flags(picked[N], picked[Z], picked[C], picked[V]);
             }
             0b0100 if bits(insn, 11, 11) == 0 && bit(insn, 29) == 0 => {
                 // CSEL/CSINC/CSINV/CSNEG
@@ -949,7 +1474,11 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 let res = match (bits(insn, 15, 10), sf) {
                     (0, _) => self.b.ins().bitrev(a),
                     (1, _) => {
-                        let m = if sf { 0x00FF_00FF_00FF_00FFu64 as i64 } else { 0x00FF_00FF };
+                        let m = if sf {
+                            0x00FF_00FF_00FF_00FFu64 as i64
+                        } else {
+                            0x00FF_00FF
+                        };
                         let hi = self.b.ins().ushr_imm_u(a, 8);
                         let hi = self.b.ins().band_imm_u(hi, m);
                         let lo = self.b.ins().band_imm_u(a, m);
@@ -981,7 +1510,11 @@ impl<'a, 'b> Lifter<'a, 'b> {
                         let m = self.r(rm, ty);
                         let p = self.b.ins().imul(a, m);
                         let acc = self.r(ra, ty);
-                        if o0 == 0 { self.b.ins().iadd(acc, p) } else { self.b.ins().isub(acc, p) }
+                        if o0 == 0 {
+                            self.b.ins().iadd(acc, p)
+                        } else {
+                            self.b.ins().isub(acc, p)
+                        }
                     }
                     (1 | 5, true) => {
                         let a = self.r(rn, I32);
@@ -993,7 +1526,11 @@ impl<'a, 'b> Lifter<'a, 'b> {
                         };
                         let p = self.b.ins().imul(a, m);
                         let acc = self.r(ra, I64);
-                        if o0 == 0 { self.b.ins().iadd(acc, p) } else { self.b.ins().isub(acc, p) }
+                        if o0 == 0 {
+                            self.b.ins().iadd(acc, p)
+                        } else {
+                            self.b.ins().isub(acc, p)
+                        }
                     }
                     (2, true) if o0 == 0 => {
                         let a = self.r(rn, I64);
@@ -1051,54 +1588,114 @@ impl<'a, 'b> Lifter<'a, 'b> {
         true
     }
 
+    /// One load or store of a general or vector register; `size` and `opc`
+    /// as the single-register encodings give them.
+    fn transfer(&mut self, vector: bool, size: u32, opc: u32, rt: u32, addr: Value) -> bool {
+        if !vector {
+            return self.access(size, opc, rt, addr);
+        }
+        let bytes = match (opc & 2, size) {
+            (0, _) => 1u32 << size,
+            (_, 0) => 16,
+            _ => return false,
+        };
+        let addr = self.address(addr);
+        if opc & 1 != 0 {
+            let v = if bytes == 16 {
+                self.b.ins().load(I8X16, guest(), addr, 0)
+            } else {
+                let ty = [I8, I16, I32, I64][bytes.trailing_zeros() as usize];
+                let v = self.b.ins().load(ty, guest(), addr, 0);
+                let v = self.widen(v);
+                self.lane0(I64X2, v)
+            };
+            self.wv(rt, v);
+        } else if bytes == 16 {
+            let v = self.vr(rt);
+            self.b.ins().store(guest(), v, addr, 0);
+        } else {
+            let v = self.vr(rt);
+            let v = self.cast(I64X2, v);
+            let v = self.b.ins().extractlane(v, 0);
+            let ty = [I8, I16, I32, I64][bytes.trailing_zeros() as usize];
+            let v = if ty == I64 {
+                v
+            } else {
+                self.b.ins().ireduce(ty, v)
+            };
+            self.b.ins().store(guest(), v, addr, 0);
+        }
+        true
+    }
+
+    /// log2 of the bytes one single-register access moves.
+    fn scale(vector: bool, size: u32, opc: u32) -> u32 {
+        if vector && opc & 2 != 0 { 4 } else { size }
+    }
+
     fn ldst(&mut self, insn: u32) {
         let rt = bits(insn, 4, 0);
         let rn = bits(insn, 9, 5);
         let vector = bit(insn, 26) != 0;
-        // Pairs: STP/LDP/LDPSW, offset, pre and post index.
-        if insn & 0x3A00_0000 == 0x2800_0000 && !vector {
+        // Pairs: STP/LDP/LDPSW and the no-allocate forms.
+        if insn & 0x3A00_0000 == 0x2800_0000 {
             let opc = bits(insn, 31, 30);
             let mode = bits(insn, 24, 23);
             let load = bit(insn, 22) != 0;
             let rt2 = bits(insn, 14, 10);
-            if opc == 3 || mode == 0 || (opc == 1 && !load) {
+            if opc == 3 || (!vector && opc == 1 && (!load || mode == 0)) || (load && rt == rt2) {
                 return self.interpret(insn);
             }
-            let wb = mode != 2;
-            if wb && rn != 31 && (rn == rt || rn == rt2) {
+            let wb = mode == 1 || mode == 3;
+            if !vector && wb && rn != 31 && (rn == rt || rn == rt2) {
                 return self.interpret(insn);
             }
-            let size = if opc == 2 { 3 } else { 2 };
-            let imm = sext(bits(insn, 21, 15) as u64, 7) << size;
+            let (scale, size, op) = match (vector, opc) {
+                (true, 2) => (4, 0, 2 | load as u32),
+                (true, _) => (2 + opc, 2 + opc, load as u32),
+                (false, 2) => (3, 3, load as u32),
+                (false, 1) => (2, 2, 2),
+                _ => (2, 2, load as u32),
+            };
+            let imm = sext(bits(insn, 21, 15) as u64, 7) << scale;
             let base = self.rsp(rn, I64);
-            let at = if mode == 1 { base } else { self.b.ins().iadd_imm_s(base, imm) };
-            let at2 = self.b.ins().iadd_imm_s(at, 1i64 << size);
-            let opc1 = if !load { 0 } else if opc == 1 { 2 } else { 1 };
-            if load && rt == rt2 {
-                return self.interpret(insn);
-            }
-            self.access(size, opc1, rt, at);
-            self.access(size, opc1, rt2, at2);
+            let at = if mode == 1 {
+                base
+            } else {
+                self.b.ins().iadd_imm_s(base, imm)
+            };
+            let at2 = self.b.ins().iadd_imm_s(at, 1i64 << scale);
+            self.transfer(vector, size, op, rt, at);
+            self.transfer(vector, size, op, rt2, at2);
             if wb {
                 let nb = self.b.ins().iadd_imm_s(base, imm);
                 self.wsp(rn, nb);
             }
             return self.fallthrough();
         }
-        if vector {
-            return self.interpret(insn);
+        // LSE atomics: LDADD/LDCLR/LDEOR/LDSET/SWP.
+        if insn & 0x3F20_0C00 == 0x3820_0000 {
+            return self.atomic(insn);
         }
         let size = bits(insn, 31, 30);
         let opc = bits(insn, 23, 22);
-        if size == 3 && opc >= 2 {
+        let offset_form = insn & 0x3B00_0000 == 0x3900_0000
+            || insn & 0x3B20_0C00 == 0x3800_0000
+            || insn & 0x3B20_0C00 == 0x3820_0800;
+        if !vector && size == 3 && opc == 2 && offset_form {
+            // PRFM/PRFUM: a hint.
+            return self.fallthrough();
+        }
+        if (!vector && size == 3 && opc == 3) || (vector && opc & 2 != 0 && size != 0) {
             return self.interpret(insn);
         }
+        let scale = Self::scale(vector, size, opc);
         // Unsigned offset.
         if insn & 0x3B00_0000 == 0x3900_0000 {
-            let imm = (bits(insn, 21, 10) as i64) << size;
+            let imm = (bits(insn, 21, 10) as i64) << scale;
             let base = self.rsp(rn, I64);
             let at = self.b.ins().iadd_imm_s(base, imm);
-            if !self.access(size, opc, rt, at) {
+            if !self.transfer(vector, size, opc, rt, at) {
                 return self.interpret(insn);
             }
             return self.fallthrough();
@@ -1108,12 +1705,16 @@ impl<'a, 'b> Lifter<'a, 'b> {
             let imm = sext(bits(insn, 20, 12) as u64, 9);
             let mode = bits(insn, 11, 10);
             let wb = mode == 1 || mode == 3;
-            if wb && rn != 31 && rn == rt && opc != 0 {
+            if !vector && wb && rn != 31 && rn == rt && opc != 0 {
                 return self.interpret(insn);
             }
             let base = self.rsp(rn, I64);
-            let at = if mode == 1 { base } else { self.b.ins().iadd_imm_s(base, imm) };
-            if !self.access(size, opc, rt, at) {
+            let at = if mode == 1 {
+                base
+            } else {
+                self.b.ins().iadd_imm_s(base, imm)
+            };
+            if !self.transfer(vector, size, opc, rt, at) {
                 return self.interpret(insn);
             }
             if wb {
@@ -1128,18 +1729,20 @@ impl<'a, 'b> Lifter<'a, 'b> {
             if option & 2 == 0 {
                 return self.interpret(insn);
             }
-            let shift = if bit(insn, 12) != 0 { size } else { 0 };
+            let shift = if bit(insn, 12) != 0 { scale } else { 0 };
             let base = self.rsp(rn, I64);
             let index = self.extend(bits(insn, 20, 16), option, shift, I64);
             let at = self.b.ins().iadd(base, index);
-            if !self.access(size, opc, rt, at) {
+            if !self.transfer(vector, size, opc, rt, at) {
                 return self.interpret(insn);
             }
             return self.fallthrough();
         }
         // Literal.
-        if insn & 0x3B00_0000 == 0x1800_0000 {
-            let at = self.pc.wrapping_add((sext(bits(insn, 23, 5) as u64, 19) << 2) as u64);
+        if insn & 0x3B00_0000 == 0x1800_0000 && !vector {
+            let at = self
+                .pc
+                .wrapping_add((sext(bits(insn, 23, 5) as u64, 19) << 2) as u64);
             let at = self.b.ins().iconst(I64, at as i64);
             let (size, opc) = match bits(insn, 31, 30) {
                 0 => (2, 1),
@@ -1149,6 +1752,349 @@ impl<'a, 'b> Lifter<'a, 'b> {
             };
             self.access(size, opc, rt, at);
             return self.fallthrough();
+        }
+        self.interpret(insn)
+    }
+
+    fn atomic(&mut self, insn: u32) {
+        let size = bits(insn, 31, 30);
+        let rs = bits(insn, 20, 16);
+        let rt = bits(insn, 4, 0);
+        let op = match (bit(insn, 15), bits(insn, 14, 12)) {
+            (0, 0) => AtomicRmwOp::Add,
+            (0, 1) => AtomicRmwOp::And,
+            (0, 2) => AtomicRmwOp::Xor,
+            (0, 3) => AtomicRmwOp::Or,
+            (1, 0) => AtomicRmwOp::Xchg,
+            _ => return self.interpret(insn),
+        };
+        let ty = [I8, I16, I32, I64][size as usize];
+        let mut x = self.r(rs, ty);
+        if bits(insn, 14, 12) == 1 && bit(insn, 15) == 0 {
+            // LDCLR clears the bits set in Rs.
+            x = self.b.ins().bnot(x);
+        }
+        let base = self.rsp(bits(insn, 9, 5), I64);
+        let addr = self.address(base);
+        // x86 locked operations are full barriers, as strong as any ordering.
+        let old = self.b.ins().atomic_rmw(ty, guest(), op, addr, x);
+        self.w(rt, old);
+        self.fallthrough();
+    }
+
+    // ---- SIMD and floating point ----
+
+    fn vr(&mut self, n: u32) -> Value {
+        self.b.use_var(self.v[n as usize])
+    }
+
+    fn wv(&mut self, n: u32, v: Value) {
+        let v = self.cast(I8X16, v);
+        self.b.def_var(self.v[n as usize], v);
+    }
+
+    fn cast(&mut self, ty: Type, v: Value) -> Value {
+        if self.b.func.dfg.value_type(v) == ty {
+            return v;
+        }
+        self.b.ins().bitcast(
+            ty,
+            MemFlagsData::new().with_endianness(Endianness::Little),
+            v,
+        )
+    }
+
+    /// `v` in lane 0 of a `ty` vector, the other lanes zero.
+    fn lane0(&mut self, ty: Type, v: Value) -> Value {
+        let v = self.b.ins().scalar_to_vector(ty, v);
+        self.cast(I8X16, v)
+    }
+
+    fn vconst(&mut self, bytes: [u8; 16]) -> Value {
+        let c = self
+            .b
+            .func
+            .dfg
+            .constants
+            .insert(ConstantData::from(&bytes[..]));
+        self.b.ins().vconst(I8X16, c)
+    }
+
+    /// Clears the upper half, as 64-bit vector forms do.
+    fn half(&mut self, q: bool, v: Value) -> Value {
+        if q {
+            return v;
+        }
+        let v = self.cast(I8X16, v);
+        let mut m = [0u8; 16];
+        m[..8].fill(0xFF);
+        let m = self.vconst(m);
+        self.b.ins().band(v, m)
+    }
+
+    fn fscalar(&mut self, n: u32, double: bool) -> Value {
+        let v = self.vr(n);
+        let v = self.cast(if double { F64X2 } else { F32X4 }, v);
+        self.b.ins().extractlane(v, 0)
+    }
+
+    fn nan_scalar(&mut self, r: Value) -> Value {
+        self.b.ins().fcmp(FloatCC::Unordered, r, r)
+    }
+
+    fn nan_vector(&mut self, r: Value, double: bool) -> Value {
+        let r = self.cast(if double { F64X2 } else { F32X4 }, r);
+        let m = self.b.ins().fcmp(FloatCC::Unordered, r, r);
+        self.b.ins().vany_true(m)
+    }
+
+    /// Host FP is used when FPCR is the default and the result is not a NaN,
+    /// where x86 and arm64 agree bit for bit; otherwise the interpreter does
+    /// the instruction, as tier 1 does.
+    /// FIXME (ACCURACY): FPSR's cumulative exception bits are not set on the
+    /// host path, as in tier 1.
+    fn fp(&mut self, insn: u32, op: impl FnOnce(&mut Self) -> Option<(u32, Value, Value)>) {
+        let default = self.b.use_var(self.fp_default);
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        self.b.ins().brif(default, fast, &[], slow, &[]);
+        self.b.switch_to_block(fast);
+        if let Some((rd, res, nan)) = op(self) {
+            let ok = self.b.create_block();
+            self.b.ins().brif(nan, slow, &[], ok, &[]);
+            self.b.switch_to_block(ok);
+            self.wv(rd, res);
+        }
+        self.fallthrough();
+        self.b.switch_to_block(slow);
+        self.call_interp(insn);
+    }
+
+    fn fp_simd(&mut self, insn: u32) {
+        let rd = bits(insn, 4, 0);
+        let rn = bits(insn, 9, 5);
+        let rm = bits(insn, 20, 16);
+        let ftype = bits(insn, 23, 22);
+        let double = ftype == 1;
+        let q = bit(insn, 30) != 0;
+        // FADD/FSUB/FMUL/FDIV/FNMUL (scalar).
+        if insn & 0xFF20_0C00 == 0x1E20_0800
+            && ftype <= 1
+            && matches!(bits(insn, 15, 12), 0..=3 | 8)
+        {
+            return self.fp(insn, |l| {
+                let n = l.fscalar(rn, double);
+                let m = l.fscalar(rm, double);
+                let r = match bits(insn, 15, 12) {
+                    0 => l.b.ins().fmul(n, m),
+                    1 => l.b.ins().fdiv(n, m),
+                    2 => l.b.ins().fadd(n, m),
+                    3 => l.b.ins().fsub(n, m),
+                    _ => {
+                        let p = l.b.ins().fmul(n, m);
+                        l.b.ins().fneg(p)
+                    }
+                };
+                let nan = l.nan_scalar(r);
+                let v = l.lane0(if double { F64X2 } else { F32X4 }, r);
+                Some((rd, v, nan))
+            });
+        }
+        // FMADD/FMSUB/FNMADD/FNMSUB.
+        if insn & 0xFF00_0000 == 0x1F00_0000 && ftype <= 1 && native_fma() {
+            let ra = bits(insn, 14, 10);
+            return self.fp(insn, |l| {
+                let mut n = l.fscalar(rn, double);
+                let m = l.fscalar(rm, double);
+                let mut a = l.fscalar(ra, double);
+                let (o1, o0) = (bit(insn, 21), bit(insn, 15));
+                if o0 != o1 {
+                    n = l.b.ins().fneg(n);
+                }
+                if o1 != 0 {
+                    a = l.b.ins().fneg(a);
+                }
+                let r = l.b.ins().fma(n, m, a);
+                let nan = l.nan_scalar(r);
+                let v = l.lane0(if double { F64X2 } else { F32X4 }, r);
+                Some((rd, v, nan))
+            });
+        }
+        // FCMP/FCMPE.
+        if insn & 0xFF20_FC07 == 0x1E20_2000 && ftype <= 1 && (bit(insn, 3) == 0 || rm == 0) {
+            return self.fp(insn, |l| {
+                let n = l.fscalar(rn, double);
+                let m = match (bit(insn, 3), double) {
+                    (0, _) => l.fscalar(rm, double),
+                    (_, true) => l.b.ins().f64const(0.0),
+                    _ => l.b.ins().f32const(0.0),
+                };
+                let nf = l.b.ins().fcmp(FloatCC::LessThan, n, m);
+                let zf = l.b.ins().fcmp(FloatCC::Equal, n, m);
+                let cf = l.b.ins().fcmp(FloatCC::UnorderedOrGreaterThanOrEqual, n, m);
+                let vf = l.b.ins().fcmp(FloatCC::Unordered, n, m);
+                l.set_flags(nf, zf, cf, vf);
+                None
+            });
+        }
+        // SCVTF/UCVTF from a general register.
+        if insn & 0x7F3E_FC00 == 0x1E22_0000 && ftype <= 1 {
+            let sf = bit(insn, 31) != 0;
+            return self.fp(insn, |l| {
+                let x = l.r(rn, if sf { I64 } else { I32 });
+                let to = if double { F64 } else { F32 };
+                let r = if bit(insn, 16) != 0 {
+                    l.b.ins().fcvt_from_uint(to, x)
+                } else {
+                    l.b.ins().fcvt_from_sint(to, x)
+                };
+                let v = l.lane0(if double { F64X2 } else { F32X4 }, r);
+                l.wv(rd, v);
+                None
+            });
+        }
+        // FMOV between general and FP registers.
+        if insn & 0x7F3E_FC00 == 0x1E26_0000 {
+            let sf = bit(insn, 31) != 0;
+            if sf != double || ftype > 1 {
+                return self.interpret(insn);
+            }
+            if bit(insn, 16) != 0 {
+                let x = self.r(rn, if sf { I64 } else { I32 });
+                let x = self.widen(x);
+                let v = self.lane0(I64X2, x);
+                self.wv(rd, v);
+            } else {
+                let v = self.vr(rn);
+                let v = self.cast(I64X2, v);
+                let x = self.b.ins().extractlane(v, 0);
+                let x = if sf { x } else { self.b.ins().ireduce(I32, x) };
+                self.w(rd, x);
+            }
+            return self.fallthrough();
+        }
+        // FMOV (register).
+        if insn & 0xFF3F_FC00 == 0x1E20_4000 && ftype <= 1 {
+            let ty = if double { I64X2 } else { I32X4 };
+            let v = self.vr(rn);
+            let v = self.cast(ty, v);
+            let x = self.b.ins().extractlane(v, 0);
+            let v = self.lane0(ty, x);
+            self.wv(rd, v);
+            return self.fallthrough();
+        }
+        // MOVI with a replicated byte or a 64-bit byte mask.
+        if insn & 0x9FF8_FC00 == 0x0F00_E400 {
+            let imm8 = ((bits(insn, 18, 16) << 5) | bits(insn, 9, 5)) as u8;
+            let mut bytes = [0u8; 16];
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = if bit(insn, 29) == 0 {
+                    imm8
+                } else if imm8 >> (i % 8) & 1 != 0 {
+                    0xFF
+                } else {
+                    0
+                };
+            }
+            if !q {
+                bytes[8..].fill(0);
+            }
+            let v = self.vconst(bytes);
+            self.wv(rd, v);
+            return self.fallthrough();
+        }
+        // AND/BIC/ORR/ORN/EOR (vector).
+        if insn & 0x9F20_FC00 == 0x0E20_1C00 && (bit(insn, 29) == 0 || bits(insn, 23, 22) == 0) {
+            let n = self.vr(rn);
+            let m = self.vr(rm);
+            let r = match (bit(insn, 29), bits(insn, 23, 22)) {
+                (1, _) => self.b.ins().bxor(n, m),
+                (_, 0) => self.b.ins().band(n, m),
+                (_, 1) => self.b.ins().band_not(n, m),
+                (_, 2) => self.b.ins().bor(n, m),
+                _ => self.b.ins().bor_not(n, m),
+            };
+            let r = self.half(q, r);
+            self.wv(rd, r);
+            return self.fallthrough();
+        }
+        // DUP (element), scalar and vector.
+        if insn & 0xFFE0_FC00 == 0x5E00_0400 || insn & 0xBFE0_FC00 == 0x0E00_0400 {
+            let imm5 = bits(insn, 20, 16);
+            let size = imm5.trailing_zeros();
+            if size > 3 || (size == 3 && !q && bit(insn, 28) == 0) {
+                return self.interpret(insn);
+            }
+            let ty = [I8X16, I16X8, I32X4, I64X2][size as usize];
+            let v = self.vr(rn);
+            let v = self.cast(ty, v);
+            let x = self.b.ins().extractlane(v, (imm5 >> (size + 1)) as u8);
+            let r = if bit(insn, 28) != 0 {
+                self.lane0(ty, x)
+            } else {
+                let s = self.b.ins().splat(ty, x);
+                self.half(q, s)
+            };
+            self.wv(rd, r);
+            return self.fallthrough();
+        }
+        // EXT: bytes from the pair Vm:Vn starting at imm4.
+        if insn & 0xBFE0_8400 == 0x2E00_0000 {
+            let imm = bits(insn, 14, 11);
+            if !q && imm >= 8 {
+                return self.interpret(insn);
+            }
+            let width = if q { 16 } else { 8 };
+            let mut mask = [0u8; 16];
+            for (i, m) in mask.iter_mut().enumerate().take(width as usize) {
+                let at = imm + i as u32;
+                // Shuffle indexes Vn as 0..16 and Vm as 16..32.
+                *m = if at < width { at } else { 16 + at - width } as u8;
+            }
+            let mask = self
+                .b
+                .func
+                .dfg
+                .immediates
+                .push(ConstantData::from(&mask[..]));
+            let n = self.vr(rn);
+            let m = self.vr(rm);
+            let r = self.b.ins().shuffle(n, m, mask);
+            let r = self.half(q, r);
+            self.wv(rd, r);
+            return self.fallthrough();
+        }
+        // FADD/FSUB/FMUL/FDIV/FMLA/FMLS (vector).
+        if insn & 0x9F20_C400 == 0x0E20_C400 {
+            let sz = bit(insn, 22) != 0;
+            let kind = (bit(insn, 29), bit(insn, 23), bits(insn, 15, 11));
+            let known = matches!(kind, (0, _, 0b11010) | (1, 0, 0b11011) | (1, 0, 0b11111))
+                || (matches!(kind, (0, _, 0b11001)) && native_fma());
+            if !known || (sz && !q) {
+                return self.interpret(insn);
+            }
+            return self.fp(insn, |l| {
+                let ty = if sz { F64X2 } else { F32X4 };
+                let n = l.vr(rn);
+                let n = l.cast(ty, n);
+                let m = l.vr(rm);
+                let m = l.cast(ty, m);
+                let r = match kind {
+                    (0, 0, 0b11010) => l.b.ins().fadd(n, m),
+                    (0, _, 0b11010) => l.b.ins().fsub(n, m),
+                    (1, _, 0b11011) => l.b.ins().fmul(n, m),
+                    (1, _, _) => l.b.ins().fdiv(n, m),
+                    (_, a, _) => {
+                        let d = l.vr(rd);
+                        let d = l.cast(ty, d);
+                        let n = if a != 0 { l.b.ins().fneg(n) } else { n };
+                        l.b.ins().fma(n, m, d)
+                    }
+                };
+                let r = l.half(q, r);
+                let nan = l.nan_vector(r, sz);
+                Some((rd, r, nan))
+            });
         }
         self.interpret(insn)
     }
@@ -1186,12 +2132,19 @@ mod tests {
     const SVC_OUT: u32 = 0xD400_0001;
 
     fn uses_counter(insn: u32) -> bool {
-        [bits(insn, 4, 0), bits(insn, 9, 5), bits(insn, 14, 10), bits(insn, 20, 16)].contains(&COUNTER)
+        [
+            bits(insn, 4, 0),
+            bits(insn, 9, 5),
+            bits(insn, 14, 10),
+            bits(insn, 20, 16),
+        ]
+        .contains(&COUNTER)
     }
 
     fn state(c: &Cpu) -> Vec<u64> {
         let mut v = c.x.to_vec();
         v.extend([c.nf as u64, c.zf as u64, c.cf as u64, c.vf as u64, c.pc]);
+        v.extend(c.v.iter().flatten());
         v
     }
 
@@ -1200,8 +2153,14 @@ mod tests {
     fn differential(mask: u32, val: u32, count: usize, memory: bool) -> usize {
         // SAFETY: private anonymous mappings for guest code and data.
         let region = unsafe {
-            libc::mmap(std::ptr::null_mut(), 2 << PAGE_SHIFT, libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0) as u64
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 << PAGE_SHIFT,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_ANON | libc::MAP_PRIVATE,
+                -1,
+                0,
+            ) as u64
         };
         let start = (region + (1 << PAGE_SHIFT) - 1) & !((1 << PAGE_SHIFT) - 1);
         let mut buf = vec![0u8; 1 << 20];
@@ -1217,32 +2176,43 @@ mod tests {
                 if bits(insn, 9, 5) == 31 {
                     insn &= !(31 << 5);
                 }
-                // Literals point outside the buffer; vector forms are not lifted.
-                if insn & 0x3B00_0000 == 0x1800_0000 || bit(insn, 26) != 0 {
-                    continue;
-                }
-                // Only the pair and single-register families are lifted; a load
-                // into its own base would address loaded data next iteration.
+                // Only the pair, single-register and atomic families are lifted;
+                // a general load into its own base would address loaded data
+                // next iteration.
                 let pair = insn & 0x3A00_0000 == 0x2800_0000;
+                let atomic = insn & 0x3F20_0C00 == 0x3820_0000;
                 let single = insn & 0x3B00_0000 == 0x3900_0000
                     || insn & 0x3B20_0000 == 0x3800_0000
                     || insn & 0x3B20_0C00 == 0x3820_0800;
-                if !pair && !single {
+                if !pair && !single && !atomic {
                     continue;
                 }
-                let load = if pair { bit(insn, 22) != 0 } else { bits(insn, 23, 22) != 0 };
+                let load = atomic
+                    || if pair {
+                        bit(insn, 22) != 0
+                    } else {
+                        bits(insn, 23, 22) != 0
+                    };
                 let rn = bits(insn, 9, 5);
-                if load && (bits(insn, 4, 0) == rn || (pair && bits(insn, 14, 10) == rn)) {
+                let into_base = bits(insn, 4, 0) == rn || (pair && bits(insn, 14, 10) == rn);
+                if load && bit(insn, 26) == 0 && into_base {
                     continue;
                 }
             }
-            for (i, w) in [insn, SUBS_COUNTER, BNE_BACK_TWO, SVC_OUT].iter().enumerate() {
+            for (i, w) in [insn, SUBS_COUNTER, BNE_BACK_TWO, SVC_OUT]
+                .iter()
+                .enumerate()
+            {
                 // SAFETY: inside the mapping above.
                 unsafe { ((start + i as u64 * 4) as *mut u32).write(*w) };
             }
             let mut init = Cpu::new();
             for i in 0..31 {
-                init.x[i] = if memory { bufp + 0x40000 + (rng.next() % 0x60000 & !15) } else { rng.val() };
+                init.x[i] = if memory {
+                    bufp + 0x40000 + (rng.next() % 0x60000 & !15)
+                } else {
+                    rng.val()
+                };
             }
             init.x[31] = bufp + 0x80000;
             if memory && insn & 0x3B20_0C00 == 0x3820_0800 {
@@ -1253,6 +2223,11 @@ mod tests {
                 init.x[rm] = rng.next() % 512;
             }
             init.x[COUNTER as usize] = ITERATIONS;
+            for i in 0..32 {
+                init.v[i] = [rng.val(), rng.val()];
+            }
+            // Mostly the default FPCR, sometimes another rounding mode.
+            init.fpcr = if rng.next() % 4 == 0 { 0x0040_0000 } else { 0 };
             init.set_nzcv((rng.next() % 16) as u32);
             init.pc = start;
             init.budget = crate::JIT_BUDGET;
@@ -1275,19 +2250,28 @@ mod tests {
             buf.copy_from_slice(&before);
 
             let read = |a: u64| Some(unsafe { (a as *const u32).read() });
-            let Some(code) = discover(start, &read).and_then(|r| compile(&r)) else { continue };
+            let Some(code) = discover(start, &read, &[]).and_then(|r| compile(&r)) else {
+                continue;
+            };
             lifted += 1;
-            let host = crate::code_cache().alloc(code.len() as u64);
-            unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), host as *mut u8, code.len()) };
+            let host = {
+                let _g = crate::TRANSLATE.lock().unwrap();
+                place(&code)
+            };
             let mut t = crate::cpu_clone(&init);
             t.budget = init.budget;
+            t.helpers[HELPER_INTERP] = crate::helper_interp as usize as u64;
             // SAFETY: `compile` built this function for `extern "sysv64" fn(*mut Cpu)`.
             let f: extern "sysv64" fn(*mut Cpu) = unsafe { std::mem::transmute(host as usize) };
             f(&mut *t);
             if state(&r) != state(&t) || buf != after_ref {
                 bad += 1;
                 if bad <= 8 {
-                    eprintln!("tier2 mismatch {:08x} {}", insn, maclator_core::disasm::disasm(insn));
+                    eprintln!(
+                        "tier2 mismatch {:08x} {}",
+                        insn,
+                        maclator_core::disasm::disasm(insn)
+                    );
                     for (i, (a, b)) in state(&r).iter().zip(state(&t)).enumerate() {
                         if *a != b {
                             eprintln!("  [{i}] interp {a:#x} tier2 {b:#x}");
@@ -1305,6 +2289,53 @@ mod tests {
         lifted
     }
 
+    /// A loop closed by BR through a profiled target.
+    #[test]
+    fn indirect_branch_loop() {
+        const SUBS: u32 = 0xF100_079C; // subs x28, x28, #1
+        const BEQ_EXIT: u32 = 0x5400_0060; // b.eq .+12
+        const ADR_START: u32 = 0x10FF_FFC1; // adr x1, .-8
+        const BR_X1: u32 = 0xD61F_0020; // br x1
+        let code = [SUBS, BEQ_EXIT, ADR_START, BR_X1, SVC_OUT];
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 << PAGE_SHIFT,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_ANON | libc::MAP_PRIVATE,
+                -1,
+                0,
+            ) as u64
+        };
+        let start = (page + (1 << PAGE_SHIFT) - 1) & !((1 << PAGE_SHIFT) - 1);
+        for (i, w) in code.iter().enumerate() {
+            unsafe { ((start + i as u64 * 4) as *mut u32).write(*w) };
+        }
+        let read = |a: u64| Some(unsafe { (a as *const u32).read() });
+        let region = discover(start, &read, &[start]).expect("BR closes the loop");
+        assert_eq!(region.indirect, vec![start]);
+        let code = compile(&region).expect("lifted");
+        let host = {
+            let _g = crate::TRANSLATE.lock().unwrap();
+            place(&code)
+        };
+        let mut init = Cpu::new();
+        init.x[COUNTER as usize] = 5;
+        init.pc = start;
+        init.budget = crate::JIT_BUDGET;
+        let mut r = crate::cpu_clone(&init);
+        while r.pc != start + 16 {
+            interp::step(&mut r).unwrap();
+        }
+        let mut t = crate::cpu_clone(&init);
+        t.budget = init.budget;
+        // SAFETY: `compile` built this function for `extern "sysv64" fn(*mut Cpu)`.
+        let f: extern "sysv64" fn(*mut Cpu) = unsafe { std::mem::transmute(host as usize) };
+        f(&mut *t);
+        assert_eq!(state(&r), state(&t));
+        unsafe { libc::munmap(page as *mut libc::c_void, 2 << PAGE_SHIFT) };
+    }
+
     #[test]
     fn data_processing_immediate() {
         assert!(differential(0x1C00_0000, 0x1000_0000, 20000, false) > 0);
@@ -1318,5 +2349,48 @@ mod tests {
     #[test]
     fn loads_and_stores() {
         assert!(differential(0x0A00_0000, 0x0800_0000, 20000, true) > 0);
+    }
+
+    #[test]
+    fn vector_loads_and_stores() {
+        assert!(differential(0x0E00_0000, 0x0C00_0000, 20000, true) > 0);
+    }
+
+    #[test]
+    fn atomics() {
+        assert!(differential(0x3F20_0C00, 0x3820_0000, 20000, true) > 0);
+    }
+
+    #[test]
+    fn fp_scalar_arithmetic() {
+        assert!(differential(0xFF20_0C00, 0x1E20_0800, 20000, false) > 0);
+    }
+
+    #[test]
+    fn fp_fused() {
+        assert!(differential(0xFF00_0000, 0x1F00_0000, 20000, false) > 0);
+    }
+
+    #[test]
+    fn fp_compare() {
+        assert!(differential(0xFF20_FC07, 0x1E20_2000, 20000, false) > 0);
+    }
+
+    #[test]
+    fn fp_conversions_and_moves() {
+        assert!(differential(0x7F30_FC00, 0x1E20_0000, 20000, false) > 0);
+        assert!(differential(0xFF3F_FC00, 0x1E20_4000, 2000, false) > 0);
+    }
+
+    #[test]
+    fn vector_fp() {
+        assert!(differential(0x9F20_C400, 0x0E20_C400, 20000, false) > 0);
+    }
+
+    #[test]
+    fn vector_moves_and_logic() {
+        assert!(differential(0x9F00_0400, 0x0E00_0400, 20000, false) > 0);
+        assert!(differential(0x9FF8_FC00, 0x0F00_E400, 2000, false) > 0);
+        assert!(differential(0xBFE0_8400, 0x2E00_0000, 2000, false) > 0);
     }
 }

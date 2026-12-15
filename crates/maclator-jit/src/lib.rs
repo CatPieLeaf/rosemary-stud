@@ -471,6 +471,13 @@ pub fn invalidate_range(addr: u64, len: u64) {
 
 /// Point an exit slot straight at the block for `pc`, remembering the link so the
 /// target can be unlinked if it is invalidated.
+/// Guest pcs in `lo..hi` that already have a translation: the targets
+/// execution has reached there so far.
+pub(crate) fn translated_in(lo: u64, hi: u64) -> Vec<u64> {
+    let blocks = BLOCKS.read().unwrap();
+    blocks.as_ref().map_or_else(Vec::new, |b| b.keys().copied().filter(|pc| (lo..hi).contains(pc)).collect())
+}
+
 /// Makes `host` the block for `pc` and unlinks chains into the old one, so
 /// they find `host` next time; invalidation of `lo..hi` drops it.
 pub(crate) fn promote(pc: u64, host: u64, lo: u64, hi: u64) {
