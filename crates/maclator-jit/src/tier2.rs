@@ -241,58 +241,23 @@ struct RegionCode {
     indirect: Vec<u64>,
 }
 
-/// The loop through `entry`: instructions in its page that `entry` reaches
-/// and that reach `entry` back. A BR may go to any pc in `seen`, the
-/// profile of where execution has been.
 /// `ret`, through x30.
 const RET_X30: u32 = 0xD65F_03C0;
-
-/// The RETs of the leaf function at `start`, when it can be inlined: it
-/// stays in `page`, calls nothing, leaves only by `ret` and never writes
-/// x30, so the link a BL put there is still the return address.
-fn leaf(start: u64, page: u64, read: &dyn Fn(u64) -> Option<u32>) -> Option<Vec<u64>> {
-    let mut seen = BTreeSet::new();
-    let mut rets = Vec::new();
-    let mut work = vec![start];
-    while let Some(pc) = work.pop() {
-        if pc >> PAGE_SHIFT != page {
-            return None;
-        }
-        if !seen.insert(pc) {
-            continue;
-        }
-        let insn = read(pc)?;
-        let fields = if is_ldst(insn) {
-            [bits(insn, 4, 0), bits(insn, 9, 5), bits(insn, 14, 10)]
-        } else {
-            [bits(insn, 4, 0); 3]
-        };
-        if insn != RET_X30 && fields.contains(&30) {
-            return None;
-        }
-        match flow(pc, insn) {
-            Flow::Next => work.push(pc + 4),
-            Flow::Jump(t) => work.push(t),
-            Flow::Branch(t) => work.extend([t, pc + 4]),
-            Flow::Leave if insn == RET_X30 => rets.push(pc),
-            _ => return None,
-        }
-    }
-    Some(rets)
-}
 
 /// A load or store; its base (writeback) and second register can change.
 fn is_ldst(insn: u32) -> bool {
     insn & 0x0A00_0000 == 0x0800_0000
 }
 
+/// The loop through `entry`: instructions in its page that `entry` reaches
+/// and that reach `entry` back, plus the bodies of the functions its BLs call
+/// (inlined: a BL writes its link to x30 and every RET dispatches on x30 over
+/// the links). A BR may go to any pc in `seen`, the profile of where
+/// execution has been.
 fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Option<RegionCode> {
     let page = entry >> PAGE_SHIFT;
     let mut insns = BTreeMap::new();
     let mut succ: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    let mut links = Vec::new();
-    let mut inlined = BTreeSet::new();
-    let mut rets = BTreeSet::new();
     let mut work = vec![entry];
     while let Some(pc) = work.pop() {
         if insns.contains_key(&pc) || pc >> PAGE_SHIFT != page {
@@ -304,16 +269,9 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Opti
             Flow::Next => vec![pc + 4],
             Flow::Jump(t) => vec![t],
             Flow::Branch(t) => vec![t, pc + 4],
-            Flow::Link(t) => match leaf(t, page, read) {
-                Some(r) => {
-                    rets.extend(r);
-                    links.push(pc + 4);
-                    inlined.insert(pc);
-                    vec![t, pc + 4]
-                }
-                None => vec![pc + 4],
-            },
-            Flow::Call => vec![pc + 4],
+            // A call is a step to its return site: callees join below and
+            // never connect unrelated code to the loop.
+            Flow::Link(_) | Flow::Call => vec![pc + 4],
             Flow::Indirect => seen
                 .iter()
                 .copied()
@@ -323,11 +281,6 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Opti
         };
         work.extend(next.iter().copied());
         succ.insert(pc, next);
-    }
-    for r in &rets {
-        if let Some(next) = succ.get_mut(r) {
-            next.extend(links.iter().copied());
-        }
     }
     let mut pred: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for (&from, tos) in &succ {
@@ -347,36 +300,76 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Opti
         return None;
     }
     insns.retain(|pc, _| back.contains(pc));
-    // A loop that calls out leaves tier 2 every iteration and pays the state
-    // copy each time; tier 1's chained blocks do better there.
-    if insns.iter().any(|(&pc, &insn)| match flow(pc, insn) {
-        Flow::Call => true,
-        Flow::Link(_) => !inlined.contains(&pc),
-        _ => false,
-    }) {
-        return None;
-    }
-    let indirect: Vec<u64> = if insns.values().any(|&i| i & 0xFFFF_FC1F == 0xD61F_0000) {
-        seen.iter()
-            .copied()
-            .filter(|t| insns.contains_key(t))
-            .collect()
-    } else {
-        Vec::new()
+    let indirect_in = |insns: &BTreeMap<u64, u32>| -> Vec<u64> {
+        if insns.values().any(|&i| i & 0xFFFF_FC1F == 0xD61F_0000) {
+            seen.iter()
+                .copied()
+                .filter(|t| insns.contains_key(t))
+                .collect()
+        } else {
+            Vec::new()
+        }
     };
+    // Tier 1 comes in at the loop only, never inside a callee other callers share.
     let mut entries = BTreeSet::from([entry]);
-    entries.extend(indirect.iter().copied());
+    entries.extend(indirect_in(&insns));
     for (&pc, &insn) in &insns {
         let after = match flow(pc, insn) {
             Flow::Jump(t) => vec![t],
-            Flow::Branch(t) | Flow::Link(t) => vec![t, pc + 4],
-            Flow::Call => vec![pc + 4],
+            Flow::Branch(t) => vec![t, pc + 4],
+            Flow::Link(_) | Flow::Call => vec![pc + 4],
             _ => vec![],
         };
         entries.extend(after.into_iter().filter(|t| insns.contains_key(t)));
     }
     let entries = entries.into_iter().collect();
-    links.retain(|l| insns.contains_key(l));
+    // Bodies of the called functions, nested calls included.
+    let mut calls: Vec<u64> = insns
+        .iter()
+        .filter_map(|(&pc, &insn)| match flow(pc, insn) {
+            Flow::Link(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    let mut inlined = BTreeSet::new();
+    while let Some(f) = calls.pop() {
+        if !inlined.insert(f) {
+            continue;
+        }
+        let mut work = vec![f];
+        while let Some(pc) = work.pop() {
+            if insns.contains_key(&pc) || pc >> PAGE_SHIFT != page {
+                continue;
+            }
+            let insn = read(pc)?;
+            insns.insert(pc, insn);
+            match flow(pc, insn) {
+                Flow::Next | Flow::Call => work.push(pc + 4),
+                Flow::Jump(t) => work.push(t),
+                Flow::Branch(t) => work.extend([t, pc + 4]),
+                Flow::Link(t) => {
+                    calls.push(t);
+                    work.push(pc + 4);
+                }
+                Flow::Indirect | Flow::Leave => {}
+            }
+        }
+    }
+    // A loop that calls out leaves tier 2 every iteration and pays the state
+    // copy each time; tier 1's chained blocks do better there.
+    if insns.iter().any(|(&pc, &insn)| match flow(pc, insn) {
+        Flow::Call => true,
+        Flow::Link(t) => !insns.contains_key(&t),
+        _ => false,
+    }) {
+        return None;
+    }
+    let links = insns
+        .iter()
+        .filter(|&(&pc, &insn)| matches!(flow(pc, insn), Flow::Link(_)))
+        .map(|(&pc, _)| pc + 4)
+        .collect();
+    let indirect = indirect_in(&insns);
     Some(RegionCode {
         entry,
         insns,
@@ -758,6 +751,21 @@ impl<'a, 'b> Lifter<'a, 'b> {
     /// Continues at `target`: inside the region by a jump, charging the
     /// budget on backward edges; outside it by leaving.
     fn goto(&mut self, target: u64) {
+        let charge = if target <= self.pc {
+            ((self.pc - target) / 4 + 1) as i64
+        } else {
+            0
+        };
+        self.goto_charging(target, charge);
+    }
+
+    /// An inlined call or return: one instruction of budget, whatever the
+    /// distance (a call to lower code is no loop of that span).
+    fn goto_call(&mut self, target: u64) {
+        self.goto_charging(target, 1);
+    }
+
+    fn goto_charging(&mut self, target: u64, charge: i64) {
         let Some(&blk) = self.blocks.get(&target) else {
             self.leave_to(target);
             return;
@@ -774,8 +782,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 *j = None;
             }
         }
-        if target <= self.pc {
-            let charge = ((self.pc - target) / 4 + 1) as i64;
+        if charge > 0 {
             let budget = self.b.use_var(self.budget);
             let left = self.b.ins().iadd_imm_s(budget, -charge);
             self.b.def_var(self.budget, left);
@@ -1492,7 +1499,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 .wrapping_add((sext((insn & 0x03FF_FFFF) as u64, 26) << 2) as u64);
             let link = self.b.ins().iconst(I64, (self.pc + 4) as i64);
             self.w(30, link);
-            return self.goto(target);
+            return self.goto_call(target);
         }
         // An inlined callee's RET continues at the call site's link.
         if insn & 0xFFFF_FC1F == 0xD65F_0000 && !self.region.links.is_empty() {
@@ -1503,7 +1510,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 let next = self.b.create_block();
                 self.b.ins().brif(hit, back, &[], next, &[]);
                 self.b.switch_to_block(back);
-                self.goto(link);
+                self.goto_call(link);
                 self.b.switch_to_block(next);
             }
             return self.leave(target, EXIT_CONTINUE, 0);
@@ -2654,6 +2661,67 @@ mod tests {
         f(&mut *t);
         assert_eq!(state(&r), state(&t));
         assert_eq!(t.x[0], 5);
+        unsafe { libc::munmap(page as *mut libc::c_void, 2 << PAGE_SHIFT) };
+    }
+
+    /// A loop calling a function that saves x30 on the stack and calls a
+    /// leaf twice keeps the whole call tree in the region.
+    #[test]
+    fn loop_calling_nested_functions_stays_in_region() {
+        const BL_MID: u32 = 0x9400_0004; // bl .+16
+        const SUBS: u32 = 0xF100_079C; // subs x28, x28, #1
+        const BNE_START: u32 = 0x54FF_FFC1; // b.ne .-8
+        #[rustfmt::skip]
+        let code = [
+            BL_MID, SUBS, BNE_START, SVC_OUT,
+            // mid: stp x20, x19, [sp, #-32]!; stp x29, x30, [sp, #16]; add x29, sp, #16;
+            // mov x19, x0; bl leaf; mov x20, x0; lsr x0, x19, #3; bl leaf;
+            // eor x0, x0, x20; ldp x29, x30, [sp, #16]; ldp x20, x19, [sp], #32; ret
+            0xA9BE_4FF4, 0xA901_7BFD, 0x9100_43FD, 0xAA00_03F3, 0x9400_0008, 0xAA00_03F4,
+            0xD343_FE60, 0x9400_0005, 0xCA14_0000, 0xA941_7BFD, 0xA8C2_4FF4, RET_X30,
+            // leaf: add x8, x0, x0, lsl #1; add x0, x8, #1; ret
+            0x8B00_0408, 0x9100_0500, RET_X30,
+        ];
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 << PAGE_SHIFT,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_ANON | libc::MAP_PRIVATE,
+                -1,
+                0,
+            ) as u64
+        };
+        let start = (page + (1 << PAGE_SHIFT) - 1) & !((1 << PAGE_SHIFT) - 1);
+        for (i, w) in code.iter().enumerate() {
+            unsafe { ((start + i as u64 * 4) as *mut u32).write(*w) };
+        }
+        let read = |a: u64| Some(unsafe { (a as *const u32).read() });
+        let region = discover(start, &read, &[]).expect("call tree inlined");
+        assert_eq!(region.links, vec![start + 4, start + 36, start + 48]);
+        let code = compile(&region).expect("lifted");
+        let host = {
+            let _g = crate::TRANSLATE.lock().unwrap();
+            place(&code)
+        };
+        let stack = vec![0u64; 64];
+        let mut init = Cpu::new();
+        init.x[COUNTER as usize] = 5;
+        init.x[0] = 7;
+        init.x[31] = (stack.as_ptr() as u64 + 64 * 8) & !15;
+        init.pc = start;
+        init.budget = crate::JIT_BUDGET;
+        let mut r = crate::cpu_clone(&init);
+        while r.pc != start + 12 {
+            interp::step(&mut r).unwrap();
+        }
+        let mut t = crate::cpu_clone(&init);
+        t.budget = init.budget;
+        // SAFETY: `compile` built this function for `extern "sysv64" fn(*mut Cpu)`.
+        let f: extern "sysv64" fn(*mut Cpu) = unsafe { std::mem::transmute(host as usize) };
+        f(&mut *t);
+        assert_eq!(state(&r), state(&t));
+        assert_eq!(t.pc, start + 12);
         unsafe { libc::munmap(page as *mut libc::c_void, 2 << PAGE_SHIFT) };
     }
 
