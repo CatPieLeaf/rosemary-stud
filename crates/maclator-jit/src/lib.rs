@@ -867,6 +867,8 @@ pub fn run(cpu: &mut Cpu, mut on_exit: OnExit) {
             }
         };
         STATS_JIT_ENTRIES.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        tests::ENTRIES.with(|c| c.set(c.get() + 1));
         cpu.budget = JIT_BUDGET;
         if verify_mode() {
             verify_block(cpu, host);
@@ -908,6 +910,7 @@ pub fn run(cpu: &mut Cpu, mut on_exit: OnExit) {
 #[cfg(test)]
 mod tests {
     use maclator_core::cpu::Cpu;
+    use std::cell::Cell;
     use maclator_core::interp::Exit;
 
     /// Once translated, an `svc` the embedder's handler takes runs inline
@@ -1036,6 +1039,34 @@ mod tests {
         }
         let u = super::emit_unit(start, 0);
         assert!(u.returns.is_empty());
+    }
+
+    thread_local! {
+        /// Dispatcher entries on this thread.
+        pub static ENTRIES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A tier-2 region that spends the budget hands it back to the
+    /// dispatcher, not to tier 1 with the budget wrapped around.
+    #[test]
+    fn spent_budget_in_tier2_returns_to_the_dispatcher() {
+        const OUTER: u64 = 4096;
+        const INNER: u64 = 1024;
+        let code = [
+            0xD282_0003, // mov x3, #OUTER
+            0xD280_8004, // outer: mov x4, #INNER
+            0x9400_0004, // bl f
+            0xF100_0463, // subs x3, x3, #1
+            0x54FF_FFA1, // b.ne outer
+            SVC_STOP,
+            0xF100_0484, // f: subs x4, x4, #1
+            0x54FF_FFE1, // b.ne f
+            RET,
+        ];
+        let before = ENTRIES.with(Cell::get);
+        run_words(&code, |_| {});
+        let spent = OUTER * (INNER * 2 + 4) / super::JIT_BUDGET;
+        assert!(ENTRIES.with(Cell::get) - before >= spent, "{} entries", ENTRIES.with(Cell::get) - before);
     }
 
     /// Pinned registers stay current across tier 1 and a tier-2 loop in both

@@ -140,6 +140,11 @@ fn bridge(func: u64, entry: u64) -> Option<Vec<u8>> {
     a.cmp(qword_ptr(r15 + off::EXIT_REASON), EXIT_CONTINUE as i32)
         .ok()?;
     a.jne(exit).ok()?;
+    // A spent budget (wrapped past JIT_BUDGET) goes to the dispatcher, which
+    // samples and checks signals; chaining on would leave tier 1 unbounded.
+    a.cmp(qword_ptr(r15 + off::BUDGET), crate::JIT_BUDGET as i32)
+        .ok()?;
+    a.ja(exit).ok()?;
     a.mov(rax, qword_ptr(r15 + off::PC)).ok()?;
     a.cmp(rax, qword_ptr(rsp + 8)).ok()?;
     a.jne(lookup).ok()?;
