@@ -2273,6 +2273,9 @@ dependencies = [
 name = "maclator-jit"
 version = "0.1.0"
 dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-native",
  "iced-x86",
  "libc",
  "maclator-core",

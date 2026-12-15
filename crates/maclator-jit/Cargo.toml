@@ -7,6 +7,9 @@ description = "Maclator's arm64 to x86-64 block JIT"
 [dependencies]
 maclator-core = { path = "../maclator-core" }
 libc.workspace = true
+cranelift-codegen = { git = "https://github.com/microlift/wasmtime", branch = "microlift_experimental" }
+cranelift-frontend = { git = "https://github.com/microlift/wasmtime", branch = "microlift_experimental" }
+cranelift-native = { git = "https://github.com/microlift/wasmtime", branch = "microlift_experimental" }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm", "encoder", "block_encoder"] }
 
 [lints]

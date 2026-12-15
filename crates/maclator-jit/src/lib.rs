@@ -5,6 +5,7 @@
 //! cache, invalidation. Blocks can also come from the AOT cache (`aot.rs`).
 
 pub mod emit;
+mod tier2;
 #[cfg(test)]
 mod budget_flags_selftest;
 #[cfg(test)]
@@ -409,6 +410,7 @@ pub fn invalidate_range(addr: u64, len: u64) {
     let mut ix_guard = INDEX.lock().unwrap();
     let Some(ix) = ix_guard.as_mut() else { return };
     let end = addr.saturating_add(len.max(1));
+    tier2::invalidate(addr, end);
     let (p0, p1) = (addr >> 14, (end - 1) >> 14);
     let mut victims: Vec<u32> = Vec::new();
     if p1 - p0 < ix.pages.len() as u64 {
@@ -469,6 +471,28 @@ pub fn invalidate_range(addr: u64, len: u64) {
 
 /// Point an exit slot straight at the block for `pc`, remembering the link so the
 /// target can be unlinked if it is invalidated.
+/// Makes `host` the block for `pc` and unlinks chains into the old one, so
+/// they find `host` next time; invalidation of `lo..hi` drops it.
+pub(crate) fn promote(pc: u64, host: u64, lo: u64, hi: u64) {
+    let _g = TRANSLATE.lock().unwrap();
+    let mut ix_guard = INDEX.lock().unwrap();
+    let ix = ix_guard.get_or_insert_with(JitIndex::default);
+    let old = BLOCKS.write().unwrap().get_or_insert_with(FastMap::default).insert(pc, host);
+    if let Some(slots) = old.and_then(|old| ix.incoming.remove(&old)) {
+        for slot in slots {
+            if let Some(cont) = ix.slot_cont.get(&slot) {
+                unsafe { std::ptr::write_volatile(slot as *mut u64, *cont) };
+            }
+        }
+    }
+    let id = ix.units.len() as u32;
+    ix.units.push(UnitRec { entry: pc, host, lo, hi, alive: true });
+    for page in (lo >> 14)..=((hi - 1) >> 14) {
+        ix.pages.entry(page).or_default().push(id);
+    }
+    EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
 fn chain_slot(slot: u64, pc: u64, target: u64) {
     let _g = TRANSLATE.lock().unwrap();
     if lookup(pc) != Some(target) {
@@ -734,6 +758,9 @@ pub fn run(cpu: &mut Cpu, mut on_exit: OnExit) {
         }
         match cpu.exit_reason {
             EXIT_CONTINUE => {
+                if cpu.budget > JIT_BUDGET && !verify_mode() {
+                    tier2::sample(cpu.pc);
+                }
                 let slot = cpu.exit_data;
                 if slot != 0 && !verify_mode() {
                     // Chain: point the exit slot straight at the target block.
