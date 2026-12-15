@@ -25,6 +25,14 @@ pub mod affinity {
 pub mod memory {
     pub fn forbid_huge_pages(_address: usize, _len: usize) {}
 
+    pub fn disable_huge_pages() -> std::io::Result<()> {
+        Ok(())
+    }
+
+    pub fn huge_pages_allowed() -> bool {
+        false
+    }
+
     pub use crate::memory::piped::{read, write};
 
     /// Removed in FreeBSD 11, which always overcommits anonymous memory.

@@ -258,11 +258,24 @@ impl crate::memory::Regions for MmapSpace {
 }
 
 /// The kernel's transparent huge page size, read once, or `None` where it has
-/// none.
+/// none or will give this process none - then code is better mapped from its
+/// file, where only the pages run are resident, than copied onto small pages.
+///
+/// The same rule as `starnix::memory::huge_pages_allowed`, which this `no_std`
+/// crate cannot depend on.
 #[cfg(target_os = "linux")]
 fn huge_page_size() -> Option<Word> {
     static SIZE: std::sync::OnceLock<Option<Word>> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
+        // SAFETY: a plain query of this process.
+        if unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) } > 0 {
+            return None;
+        }
+        if std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            .is_ok_and(|modes| modes.contains("[never]"))
+        {
+            return None;
+        }
         std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size")
             .ok()?
             .trim()

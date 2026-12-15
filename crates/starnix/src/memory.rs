@@ -136,6 +136,18 @@ pub fn anonymous(len: usize, prot: c_int) -> io::Result<NonNull<u8>> {
     }
 }
 
+/// Turn transparent huge pages off for this process and every program it
+/// execs, trading the page-table walks they save for memory: a huge page is
+/// committed whole however little of it is touched.
+pub fn disable_huge_pages() -> io::Result<()> {
+    sys::memory::disable_huge_pages()
+}
+
+/// Whether this process may be given transparent huge pages at all.
+pub fn huge_pages_allowed() -> bool {
+    sys::memory::huge_pages_allowed()
+}
+
 /// Keep a mapping on small pages, so that touching one byte of it commits only
 /// that page. Only advice: a refusal costs memory and nothing else.
 pub fn forbid_huge_pages(start: NonNull<u8>, len: usize) {

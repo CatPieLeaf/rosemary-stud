@@ -323,10 +323,13 @@ pub fn sync_flags(flags: i32) -> i32 {
 }
 
 /// The kernel's transparent huge page size, read once, or `None` where it
-/// has none.
+/// has none or will give this process none.
 pub fn huge_page_size() -> Option<usize> {
     static SIZE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
+        if !starnix::memory::huge_pages_allowed() {
+            return None;
+        }
         std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size")
             .ok()?
             .trim()
