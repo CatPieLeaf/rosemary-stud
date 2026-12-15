@@ -929,6 +929,7 @@ fn loop_plan(u: &Unit, pc: u64, words: &[u32], read: &dyn Fn(u64) -> Option<u32>
     emit_block(&mut probe, pc, read);
     let guards = words.iter().filter(|&&w| {
         (w & 0xff00_0000 == 0x1f00_0000 && bits(w,23,22) <= 1 && native_fma())
+            || (w & 0xbf20_fc00 == 0x0e20_cc00 && native_fma() && (bit(w,30) != 0 || bit(w,22) == 0))
             || (w & 0xff20_0c00 == 0x1e20_0800 && bits(w,23,22) <= 1
                 && matches!(bits(w,15,12), 0 | 2 | 3))
     }).count() as u64;
@@ -2027,7 +2028,8 @@ impl<'a> E<'a> {
             match op2 {
                 4 | 5 => {
                     if crm & 3 == 3 || crm & 3 == 0 {
-                        a!(self, mfence());
+                        // A locked RMW orders write-back memory like mfence, for less.
+                        self.u.a.lock().or(dword_ptr(rsp), 0).unwrap();
                     }
                     return true;
                 }
@@ -2106,7 +2108,21 @@ impl<'a> E<'a> {
         if insn & 0x3FBF_7C00 == 0x089F_7C00 {
             let load = bit(insn, 22) != 0;
             self.ldx(rax, rn, true);
-            return Some(self.access(rt, false, size, load as u32, false));
+            if load {
+                return Some(self.access(rt, false, size, 1, false));
+            }
+            // A release store may not pass a later acquire load (RCsc); a plain
+            // x86 store can, so it takes xchg's full barrier.
+            self.commpage_fix();
+            a!(self, mov(rsi, rax));
+            self.ldx(rdx, rt, false);
+            match size {
+                0 => a!(self, xchg(byte_ptr(rsi), dl)),
+                1 => a!(self, xchg(word_ptr(rsi), dx)),
+                2 => a!(self, xchg(dword_ptr(rsi), edx)),
+                _ => a!(self, xchg(qword_ptr(rsi), rdx)),
+            }
+            return Some(true);
         }
         // LDAPR (RCpc)
         if insn & 0x3FFF_FC00 == 0x38BF_C000 {
@@ -3523,6 +3539,64 @@ impl<'a> E<'a> {
         let rn = bits(insn, 9, 5);
         let rm = bits(insn, 20, 16);
         let q = bit(insn, 30) != 0;
+
+        // FMLA/FMLS (vector). FMA3 fuses like the guest; a NaN lane takes the
+        // interpreter, which owns the guest's NaN propagation rules.
+        if insn & 0xBF20_FC00 == 0x0E20_CC00 && native_fma() && (q || bit(insn, 22) == 0) {
+            let double = bit(insn, 22) != 0;
+            let sub = bit(insn, 23) != 0;
+            let mut slow = self.new_label();
+            let mut done = self.new_label();
+            a!(self, cmp(qword_ptr(r15 + off::FPCR as i32), 0));
+            a!(self, jne(slow));
+            self.vld(xmm0, rn, q);
+            self.vld(xmm1, rm, q);
+            self.vld(xmm2, rd, q);
+            match (double, sub) {
+                (false, false) => a!(self, vfmadd231ps(xmm2, xmm0, xmm1)),
+                (false, true) => a!(self, vfnmadd231ps(xmm2, xmm0, xmm1)),
+                (true, false) => a!(self, vfmadd231pd(xmm2, xmm0, xmm1)),
+                (true, true) => a!(self, vfnmadd231pd(xmm2, xmm0, xmm1)),
+            }
+            if double {
+                a!(self, vcmpunordpd(xmm3, xmm2, xmm2));
+            } else {
+                a!(self, vcmpunordps(xmm3, xmm2, xmm2));
+            }
+            a!(self, vptest(xmm3, xmm3));
+            a!(self, jnz(slow));
+            a!(self, movdqu(xmmword_ptr(r15 + voff(rd)), xmm2));
+            if let Some(dst) = self.vc_find(rd) {
+                a!(self, movaps(dst, xmm2));
+            }
+            a!(self, jmp(done));
+            self.u.a.set_label(&mut slow).unwrap();
+            self.fallback(insn);
+            self.u.a.set_label(&mut done).unwrap();
+            a!(self, nop());
+            return true;
+        }
+
+        // EXT: bytes imm4.. of the pair Vm:Vn.
+        if insn & 0xBFE0_8400 == 0x2E00_0000 && (q || bit(insn, 14) == 0) {
+            let imm = bits(insn, 14, 11);
+            if q {
+                self.vld(xmm0, rm, true);
+                self.vld(xmm1, rn, true);
+                a!(self, palignr(xmm0, xmm1, imm));
+            } else {
+                self.vld(xmm1, rn, false);
+                self.vld(xmm0, rm, false);
+                a!(self, punpcklqdq(xmm1, xmm0));
+                a!(self, psrldq(xmm1, imm));
+                a!(self, movaps(xmm0, xmm1));
+            }
+            self.vfin(rd, q);
+            if let Some(dst) = self.vc_find(rd) {
+                a!(self, movaps(dst, xmm0));
+            }
+            return true;
+        }
         let u = bit(insn, 29) != 0;
         let size = bits(insn, 23, 22);
 
