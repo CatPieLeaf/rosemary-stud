@@ -213,6 +213,13 @@ enum Presentation {
     Menu,
     /// A tooltip: as a menu, and never taking the pointer either.
     Tooltip,
+    /// A tool palette on Wayland: a popup, so that the program can place it
+    /// and drag it about, as Qt's floating dock panels are dragged to be
+    /// docked again, but one that takes the keyboard.
+    ///
+    /// FIXME (ACCURACY): a Mac's palette is a window of its own; this one
+    /// cannot leave its parent's surface and moves with it.
+    Palette,
 }
 
 impl Presentation {
@@ -231,6 +238,7 @@ impl Presentation {
             Presentation::Tooltip => {
                 Some(sdl3::video::flags::TOOLTIP | sdl3::video::flags::NOT_FOCUSABLE)
             }
+            Presentation::Palette => Some(sdl3::video::flags::POPUP_MENU),
         }
     }
 }
@@ -241,6 +249,9 @@ impl Presentation {
 /// toolkit reuses its windows: Qt hides one, changes its style mask and level,
 /// and shows it again as something else entirely - a tooltip where a dialog was.
 fn presentation(window: &Window) -> Presentation {
+    if is_palette(window.style_mask, window.level) && sdl3::video::is_wayland() {
+        return Presentation::Palette;
+    }
     if window.style_mask & style::TITLED != 0 {
         return Presentation::Toplevel;
     }
@@ -254,6 +265,13 @@ fn presentation(window: &Window) -> Presentation {
         }
         _ => Presentation::Toplevel,
     }
+}
+
+/// A utility window floating above its document: a tool palette, which its
+/// program places and drags itself.
+fn is_palette(style_mask: usize, level: isize) -> bool {
+    style_mask & style::UTILITY_WINDOW != 0
+        && (window_level::FLOATING..window_level::POPUP_MENU).contains(&level)
 }
 
 /// Whether a request to make this window key is honoured. AppKit asks the
@@ -444,9 +462,13 @@ fn presentation_of_sdl(sdl: sdl3::Window) -> Presentation {
     if flags & sdl3::video::flags::TOOLTIP != 0 {
         return Presentation::Tooltip;
     }
-    match flags & sdl3::video::flags::POPUP_MENU != 0 {
-        true => Presentation::Menu,
-        false => Presentation::Toplevel,
+    match (
+        flags & sdl3::video::flags::POPUP_MENU != 0,
+        flags & sdl3::video::flags::NOT_FOCUSABLE != 0,
+    ) {
+        (true, true) => Presentation::Menu,
+        (true, false) => Presentation::Palette,
+        (false, _) => Presentation::Toplevel,
     }
 }
 
@@ -3537,7 +3559,10 @@ unsafe extern "C" fn is_movable(receiver: Id, _sel: Sel) -> u8 {
 /// move back into the next one.
 unsafe extern "C" fn perform_window_drag_with_event(receiver: Id, _sel: Sel, _event: Id) {
     let window = window_of(receiver);
-    if window.immovable != 0 || window.sdl.is_null() {
+    // Not refused for an immovable window: `movable` is about the user dragging
+    // the title bar or background, and a program that turns that off - Qt does
+    // for every window whose title bar it draws - asks for this drag instead.
+    if window.sdl.is_null() {
         return;
     }
     let (Some((pointer_x, pointer_y, _)), Some((origin_x, origin_y))) = (
@@ -3594,6 +3619,7 @@ pub(crate) fn drag_moved() -> bool {
         return false;
     };
     let at = |start: i32, from: f32, to: f32| start + (to - from).round() as i32;
+
     sdl3::video::set_window_position(
         sdl,
         at(session.origin.0, session.pointer.0, x),
@@ -5256,6 +5282,20 @@ mod tests {
         assert_eq!(presentation(body), Presentation::Menu);
         body.level = window_level::SCREEN_SAVER;
         assert_eq!(presentation(body), Presentation::Tooltip);
+
+        // A utility window floating above its document is a palette, which on
+        // Wayland is a popup its program can move; at the ordinary level, or a
+        // window that is not a utility, it is not.
+        let titled_utility = style::TITLED | style::UTILITY_WINDOW | style::FULL_SIZE_CONTENT;
+        assert!(is_palette(titled_utility, window_level::FLOATING));
+        assert!(!is_palette(titled_utility, window_level::NORMAL));
+        assert!(!is_palette(titled_utility, window_level::POPUP_MENU));
+        assert!(!is_palette(style::TITLED, window_level::FLOATING));
+        assert_eq!(
+            Presentation::Palette.popup_flags(),
+            Some(sdl3::video::flags::POPUP_MENU),
+            "a palette takes the keyboard"
+        );
 
         // Neither takes the keyboard, which is what `-[QNSPanel
         // canBecomeKeyWindow]` answers for a popup.
