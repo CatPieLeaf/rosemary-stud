@@ -332,6 +332,10 @@ fn r8_of(r: R64) -> AsmRegister8 {
         x if x == r9 => r9b,
         x if x == r10 => r10b,
         x if x == r11 => r11b,
+        x if x == rbx => bl,
+        x if x == rbp => bpl,
+        x if x == r12 => r12b,
+        x if x == r13 => r13b,
         _ => panic!("no 8-bit alias"),
     }
 }
@@ -347,6 +351,10 @@ fn r16_of(r: R64) -> AsmRegister16 {
         x if x == r9 => r9w,
         x if x == r10 => r10w,
         x if x == r11 => r11w,
+        x if x == rbx => bx,
+        x if x == rbp => bp,
+        x if x == r12 => r12w,
+        x if x == r13 => r13w,
         _ => panic!("no 16-bit alias"),
     }
 }
@@ -475,10 +483,14 @@ impl<'a> E<'a> {
     }
     /// Guest register `n` was just written from `r` (already stored to memory).
     fn rc_wrote(&mut self, n: u32, r: R64) {
-        if let Some(p) = pin_of(n) {
-            a!(self, mov(p, r));
-        }
         self.u.gpr_uses[n as usize] += 1;
+        if let Some(p) = pin_of(n) {
+            if p != r {
+                a!(self, mov(p, r));
+            }
+            // Never also in the LRU cache: reads take the pinned register.
+            return;
+        }
         let soon = self.used_soon(n);
         if let Some(s) = self.rc_find(n) {
             if !self.u.rc_fixed && (self.u.rc_frozen || !soon) {
@@ -549,8 +561,26 @@ impl<'a> E<'a> {
     }
     /// Read a non-destructive RHS directly from the cache. Call only after
     /// loading the writable LHS: that load may allocate and evict an old slot.
+    /// The host register already holding Xn (31 = SP if `use_sp`), if any.
+    fn host_reg(&mut self, n: u32, use_sp: bool) -> Option<R64> {
+        if n == 31 && !use_sp {
+            return None;
+        }
+        if let Some(p) = pin_of(n) {
+            self.u.gpr_uses[n as usize] += 1;
+            return Some(p);
+        }
+        let s = self.rc_find(n)?;
+        self.u.gpr_uses[n as usize] += 1;
+        self.rc_touch(s);
+        Some(CREGS[s])
+    }
     fn rhs(&mut self, n: u32, sf: bool) -> R64 {
         if n != 31 && direct_operands() {
+            if let Some(p) = pin_of(n) {
+                self.u.gpr_uses[n as usize] += 1;
+                return p;
+            }
             if let Some(s) = self.rc_find(n) {
                 self.u.gpr_uses[n as usize] += 1;
                 self.rc_touch(s);
@@ -1271,6 +1301,25 @@ impl<'a> E<'a> {
                 if bit(insn, 22) != 0 {
                     imm <<= 12;
                 }
+                if !s {
+                    // Straight into a pinned destination; LEA keeps host flags.
+                    let dst = if rd == 31 { None } else { pin_of(rd) }.unwrap_or(rax);
+                    let k = if op == 0 { imm as i32 } else { (imm as i32).wrapping_neg() };
+                    if let Some(src) = self.host_reg(rn, true) {
+                        if sf {
+                            a!(self, lea(dst, qword_ptr(src + k)));
+                        } else {
+                            a!(self, lea(r32_of(dst), qword_ptr(src + k)));
+                        }
+                    } else {
+                        self.ld(dst, rn, true, sf);
+                        if k != 0 {
+                            if sf { a!(self, add(dst, k)) } else { a!(self, add(r32_of(dst), k)) }
+                        }
+                    }
+                    self.stx(rd, dst, true);
+                    return true;
+                }
                 self.ld(rax, rn, true, sf);
                 if sf {
                     if op == 0 { a!(self, add(rax, imm as i32)) } else { a!(self, sub(rax, imm as i32)) }
@@ -1560,8 +1609,19 @@ impl<'a> E<'a> {
             }
             // MOV (register) fast path: ORR Rd, ZR, Rm
             if opc == 1 && rn == 31 && amt == 0 && !nflag {
-                self.ld(rax, rm, false, sf);
-                self.stx(rd, rax, false);
+                let src = if sf { self.host_reg(rm, false) } else { None };
+                let dst = pin_of(rd).unwrap_or(rax);
+                match src {
+                    Some(r) if dst == rax => self.stx(rd, r, false),
+                    Some(r) => {
+                        a!(self, mov(dst, r));
+                        self.stx(rd, dst, false);
+                    }
+                    None => {
+                        self.ld(dst, rm, false, sf);
+                        self.stx(rd, dst, false);
+                    }
+                }
                 return true;
             }
             let rhs = if amt == 0 && !nflag {
@@ -2647,26 +2707,35 @@ impl<'a> E<'a> {
             return true;
         }
         if load {
+            // Straight into a pinned destination.
+            let d = if rt == 31 { None } else { pin_of(rt) }.unwrap_or(rcx);
             match kind {
-                0 => a!(self, movzx(ecx, byte_ptr(rax))),
-                1 => a!(self, movzx(ecx, word_ptr(rax))),
-                2 => a!(self, mov(ecx, dword_ptr(rax))),
-                3 => a!(self, mov(rcx, qword_ptr(rax))),
-                16 => a!(self, movsx(rcx, byte_ptr(rax))),
-                17 => a!(self, movsx(rcx, word_ptr(rax))),
-                18 => a!(self, movsxd(rcx, dword_ptr(rax))),
-                32 => a!(self, movsx(ecx, byte_ptr(rax))),
-                33 => a!(self, movsx(ecx, word_ptr(rax))),
+                0 => a!(self, movzx(r32_of(d), byte_ptr(rax))),
+                1 => a!(self, movzx(r32_of(d), word_ptr(rax))),
+                2 => a!(self, mov(r32_of(d), dword_ptr(rax))),
+                3 => a!(self, mov(d, qword_ptr(rax))),
+                16 => a!(self, movsx(d, byte_ptr(rax))),
+                17 => a!(self, movsx(d, word_ptr(rax))),
+                18 => a!(self, movsxd(d, dword_ptr(rax))),
+                32 => a!(self, movsx(r32_of(d), byte_ptr(rax))),
+                33 => a!(self, movsx(r32_of(d), word_ptr(rax))),
                 _ => return false,
             }
-            self.stx(rt, rcx, false);
+            self.stx(rt, d, false);
         } else {
-            self.ldx(rcx, rt, false);
+            // From the host register holding Rt, if one does.
+            let v = match self.host_reg(rt, false) {
+                Some(r) => r,
+                None => {
+                    self.ldx(rcx, rt, false);
+                    rcx
+                }
+            };
             match kind {
-                0 => a!(self, mov(byte_ptr(rax), cl)),
-                1 => a!(self, mov(word_ptr(rax), cx)),
-                2 => a!(self, mov(dword_ptr(rax), ecx)),
-                3 => a!(self, mov(qword_ptr(rax), rcx)),
+                0 => a!(self, mov(byte_ptr(rax), r8_of(v))),
+                1 => a!(self, mov(word_ptr(rax), r16_of(v))),
+                2 => a!(self, mov(dword_ptr(rax), r32_of(v))),
+                3 => a!(self, mov(qword_ptr(rax), v)),
                 _ => return false,
             }
         }
