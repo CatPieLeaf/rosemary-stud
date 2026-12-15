@@ -112,6 +112,8 @@ pub fn invalidate(addr: u64, end: u64) {
 fn bridge(func: u64, entry: u64) -> Option<Vec<u8>> {
     use iced_x86::code_asm::*;
     let mut a = CodeAssembler::new(64).ok()?;
+    // The region reads Cpu.
+    crate::emit::pin_flush(&mut a);
     if crate::emit::register_budget() {
         a.mov(qword_ptr(r15 + off::BUDGET), r14).ok()?;
     }
@@ -125,6 +127,8 @@ fn bridge(func: u64, entry: u64) -> Option<Vec<u8>> {
     a.call(rax).ok()?;
     a.mov(rsp, r12).ok()?;
     a.pop(r12).ok()?;
+    // The region changed Cpu and clobbered caller-saved registers.
+    crate::emit::pin_reload(&mut a);
     if crate::emit::register_budget() {
         a.mov(r14, qword_ptr(r15 + off::BUDGET)).ok()?;
     }

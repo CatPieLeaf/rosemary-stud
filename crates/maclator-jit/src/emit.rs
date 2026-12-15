@@ -351,6 +351,33 @@ fn r16_of(r: R64) -> AsmRegister16 {
     }
 }
 
+/// Guest registers kept in host registers across all tier-1 code: the most
+/// live-in-read registers of Roblox's arm64 code (claude-work a64census A64_LIVE).
+/// Their Cpu copies are stale inside JIT code: `pin_flush` writes them before
+/// anything that reads Cpu (helpers, tier 2, the exit trampoline) and
+/// `pin_reload` reads them back after anything that may change Cpu or clobber
+/// these caller-saved registers.
+pub const PIN_GUEST: [u32; 4] = [0, 10, 2, 26];
+pub const PIN_HOST: [R64; 4] = [rsi, rdi, r10, r11];
+
+fn pin_of(n: u32) -> Option<R64> {
+    PIN_GUEST.iter().position(|&g| g == n).map(|i| PIN_HOST[i])
+}
+
+/// Writes the pinned registers to Cpu (r15).
+pub fn pin_flush(a: &mut CodeAssembler) {
+    for (g, h) in PIN_GUEST.into_iter().zip(PIN_HOST) {
+        a.mov(qword_ptr(r15 + xoff(g)), h).unwrap();
+    }
+}
+
+/// Reloads the pinned registers from Cpu (r15).
+pub fn pin_reload(a: &mut CodeAssembler) {
+    for (g, h) in PIN_GUEST.into_iter().zip(PIN_HOST) {
+        a.mov(h, qword_ptr(r15 + xoff(g))).unwrap();
+    }
+}
+
 fn xoff(n: u32) -> i32 {
     (off::X + n as usize * 8) as i32
 }
@@ -448,6 +475,9 @@ impl<'a> E<'a> {
     }
     /// Guest register `n` was just written from `r` (already stored to memory).
     fn rc_wrote(&mut self, n: u32, r: R64) {
+        if let Some(p) = pin_of(n) {
+            a!(self, mov(p, r));
+        }
         self.u.gpr_uses[n as usize] += 1;
         let soon = self.used_soon(n);
         if let Some(s) = self.rc_find(n) {
@@ -474,7 +504,9 @@ impl<'a> E<'a> {
     /// Load Xn without touching the x86 flags (n = 31 must be SP).
     fn ldx_nf(&mut self, r: R64, n: u32) {
         self.u.gpr_uses[n as usize] += 1;
-        if let Some(s) = self.rc_find(n) {
+        if let Some(p) = pin_of(n) {
+            a!(self, mov(r, p));
+        } else if let Some(s) = self.rc_find(n) {
             self.rc_touch(s);
             a!(self, mov(r, CREGS[s]));
         } else if !self.u.rc_fixed && !self.u.rc_frozen && self.used_soon(n) {
@@ -495,7 +527,9 @@ impl<'a> E<'a> {
     }
     fn ldw_nf(&mut self, r: R64, n: u32) {
         self.u.gpr_uses[n as usize] += 1;
-        if let Some(s) = self.rc_find(n) {
+        if let Some(p) = pin_of(n) {
+            a!(self, mov(r32_of(r), r32_of(p)));
+        } else if let Some(s) = self.rc_find(n) {
             self.rc_touch(s);
             a!(self, mov(r32_of(r), CREGS32[s]));
         } else if !self.u.rc_fixed && !self.u.rc_frozen && self.used_soon(n) {
@@ -531,7 +565,9 @@ impl<'a> E<'a> {
         if n == 31 && !use_sp {
             return;
         }
-        a!(self, mov(qword_ptr(r15 + xoff(n)), r));
+        if pin_of(n).is_none() {
+            a!(self, mov(qword_ptr(r15 + xoff(n)), r));
+        }
         self.rc_wrote(n, r);
     }
     fn mov_imm(&mut self, r: R64, v: u64) {
@@ -551,12 +587,15 @@ impl<'a> E<'a> {
         if self.u.rc_fixed {
             if let Some(s) = self.rc_find(n) { a!(self, mov(CREGS[s], v)); }
         } else { self.rc_inval(n); }
-        if v as i64 >= i32::MIN as i64 && v as i64 <= i32::MAX as i64 {
+        if let Some(p) = pin_of(n) {
+            self.mov_imm(p, v);
+        } else if v as i64 >= i32::MIN as i64 && v as i64 <= i32::MAX as i64 {
             a!(self, mov(qword_ptr(r15 + xoff(n)), v as i64 as i32));
         } else {
-            // r11 is reserved as the scratch for this (callers may hold rax).
-            self.mov_imm(r11, v);
-            a!(self, mov(qword_ptr(r15 + xoff(n)), r11));
+            // One qword store (a later 8-byte load forwards from it). rcx is
+            // free at every caller; BLR holds its target in rax.
+            self.mov_imm(rcx, v);
+            a!(self, mov(qword_ptr(r15 + xoff(n)), rcx));
         }
     }
 
@@ -728,10 +767,12 @@ impl<'a> E<'a> {
     /// Call the interpreter for one instruction; exit if it reports anything.
     fn fallback(&mut self, insn: u32) {
         self.u.insns_fallback += 1;
+        pin_flush(&mut self.u.a);
         a!(self, mov(rdi, r15));
         a!(self, mov(esi, insn));
         self.mov_imm(rdx, self.pc);
         a!(self, call(qword_ptr(r15 + off::helper(HELPER_INTERP))));
+        pin_reload(&mut self.u.a);
         self.rc_clear();   // the interpreter may have written any guest register
         self.vc_reload();
         a!(self, test(eax, eax));
@@ -796,8 +837,10 @@ impl<'a> E<'a> {
         a!(self, jne(skip));
         a!(self, push(r8));
         a!(self, push(r9));
+        pin_flush(&mut self.u.a);
         a!(self, mov(rdi, rax));
         a!(self, call(qword_ptr(r15 + off::helper(HELPER_COMMPAGE))));
+        pin_reload(&mut self.u.a);
         self.vc_reload();
         a!(self, pop(r9));
         a!(self, pop(r8));
@@ -967,7 +1010,11 @@ fn loop_plan(u: &Unit, pc: u64, words: &[u32], read: &dyn Fn(u64) -> Option<u32>
     }).count() as u64;
     if probe.insns_fallback != guards { return None; }
 
-    let g = probe.gpr_uses;
+    let mut g = probe.gpr_uses;
+    // Pinned registers are in host registers already.
+    for p in PIN_GUEST {
+        g[p as usize] = 0;
+    }
     let mut v = [0u32; 32];
     let mut vectors_ok = true;
     for &w in words {
@@ -1073,8 +1120,14 @@ fn emit_block_words(u: &mut Unit, pc: u64, read: &dyn Fn(u64) -> Option<u32>) ->
         for s in 0..8 {
             if vectors[s] != 0xff { u.a.movdqu(VCREGS[s], xmmword_ptr(r15 + voff(vectors[s] as u32))).unwrap(); }
         }
-        let mut body = u.a.create_label();
-        u.a.set_label(&mut body).unwrap();
+        // With nothing to load (every register pinned) the body is the block.
+        let body = if regs == [0xff; NCREGS] && vectors == [0xff; 8] {
+            label
+        } else {
+            let mut body = u.a.create_label();
+            u.a.set_label(&mut body).unwrap();
+            body
+        };
         u.loop_body = Some((pc, body));
         LOOP_CACHE_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if vectors != [0xff; 8] { VECTOR_LOOP_CACHE_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
@@ -2004,6 +2057,12 @@ impl<'a> E<'a> {
             if rt == 31 {
                 self.goto(if nz { next } else { target });
                 return true;
+            } else if let Some(p) = pin_of(rt) {
+                if sf {
+                    a!(self, test(p, p));
+                } else {
+                    a!(self, test(r32_of(p), r32_of(p)));
+                }
             } else if let Some(s) = self.rc_find(rt) {
                 if sf {
                     a!(self, test(CREGS[s], CREGS[s]));
@@ -2059,10 +2118,12 @@ impl<'a> E<'a> {
             let mut slow = self.u.a.create_label();
             a!(self, cmp(qword_ptr(r15 + off::helper(HELPER_SVC)), 0));
             a!(self, je(slow));
+            pin_flush(&mut self.u.a);
             a!(self, mov(rdi, r15));
             a!(self, mov(esi, imm));
             self.mov_imm(rdx, next);
             a!(self, call(qword_ptr(r15 + off::helper(HELPER_SVC))));
+            pin_reload(&mut self.u.a);
             self.rc_clear();
             self.vc_reload();
             a!(self, test(eax, eax));
@@ -2254,13 +2315,13 @@ impl<'a> E<'a> {
             // A release store may not pass a later acquire load (RCsc); a plain
             // x86 store can, so it takes xchg's full barrier.
             self.commpage_fix();
-            a!(self, mov(rsi, rax));
+            a!(self, mov(r9, rax));
             self.ldx(rdx, rt, false);
             match size {
-                0 => a!(self, xchg(byte_ptr(rsi), dl)),
-                1 => a!(self, xchg(word_ptr(rsi), dx)),
-                2 => a!(self, xchg(dword_ptr(rsi), edx)),
-                _ => a!(self, xchg(qword_ptr(rsi), rdx)),
+                0 => a!(self, xchg(byte_ptr(r9), dl)),
+                1 => a!(self, xchg(word_ptr(r9), dx)),
+                2 => a!(self, xchg(dword_ptr(r9), edx)),
+                _ => a!(self, xchg(qword_ptr(r9), rdx)),
             }
             return Some(true);
         }
@@ -2284,14 +2345,14 @@ impl<'a> E<'a> {
         if insn & 0x3FA0_7C00 == 0x08A0_7C00 {
             self.ldx(rax, rn, true);
             self.commpage_fix();
-            a!(self, mov(rsi, rax));
+            a!(self, mov(r9, rax));
             self.ldx(rax, rs, false);
             self.ldx(rdx, rt, false);
             match size {
-                0 => { self.u.a.lock().cmpxchg(byte_ptr(rsi), dl).unwrap(); a!(self, movzx(eax, al)); }
-                1 => { self.u.a.lock().cmpxchg(word_ptr(rsi), dx).unwrap(); a!(self, movzx(eax, ax)); }
-                2 => { self.u.a.lock().cmpxchg(dword_ptr(rsi), edx).unwrap(); a!(self, mov(eax, eax)); }
-                _ => { self.u.a.lock().cmpxchg(qword_ptr(rsi), rdx).unwrap(); }
+                0 => { self.u.a.lock().cmpxchg(byte_ptr(r9), dl).unwrap(); a!(self, movzx(eax, al)); }
+                1 => { self.u.a.lock().cmpxchg(word_ptr(r9), dx).unwrap(); a!(self, movzx(eax, ax)); }
+                2 => { self.u.a.lock().cmpxchg(dword_ptr(r9), edx).unwrap(); a!(self, mov(eax, eax)); }
+                _ => { self.u.a.lock().cmpxchg(qword_ptr(r9), rdx).unwrap(); }
             }
             self.stx(rs, rax, false);
             return Some(true);
@@ -2306,15 +2367,15 @@ impl<'a> E<'a> {
             }
             self.ldx(rax, rn, true);
             self.commpage_fix();
-            a!(self, mov(rsi, rax));
+            a!(self, mov(r9, rax));
             self.ldx(rdx, rs, false);
             if o3 == 1 {
                 // SWP
                 match size {
-                    0 => { a!(self, xchg(byte_ptr(rsi), dl)); a!(self, movzx(edx, dl)); }
-                    1 => { a!(self, xchg(word_ptr(rsi), dx)); a!(self, movzx(edx, dx)); }
-                    2 => { a!(self, xchg(dword_ptr(rsi), edx)); a!(self, mov(edx, edx)); }
-                    _ => { a!(self, xchg(qword_ptr(rsi), rdx)); }
+                    0 => { a!(self, xchg(byte_ptr(r9), dl)); a!(self, movzx(edx, dl)); }
+                    1 => { a!(self, xchg(word_ptr(r9), dx)); a!(self, movzx(edx, dx)); }
+                    2 => { a!(self, xchg(dword_ptr(r9), edx)); a!(self, mov(edx, edx)); }
+                    _ => { a!(self, xchg(qword_ptr(r9), rdx)); }
                 }
                 self.stx(rt, rdx, false);
                 return Some(true);
@@ -2322,10 +2383,10 @@ impl<'a> E<'a> {
             if opc == 0 {
                 // LDADD
                 match size {
-                    0 => { self.u.a.lock().xadd(byte_ptr(rsi), dl).unwrap(); a!(self, movzx(edx, dl)); }
-                    1 => { self.u.a.lock().xadd(word_ptr(rsi), dx).unwrap(); a!(self, movzx(edx, dx)); }
-                    2 => { self.u.a.lock().xadd(dword_ptr(rsi), edx).unwrap(); a!(self, mov(edx, edx)); }
-                    _ => { self.u.a.lock().xadd(qword_ptr(rsi), rdx).unwrap(); }
+                    0 => { self.u.a.lock().xadd(byte_ptr(r9), dl).unwrap(); a!(self, movzx(edx, dl)); }
+                    1 => { self.u.a.lock().xadd(word_ptr(r9), dx).unwrap(); a!(self, movzx(edx, dx)); }
+                    2 => { self.u.a.lock().xadd(dword_ptr(r9), edx).unwrap(); a!(self, mov(edx, edx)); }
+                    _ => { self.u.a.lock().xadd(qword_ptr(r9), rdx).unwrap(); }
                 }
                 self.stx(rt, rdx, false);
                 return Some(true);
@@ -2336,10 +2397,10 @@ impl<'a> E<'a> {
                 a!(self, not(rcx));
             }
             match size {
-                0 => a!(self, movzx(eax, byte_ptr(rsi))),
-                1 => a!(self, movzx(eax, word_ptr(rsi))),
-                2 => a!(self, mov(eax, dword_ptr(rsi))),
-                _ => a!(self, mov(rax, qword_ptr(rsi))),
+                0 => a!(self, movzx(eax, byte_ptr(r9))),
+                1 => a!(self, movzx(eax, word_ptr(r9))),
+                2 => a!(self, mov(eax, dword_ptr(r9))),
+                _ => a!(self, mov(rax, qword_ptr(r9))),
             }
             let mut retry = self.new_label();
             self.u.a.set_label(&mut retry).unwrap();
@@ -2350,10 +2411,10 @@ impl<'a> E<'a> {
                 _ => a!(self, or(rdx, rcx)),
             }
             match size {
-                0 => self.u.a.lock().cmpxchg(byte_ptr(rsi), dl).unwrap(),
-                1 => self.u.a.lock().cmpxchg(word_ptr(rsi), dx).unwrap(),
-                2 => self.u.a.lock().cmpxchg(dword_ptr(rsi), edx).unwrap(),
-                _ => self.u.a.lock().cmpxchg(qword_ptr(rsi), rdx).unwrap(),
+                0 => self.u.a.lock().cmpxchg(byte_ptr(r9), dl).unwrap(),
+                1 => self.u.a.lock().cmpxchg(word_ptr(r9), dx).unwrap(),
+                2 => self.u.a.lock().cmpxchg(dword_ptr(r9), edx).unwrap(),
+                _ => self.u.a.lock().cmpxchg(qword_ptr(r9), rdx).unwrap(),
             }
             a!(self, jne(retry));
             match size {

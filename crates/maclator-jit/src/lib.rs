@@ -90,7 +90,13 @@ std::arch::global_asm!(
     "mov r15, rdi",
     "mov [r15 + {host_sp}], rsp",
     "mov r14, [r15 + {budget}]",
-    "jmp rsi",
+    // Pinned guest registers (emit::PIN_GUEST -> PIN_HOST); rsi is the target.
+    "mov rax, rsi",
+    "mov rsi, [r15 + {p0}]",
+    "mov rdi, [r15 + {p1}]",
+    "mov r10, [r15 + {p2}]",
+    "mov r11, [r15 + {p3}]",
+    "jmp rax",
     ".p2align 4",
     concat!(sym!("maclator_jit_enter_memory"), ":"),
     "push rbp",
@@ -109,11 +115,22 @@ std::arch::global_asm!(
     "push rax",
     "mov r15, rdi",
     "mov [r15 + {host_sp}], rsp",
-    "jmp rsi",
+    // Pinned guest registers (emit::PIN_GUEST -> PIN_HOST); rsi is the target.
+    "mov rax, rsi",
+    "mov rsi, [r15 + {p0}]",
+    "mov rdi, [r15 + {p1}]",
+    "mov r10, [r15 + {p2}]",
+    "mov r11, [r15 + {p3}]",
+    "jmp rax",
     ".p2align 4",
     concat!(sym!("maclator_jit_exit_register"), ":"),
     "mov [r15 + {budget}], r14",
     concat!(sym!("maclator_jit_exit_memory"), ":"),
+    // Pinned guest registers back to Cpu (emit::PIN_GUEST <- PIN_HOST).
+    "mov [r15 + {p0}], rsi",
+    "mov [r15 + {p1}], rdi",
+    "mov [r15 + {p2}], r10",
+    "mov [r15 + {p3}], r11",
     // Drops guest calls still waiting as host frames.
     "mov rsp, [r15 + {host_sp}]",
     "add rsp, 16",
@@ -133,6 +150,10 @@ std::arch::global_asm!(
     "mov qword ptr [r15 + {data}], 0",
     "jmp [r15 + {jit_exit}]",
     budget = const maclator_core::cpu::off::BUDGET,
+    p0 = const maclator_core::cpu::off::xreg(emit::PIN_GUEST[0] as usize),
+    p1 = const maclator_core::cpu::off::xreg(emit::PIN_GUEST[1] as usize),
+    p2 = const maclator_core::cpu::off::xreg(emit::PIN_GUEST[2] as usize),
+    p3 = const maclator_core::cpu::off::xreg(emit::PIN_GUEST[3] as usize),
     host_sp = const maclator_core::cpu::off::HOST_SP,
     pc = const maclator_core::cpu::off::PC,
     reason = const maclator_core::cpu::off::EXIT_REASON,
@@ -1015,6 +1036,36 @@ mod tests {
         }
         let u = super::emit_unit(start, 0);
         assert!(u.returns.is_empty());
+    }
+
+    /// Pinned registers stay current across tier 1 and a tier-2 loop in both
+    /// directions (the call slot leads to the region's bridge).
+    #[test]
+    fn tier1_sees_pinned_writes_of_tier2() {
+        // Calls well under the budget, so most return through the bridge
+        // rather than the dispatcher. x10 is pinned to rdi, which the bridge
+        // passes the Cpu in; the hot return site reads it after every call
+        // and resets it, which the region must see in turn.
+        const OUTER: u64 = 256;
+        const INNER: u64 = 1024;
+        let code = [
+            0xD280_000A, // mov x10, #0
+            0xD280_0005, // mov x5, #0
+            0xD280_2003, // mov x3, #OUTER
+            0xD280_8004, // outer: mov x4, #INNER
+            0x9400_0006, // bl f
+            0x8B0A_00A5, // add x5, x5, x10
+            0xD280_000A, // mov x10, #0
+            0xF100_0463, // subs x3, x3, #1
+            0x54FF_FF61, // b.ne outer
+            SVC_STOP,
+            0x9100_054A, // f: add x10, x10, #1
+            0xF100_0484, // subs x4, x4, #1
+            0x54FF_FFC1, // b.ne f
+            RET,
+        ];
+        let cpu = run_words(&code, |_| {});
+        assert_eq!(cpu.x[5], INNER * OUTER);
     }
 
     /// A RET to somewhere other than its call site (longjmp) goes there.
