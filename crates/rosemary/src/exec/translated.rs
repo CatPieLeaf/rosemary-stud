@@ -1,7 +1,7 @@
 //! Runs an arm64 guest on an x86-64 host. The image links as for the native
 //! backend, against the same providers, except that every function import
 //! becomes a stub in guest code that exits to the host with `svc`; the guest
-//! itself runs in maclator's interpreter.
+//! itself runs in maclator's JIT.
 
 use std::cell::Cell;
 use std::sync::Mutex;
@@ -216,19 +216,26 @@ impl Translated {
         cpu.x[30] = self.stubs.return_address();
         cpu.x[31] = sp;
         cpu.pc = entry;
-        loop {
-            match maclator_core::interp::step(&mut cpu) {
-                Ok(()) => {}
-                Err(Exit::Svc(IMPORT_SVC)) => self.call_host(&mut cpu)?,
-                Err(Exit::Svc(RETURN_SVC)) => return Ok(cpu.x[0]),
-                Err(other) => {
-                    return Err(VmError::Interpret {
-                        pc: cpu.pc,
-                        what: format!("{other:?}"),
-                    });
+        let mut failure = None;
+        let mut on_exit = |cpu: &mut Cpu, exit: Exit| match exit {
+            Exit::Svc(IMPORT_SVC) => match self.call_host(cpu) {
+                Ok(()) => true,
+                Err(e) => {
+                    failure = Some(e);
+                    false
                 }
+            },
+            Exit::Svc(RETURN_SVC) => false,
+            other => {
+                failure = Some(VmError::Interpret {
+                    pc: cpu.pc,
+                    what: format!("{other:?}"),
+                });
+                false
             }
-        }
+        };
+        maclator_jit::run(&mut cpu, &mut on_exit);
+        failure.map_or(Ok(cpu.x[0]), Err)
     }
 
     // ponytail: integer and pointer arguments in x0-x5 only; floating point

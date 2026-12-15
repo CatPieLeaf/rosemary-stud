@@ -44,6 +44,7 @@ gimli.workspace = true
 sha2.workspace = true
 libc.workspace = true
 maclator-core = { path = "../maclator-core" }
+maclator-jit = { path = "../maclator-jit" }
 static_init.workspace = true
 clap = { version = "4", features = ["derive"] }
 iced-x86 = "1"
