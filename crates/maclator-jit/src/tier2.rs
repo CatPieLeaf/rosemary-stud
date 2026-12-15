@@ -468,6 +468,14 @@ struct Lifter<'a, 'b> {
     /// Where interpreted instructions continue; their kind is only known at
     /// run time, as the shared block joins them late.
     interp_next: BTreeSet<u64>,
+    /// Scalar FP values whose zero-extended vector is the register's value,
+    /// so scalar chains skip re-zeroing the upper lanes; exits rebuild the
+    /// vector themselves.
+    vlow: [Option<Value>; 32],
+    /// `vlow` on entry to a forward-branch target, joined over its edges.
+    edge_vlow: BTreeMap<u64, [Option<Value>; 32]>,
+    /// The scalar `lane0` last widened, for `fp` to shadow.
+    last_scalar: Option<Value>,
     blocks: BTreeMap<u64, Block>,
     pc: u64,
     interpreted: usize,
@@ -552,6 +560,9 @@ impl<'a, 'b> Lifter<'a, 'b> {
             interp,
             interp_block: None,
             interp_next: BTreeSet::new(),
+            vlow: [None; 32],
+            edge_vlow: BTreeMap::new(),
+            last_scalar: None,
             budget,
             blocks: BTreeMap::new(),
             pc: 0,
@@ -610,6 +621,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
     /// Leaves for the dispatcher through the region's one exit block, so
     /// the state stores exist once rather than at every exit.
     fn leave(&mut self, pc: Value, reason: u64, data: u64) {
+        self.widen_shadows();
         let r = self.b.ins().iconst(I64, reason as i64);
         let d = self.b.ins().iconst(I64, data as i64);
         self.b.def_var(self.exit[0], pc);
@@ -695,10 +707,15 @@ impl<'a, 'b> Lifter<'a, 'b> {
             let blk = self.blocks[&pc];
             self.b.switch_to_block(blk);
             self.pc = pc;
-            self.kind = if merges.contains(&pc) || self.interp_next.contains(&pc) {
+            let merge = merges.contains(&pc) || self.interp_next.contains(&pc);
+            self.kind = if merge {
                 None
             } else {
                 self.edge_kinds.get(&pc).copied().flatten()
+            };
+            self.vlow = match self.edge_vlow.get(&pc) {
+                Some(v) if !merge => *v,
+                _ => [None; 32],
             };
             let insn = self.region.insns[&pc];
             self.insn(insn);
@@ -718,6 +735,13 @@ impl<'a, 'b> Lifter<'a, 'b> {
         let joined = self.edge_kinds.entry(target).or_insert(here);
         if *joined != here {
             *joined = None;
+        }
+        let low = self.vlow;
+        let joined = self.edge_vlow.entry(target).or_insert(low);
+        for (j, l) in joined.iter_mut().zip(low) {
+            if *j != l {
+                *j = None;
+            }
         }
         if target <= self.pc {
             let charge = ((self.pc - target) / 4 + 1) as i64;
@@ -1116,6 +1140,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
     /// on at the next instruction. All sites share one block, so the state
     /// flush exists once per region.
     fn call_interp(&mut self, insn: u32) {
+        self.widen_shadows();
         let word = self.b.ins().iconst(I64, insn as i64);
         let pc = self.b.ins().iconst(I64, self.pc as i64);
         self.b.def_var(self.interp[0], word);
@@ -1955,11 +1980,29 @@ impl<'a, 'b> Lifter<'a, 'b> {
 
     // ---- SIMD and floating point ----
 
+    /// Gives shadowed registers their full vector on this path only, so
+    /// the hot path need not build it.
+    fn widen_shadows(&mut self) {
+        for n in 0..32 {
+            if let Some(x) = self.vlow[n] {
+                let ty = if self.b.func.dfg.value_type(x) == F64 {
+                    F64X2
+                } else {
+                    F32X4
+                };
+                let v = self.b.ins().scalar_to_vector(ty, x);
+                let v = self.cast(I8X16, v);
+                self.b.def_var(self.v[n], v);
+            }
+        }
+    }
+
     fn vr(&mut self, n: u32) -> Value {
         self.b.use_var(self.v[n as usize])
     }
 
     fn wv(&mut self, n: u32, v: Value) {
+        self.vlow[n as usize] = None;
         let v = self.cast(I8X16, v);
         self.b.def_var(self.v[n as usize], v);
     }
@@ -1977,6 +2020,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
 
     /// `v` in lane 0 of a `ty` vector, the other lanes zero.
     fn lane0(&mut self, ty: Type, v: Value) -> Value {
+        self.last_scalar = Some(v);
         let v = self.b.ins().scalar_to_vector(ty, v);
         self.cast(I8X16, v)
     }
@@ -2004,6 +2048,12 @@ impl<'a, 'b> Lifter<'a, 'b> {
     }
 
     fn fscalar(&mut self, n: u32, double: bool) -> Value {
+        let want = if double { F64 } else { F32 };
+        if let Some(x) = self.vlow[n as usize] {
+            if self.b.func.dfg.value_type(x) == want {
+                return x;
+            }
+        }
         let v = self.vr(n);
         let v = self.cast(if double { F64X2 } else { F32X4 }, v);
         self.b.ins().extractlane(v, 0)
@@ -2025,20 +2075,33 @@ impl<'a, 'b> Lifter<'a, 'b> {
     /// FIXME (ACCURACY): FPSR's cumulative exception bits are not set on the
     /// host path, as in tier 1.
     fn fp(&mut self, insn: u32, op: impl FnOnce(&mut Self) -> Option<(u32, Value, Value)>) {
+        let before = self.vlow;
         let default = self.b.use_var(self.fp_default);
         let fast = self.b.create_block();
         let slow = self.cold_block();
         self.b.ins().brif(default, fast, &[], slow, &[]);
         self.b.switch_to_block(fast);
+        self.last_scalar = None;
         if let Some((rd, res, nan)) = op(self) {
+            let scalar = self.last_scalar.filter(|&x| {
+                let ty = self.b.func.dfg.value_type(x);
+                ty == F32 || ty == F64
+            });
             let ok = self.b.create_block();
             self.b.ins().brif(nan, slow, &[], ok, &[]);
             self.b.switch_to_block(ok);
             self.wv(rd, res);
+            self.vlow[rd as usize] = scalar;
         }
         self.fallthrough();
+        let after = self.vlow;
+        // Tier 1 redoes the instruction with FPCR and NaN rules; not
+        // rejoining keeps the next instruction free of a merge.
         self.b.switch_to_block(slow);
-        self.call_interp(insn);
+        self.vlow = before;
+        let _ = insn;
+        self.leave_to(self.pc);
+        self.vlow = after;
     }
 
     fn fp_simd(&mut self, insn: u32) {
@@ -2196,17 +2259,22 @@ impl<'a, 'b> Lifter<'a, 'b> {
             if size > 3 || (size == 3 && !q && bit(insn, 28) == 0) {
                 return self.interpret(insn);
             }
-            let ty = [I8X16, I16X8, I32X4, I64X2][size as usize];
+            // 32- and 64-bit lanes move as floats, staying in vector registers.
+            let ty = [I8X16, I16X8, F32X4, F64X2][size as usize];
             let v = self.vr(rn);
             let v = self.cast(ty, v);
             let x = self.b.ins().extractlane(v, (imm5 >> (size + 1)) as u8);
-            let r = if bit(insn, 28) != 0 {
+            let scalar = bit(insn, 28) != 0;
+            let r = if scalar {
                 self.lane0(ty, x)
             } else {
                 let s = self.b.ins().splat(ty, x);
                 self.half(q, s)
             };
             self.wv(rd, r);
+            if scalar && size >= 2 {
+                self.vlow[rd as usize] = Some(x);
+            }
             return self.fallthrough();
         }
         // EXT: bytes from the pair Vm:Vn starting at imm4.
@@ -2435,6 +2503,10 @@ mod tests {
             // SAFETY: `compile` built this function for `extern "sysv64" fn(*mut Cpu)`.
             let f: extern "sysv64" fn(*mut Cpu) = unsafe { std::mem::transmute(host as usize) };
             f(&mut *t);
+            // Tier 2 hands slow cases to tier 1; the interpreter stands in.
+            while t.exit_reason == EXIT_CONTINUE && t.pc != start + 12 {
+                interp::step(&mut t).unwrap();
+            }
             if state(&r) != state(&t) || buf != after_ref {
                 bad += 1;
                 if bad <= 8 {
@@ -2551,6 +2623,74 @@ mod tests {
         f(&mut *t);
         assert_eq!(state(&r), state(&t));
         assert_eq!(t.x[0], 5);
+        unsafe { libc::munmap(page as *mut libc::c_void, 2 << PAGE_SHIFT) };
+    }
+
+    /// Scalar results feed later scalar ops directly; a full-vector read
+    /// after them still sees the upper lanes zeroed.
+    #[test]
+    fn scalar_fp_chain_zeroes_upper_lanes() {
+        const FADD_S0_S1: u32 = 0x1E21_2800; // fadd s0, s0, s1
+        const FMUL_S2_S0_S3: u32 = 0x1E23_0802; // fmul s2, s0, s3
+        const DUP_S4_V5_3: u32 = 0x5E1C_04A4; // mov s4, v5.s[3]
+        const FADD_S0_S4: u32 = 0x1E24_2800; // fadd s0, s0, s4
+        const MOV_V6_V0: u32 = 0x4EA0_1C06; // mov v6.16b, v0.16b
+        const SUBS: u32 = 0xF100_079C; // subs x28, x28, #1
+        const BNE_START: u32 = 0x54FF_FF41; // b.ne .-24
+        let code = [
+            FADD_S0_S1,
+            FMUL_S2_S0_S3,
+            DUP_S4_V5_3,
+            FADD_S0_S4,
+            MOV_V6_V0,
+            SUBS,
+            BNE_START,
+            SVC_OUT,
+        ];
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 << PAGE_SHIFT,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_ANON | libc::MAP_PRIVATE,
+                -1,
+                0,
+            ) as u64
+        };
+        let start = (page + (1 << PAGE_SHIFT) - 1) & !((1 << PAGE_SHIFT) - 1);
+        for (i, w) in code.iter().enumerate() {
+            unsafe { ((start + i as u64 * 4) as *mut u32).write(*w) };
+        }
+        let read = |a: u64| Some(unsafe { (a as *const u32).read() });
+        let region = discover(start, &read, &[]).expect("loop");
+        let code = compile(&region).expect("lifted");
+        let host = {
+            let _g = crate::TRANSLATE.lock().unwrap();
+            place(&code)
+        };
+        let mut init = Cpu::new();
+        init.x[COUNTER as usize] = 5;
+        let lanes = |a: f32, b: f32, c: f32, d: f32| {
+            let w = |x: f32, y: f32| x.to_bits() as u64 | (y.to_bits() as u64) << 32;
+            [w(a, b), w(c, d)]
+        };
+        for n in 0..8 {
+            let f = n as f32;
+            init.v[n] = lanes(0.5 + f, 2.0 + f, 3.0 + f, 0.25 + f);
+        }
+        init.pc = start;
+        init.budget = crate::JIT_BUDGET;
+        let mut r = crate::cpu_clone(&init);
+        while r.pc != start + 28 {
+            interp::step(&mut r).unwrap();
+        }
+        let mut t = crate::cpu_clone(&init);
+        t.budget = init.budget;
+        // SAFETY: `compile` built this function for `extern "sysv64" fn(*mut Cpu)`.
+        let f: extern "sysv64" fn(*mut Cpu) = unsafe { std::mem::transmute(host as usize) };
+        f(&mut *t);
+        assert_eq!(state(&r), state(&t));
+        assert_eq!(t.v[6][1], 0);
         unsafe { libc::munmap(page as *mut libc::c_void, 2 << PAGE_SHIFT) };
     }
 
