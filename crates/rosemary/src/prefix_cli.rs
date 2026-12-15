@@ -445,6 +445,8 @@ pub fn ensure_cxx_runtime(engine: rosemary::exec::Engine) -> Result<(), String> 
     let flavor = match engine {
         rosemary::exec::Engine::Emulated => Flavor::Intel,
         rosemary::exec::Engine::Native => cxxlib::HOST,
+        // ponytail: arm64 guests run plain C so far; Roblox will need the aarch64 base here.
+        rosemary::exec::Engine::Translated => return Ok(()),
     };
     if cxxlib::locate(flavor).is_ok() {
         return Ok(());

@@ -1,0 +1,304 @@
+//! Runs an arm64 guest on an x86-64 host. The image links as for the native
+//! backend, against the same providers, except that every function import
+//! becomes a stub in guest code that exits to the host with `svc`; the guest
+//! itself runs in maclator's interpreter.
+
+use std::cell::Cell;
+use std::sync::Mutex;
+
+use machish::fixups::SymbolRef;
+use machish::loader::Loader;
+use machish::memory::MmapSpace;
+use machish::report::LinkReport;
+use machish::resolve::{Resolved, SymbolKind, SymbolProvider, eager_binding_shims};
+use machish::spec::arch::Arm64;
+use maclator_core::cpu::Cpu;
+use maclator_core::interp::Exit;
+
+use crate::exec::Execution;
+use crate::stack::GuestStack;
+use crate::vm::VmError;
+
+/// `svc` immediate of an import stub; x16 holds the import's index.
+const IMPORT_SVC: u16 = 0x1;
+/// `svc` immediate the guest reaches when a call from the host returns.
+const RETURN_SVC: u16 = 0x2;
+/// Bytes per stub: `movz x16, #index; svc #IMPORT_SVC; ret`, padded.
+const STUB_BYTES: u64 = 16;
+/// Imports one stub page holds; `movz` alone reaches 16 bits of index.
+const MAX_IMPORTS: usize = 1 << 16;
+
+const RET: u32 = 0xd65f_03c0;
+
+const fn movz_x16(index: u32) -> u32 {
+    0xd280_0000 | (index << 5) | 16
+}
+
+const fn svc(imm: u16) -> u32 {
+    0xd400_0001 | ((imm as u32) << 5)
+}
+
+/// The guest-visible stubs and the host functions they stand for.
+struct Stubs {
+    base: u64,
+    hosts: Mutex<Vec<u64>>,
+}
+
+impl Stubs {
+    fn new() -> Result<Self, VmError> {
+        let len = (MAX_IMPORTS as u64 + 1) * STUB_BYTES;
+        // SAFETY: a fresh anonymous mapping, owned by the process from here on.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(VmError::Load {
+                path: String::new(),
+                reason: format!(
+                    "no memory for import stubs: {}",
+                    std::io::Error::last_os_error()
+                ),
+            });
+        }
+        let stubs = Stubs {
+            base: base as u64,
+            hosts: Mutex::new(Vec::new()),
+        };
+        stubs.write(0, &[svc(RETURN_SVC), RET]);
+        Ok(stubs)
+    }
+
+    fn write(&self, slot: u64, words: &[u32]) {
+        let at = (self.base + slot * STUB_BYTES) as *mut u32;
+        for (i, w) in words.iter().enumerate() {
+            // SAFETY: inside the stub mapping, which `new` sized for every slot.
+            unsafe { at.add(i).write(*w) };
+        }
+    }
+
+    /// Where a call from the host returns to.
+    fn return_address(&self) -> u64 {
+        self.base
+    }
+
+    fn stub_for(&self, host: u64) -> u64 {
+        let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = hosts.iter().position(|&h| h == host) {
+            return self.base + (i as u64 + 1) * STUB_BYTES;
+        }
+        let index = hosts.len();
+        assert!(
+            index < MAX_IMPORTS,
+            "more function imports than the stub page holds"
+        );
+        hosts.push(host);
+        let slot = index as u64 + 1;
+        self.write(slot, &[movz_x16(index as u32), svc(IMPORT_SVC), RET]);
+        self.base + slot * STUB_BYTES
+    }
+
+    fn host(&self, index: u64) -> Option<u64> {
+        let hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        hosts.get(index as usize).copied()
+    }
+}
+
+/// Resolves through Rosemary's providers and hands the guest a stub for
+/// every function.
+struct StubbingProvider<'a> {
+    inner: &'a [&'a dyn SymbolProvider],
+    stubs: &'a Stubs,
+}
+
+impl SymbolProvider for StubbingProvider<'_> {
+    fn provides(&self, install_name: &str) -> bool {
+        self.inner.iter().any(|p| p.provides(install_name))
+    }
+
+    fn resolve(&self, sym: &SymbolRef<'_>) -> Option<Resolved> {
+        let resolved = machish::resolve::resolve_in(self.inner, sym)?;
+        Some(match resolved.kind {
+            SymbolKind::Function if resolved.addr != 0 => Resolved {
+                addr: self.stubs.stub_for(resolved.addr),
+                ..resolved
+            },
+            _ => resolved,
+        })
+    }
+}
+
+pub struct Translated {
+    report: LinkReport,
+    #[allow(dead_code)]
+    memory: MmapSpace,
+    stack: GuestStack,
+    stubs: Stubs,
+}
+
+// SAFETY: the stub table is behind a mutex; the rest is read-only after load.
+unsafe impl Sync for Translated {}
+
+thread_local! {
+    /// The stack pointer of the guest code that called the host, so a call
+    /// back into the guest runs below it.
+    static GUEST_SP: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Room left below a calling guest's stack pointer, for its red zone.
+const RED_ZONE: u64 = 128;
+
+impl Translated {
+    pub fn load(path: &str, args: &[std::ffi::OsString]) -> Result<Self, VmError> {
+        let load_error = |e: &dyn std::fmt::Display| VmError::Load {
+            path: path.to_string(),
+            reason: e.to_string(),
+        };
+        let bytes = machish::Bytes::map(path).map_err(|e| load_error(&e))?;
+        let mut memory = MmapSpace::new().file_backed(true);
+        let stubs = Stubs::new()?;
+
+        let eager = eager_binding_shims();
+        let runtime = crate::shims::runtime::provider();
+        let platform = darwin::provider();
+        let inner: Vec<&dyn SymbolProvider> = vec![&eager, &runtime, &platform];
+        let stubbing = StubbingProvider {
+            inner: &inner,
+            stubs: &stubs,
+        };
+        let providers: Vec<&dyn SymbolProvider> = vec![&stubbing];
+
+        darwin::sysctl::set_guest_arch(darwin::sysctl::GuestArch::Arm64);
+        let loader = Loader::new(Arm64);
+        let report = loader
+            .link_with(
+                bytes,
+                path,
+                &mut memory,
+                &mut crate::dyld::GuestSearchPaths(crate::cxxlib::source(
+                    crate::cxxlib::Flavor::Arm,
+                )),
+                &providers,
+            )
+            .map_err(|e| load_error(&e))?;
+
+        let unbound = crate::program::announce_unbound_imports(&report, path);
+        if !unbound.is_empty() && crate::program::strict_imports() {
+            return Err(VmError::Load {
+                path: path.to_string(),
+                reason: format!("{} unbound import(s)", unbound.len()),
+            });
+        }
+        crate::dyld::set_executable_path(path, report.root().map_or(0, |i| i.slide));
+
+        let stack = GuestStack::new(crate::stack::DEFAULT_STACK, path, args)?;
+        let (argc, argv, _, _) = stack.main_args();
+        crate::shims::runtime::set_process_args(argc, argv);
+        Ok(Translated {
+            report,
+            memory,
+            stack,
+            stubs,
+        })
+    }
+
+    fn run(&self, entry: u64, args: &[u64], sp: u64) -> Result<u64, VmError> {
+        let mut cpu = Cpu::new();
+        for (slot, &arg) in cpu.x.iter_mut().zip(args) {
+            *slot = arg;
+        }
+        cpu.x[30] = self.stubs.return_address();
+        cpu.x[31] = sp;
+        cpu.pc = entry;
+        loop {
+            match maclator_core::interp::step(&mut cpu) {
+                Ok(()) => {}
+                Err(Exit::Svc(IMPORT_SVC)) => self.call_host(&mut cpu)?,
+                Err(Exit::Svc(RETURN_SVC)) => return Ok(cpu.x[0]),
+                Err(other) => {
+                    return Err(VmError::Interpret {
+                        pc: cpu.pc,
+                        what: format!("{other:?}"),
+                    });
+                }
+            }
+        }
+    }
+
+    // ponytail: integer and pointer arguments in x0-x5 only; floating point
+    // arguments and results, and the seventh argument on, need the ABI table.
+    fn call_host(&self, cpu: &mut Cpu) -> Result<(), VmError> {
+        let host = self
+            .stubs
+            .host(cpu.x[16])
+            .ok_or_else(|| VmError::Interpret {
+                pc: cpu.pc,
+                what: format!("import stub {} has no host function", cpu.x[16]),
+            })?;
+        // SAFETY: the address a provider resolved for a function import.
+        let f: extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(host as usize as *const ()) };
+        let caller_sp = GUEST_SP.replace(cpu.x[31]);
+        let result = f(cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4], cpu.x[5]);
+        GUEST_SP.set(caller_sp);
+        cpu.x[0] = result;
+        Ok(())
+    }
+}
+
+impl Execution for Translated {
+    fn engine(&self) -> crate::exec::Engine {
+        crate::exec::Engine::Translated
+    }
+
+    fn report(&self) -> &LinkReport {
+        &self.report
+    }
+
+    fn main_args(&self) -> (u64, u64, u64, u64) {
+        self.stack.main_args()
+    }
+
+    fn call(&self, entry: u64, args: &[u64]) -> Result<u64, VmError> {
+        let sp = match GUEST_SP.get() {
+            0 => (self.stack.initial_rsp() + 8) & !0xf,
+            caller => (caller - RED_ZONE) & !0xf,
+        };
+        let _darwin = darwin::tls::DarwinThread::enter();
+        self.run(entry, args, sp)
+    }
+
+    fn prepare(&self) -> Result<(), VmError> {
+        Ok(())
+    }
+
+    fn enter_main(&self) -> Result<u64, VmError> {
+        let root = self
+            .report
+            .root()
+            .ok_or(VmError::NoCode { pc: 0, from: None })?;
+        let entry = root.entry.ok_or(VmError::NoCode { pc: 0, from: None })?;
+        darwin::pthread::commit_main_stack();
+        let (argc, argv, envp, apple) = self.main_args();
+        self.call(entry, &[argc, argv, envp, apple])
+    }
+
+    // ponytail: no Objective-C for arm64 guests yet; the spike's programs are plain C.
+    fn realize_loaded_objc(&self, _report: &LinkReport) -> Result<(), VmError> {
+        Ok(())
+    }
+
+    fn run_loaded_load_methods(&self, _report: &LinkReport) -> Result<usize, VmError> {
+        Ok(0)
+    }
+
+    fn objc_realizer(&self) -> &dyn crate::objc::Realizer {
+        unimplemented!("Objective-C for arm64 guests")
+    }
+}

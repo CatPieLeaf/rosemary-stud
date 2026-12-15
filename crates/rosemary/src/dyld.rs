@@ -163,6 +163,7 @@ impl LinkedExports {
         match crate::exec::active()?.engine() {
             crate::exec::Engine::Native => Self::parse(bytes, crate::exec::native::HOST_SPEC),
             crate::exec::Engine::Emulated => Self::parse(bytes, X86_64),
+            crate::exec::Engine::Translated => Self::parse(bytes, machish::spec::arch::Arm64),
         }
     }
 }
@@ -1082,6 +1083,12 @@ pub fn open(path: &str) -> std::result::Result<u64, String> {
             crate::aot::profile::note_dlopen(&resolved);
             Ok(handle)
         }
+        Some(crate::exec::Engine::Translated) => open_with(
+            &resolved,
+            bytes,
+            machish::spec::arch::Arm64,
+            crate::cxxlib::Flavor::Arm,
+        ),
         None => Err("no execution backend is active".to_string()),
     }
 }

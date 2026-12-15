@@ -90,12 +90,20 @@ fn run(
     prefix_cli::check_guest_arch(match engine {
         Engine::Native => prefix::pinned::host_arch(),
         Engine::Emulated => "x86_64",
+        Engine::Translated => "arm64",
     });
 
     let exec: &'static dyn Execution = match engine {
         // Deliberately leaked: the program's mappings must outlive `main`.
         Engine::Native => match Native::load(path, &argv) {
             Ok(native) => Box::leak(Box::new(native)),
+            Err(e) => {
+                eprintln!("rosemary: {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        Engine::Translated => match rosemary::exec::translated::Translated::load(path, &argv) {
+            Ok(t) => Box::leak(Box::new(t)),
             Err(e) => {
                 eprintln!("rosemary: {path}: {e}");
                 return ExitCode::FAILURE;
@@ -140,6 +148,7 @@ enum Backend {
     Auto,
     Native,
     Emulated(Emulation),
+    Translated,
 }
 
 /// The backend for `path`: what was asked for, or what the file's slices allow.
@@ -153,6 +162,7 @@ fn choose(path: &str, backend: Backend) -> Result<Engine, String> {
         Backend::Auto => Engine::select(&bytes)
             .ok_or_else(|| "no slice this runtime can run or recompile".to_string()),
         Backend::Native => forced(Engine::Native),
+        Backend::Translated => forced(Engine::Translated),
         Backend::Emulated(Emulation::X86_64Strict) => forced(Engine::Emulated),
         // A translated process on an Apple silicon Mac runs a child's x86-64
         // slice when it has one, and an arm64-only child natively.
@@ -312,6 +322,9 @@ struct RunOptions {
     /// Run the host-architecture slice directly, never through the lifter
     #[arg(long, conflicts_with = "emulated")]
     native: bool,
+
+    #[arg(long, conflicts_with_all = ["emulated", "native"])]
+    translated: bool,
     /// Recompile the x86-64 slice through Microlift even when a native slice
     /// exists. `x86-64` (the default) lets a Mach-O with no x86-64 slice run
     /// natively, as Rosetta 2 does; `x86-64-strict` refuses it
@@ -483,6 +496,7 @@ fn launch(path: OsString, options: &RunOptions, args: Vec<OsString>) -> ExitCode
         false => ImportPolicy::FastWhenKnown,
     };
     let backend = match (options.native, options.emulated) {
+        _ if options.translated => Backend::Translated,
         (true, _) => Backend::Native,
         (_, Some(mode)) => Backend::Emulated(mode.into()),
         _ => Backend::Auto,

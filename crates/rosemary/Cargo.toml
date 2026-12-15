@@ -43,6 +43,7 @@ starnix.workspace = true
 gimli.workspace = true
 sha2.workspace = true
 libc.workspace = true
+maclator-core = { path = "../maclator-core" }
 static_init.workspace = true
 clap = { version = "4", features = ["derive"] }
 iced-x86 = "1"

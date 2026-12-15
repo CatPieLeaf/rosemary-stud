@@ -1,4 +1,5 @@
 pub mod native;
+pub mod translated;
 
 use std::sync::OnceLock;
 
@@ -92,6 +93,8 @@ pub enum Engine {
     Emulated,
     /// Link it against the host's real dylibs and call it.
     Native,
+    /// Run an arm64 guest on an x86-64 host through maclator's interpreter.
+    Translated,
 }
 
 impl Engine {
@@ -114,6 +117,7 @@ impl Engine {
         let accepts: fn(&machish::fat::Slice) -> bool = match self {
             Engine::Native => native::runnable,
             Engine::Emulated => emulatable,
+            Engine::Translated => translatable,
         };
         if slices.iter().any(accepts) {
             return None;
@@ -139,6 +143,7 @@ impl Engine {
         match self {
             Engine::Emulated => "emulated",
             Engine::Native => "native",
+            Engine::Translated => "translated",
         }
     }
 
@@ -148,6 +153,7 @@ impl Engine {
             Engine::Emulated => "an x86-64 slice",
             Engine::Native if cfg!(target_arch = "aarch64") => "an arm64 or arm64e slice",
             Engine::Native => "an x86-64 slice",
+            Engine::Translated => "an arm64 slice",
         }
     }
 }
@@ -160,6 +166,14 @@ fn emulatable(slice: &machish::fat::Slice) -> bool {
 }
 
 /// A slice as a person would name it, `arm64e` included.
+fn translatable(slice: &machish::fat::Slice) -> bool {
+    use machish::spec::MachSpec;
+    slice.cputype == machish::spec::constants::CPU_TYPE_ARM64
+        && machish::spec::arch::Arm64.accepts_subtype(slice.cpusubtype)
+        && machish::spec::constants::subtype_of(slice.cpusubtype)
+            != machish::spec::constants::CPU_SUBTYPE_ARM64E
+}
+
 fn slice_name(slice: &machish::fat::Slice) -> String {
     use machish::spec::constants::{
         CPU_SUBTYPE_ARM64E, CPU_SUBTYPE_X86_64_H, CPU_TYPE_ARM64, CPU_TYPE_X86_64, subtype_of,

@@ -16,6 +16,7 @@ pub(super) fn entry(engine: Engine) -> u64 {
     match engine {
         Engine::Emulated => guest::entry(),
         Engine::Native => native_entry(),
+        Engine::Translated => unimplemented!("thread-local variables in arm64 guests"),
     }
 }
 
