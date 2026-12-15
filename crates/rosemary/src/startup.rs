@@ -41,6 +41,7 @@ fn fill_dyld_sections(exec: &dyn Execution) {
 
 /// Run initializers and then the entry point, returning `main`'s status.
 pub fn run(exec: &dyn Execution) -> Result<i32, VmError> {
+    tighten_timer_slack();
     // Before anything the program can fault in, which is everything below. The
     // image map goes with it.
     crate::fault::install();
@@ -98,5 +99,15 @@ fn say_image_map(exec: &dyn Execution) {
                 image.slide,
             );
         }
+    }
+}
+
+/// Run loop timers and timed waits are otherwise up to 50 us late.
+fn tighten_timer_slack() {
+    #[cfg(target_os = "linux")]
+    {
+        const ONE_NANOSECOND: libc::c_ulong = 1;
+        // SAFETY: changes only this thread's slack, which its threads inherit.
+        unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, ONE_NANOSECOND) };
     }
 }

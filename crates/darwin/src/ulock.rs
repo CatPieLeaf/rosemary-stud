@@ -160,6 +160,10 @@ unsafe fn wait_ns(operation: u32, addr: *mut c_void, value: u64, timeout_ns: u64
             return 0;
         }
     }
+
+    if unsafe { changes_soon(addr, value, is_64_bit(opcode)) } {
+        return 0;
+    }
     // SAFETY: the caller states `addr` is a readable word; a 64-bit operation was
     // just confirmed to have eight readable bytes, and the low four are the futex's
     // on a little-endian host.
@@ -400,4 +404,42 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         crate::errno::set(0);
     }
+}
+
+const SPINS_BEFORE_PARKING: u32 = 128;
+
+/// Re-reads of the word before a wait parks: job systems hand work over through
+/// these words within microseconds, and a hand-off seen while spinning costs
+/// neither side a system call.
+#[static_init::dynamic]
+static SPINS: u32 = std::env::var("ROSEMARY_ULOCK_SPINS")
+    .ok()
+    .and_then(|spins| spins.parse().ok())
+    .unwrap_or(SPINS_BEFORE_PARKING);
+
+/// Whether the word stops holding `value` within a short spin.
+///
+/// # Safety
+/// `addr` must be readable and aligned for the width `wide` names.
+unsafe fn changes_soon(addr: *mut c_void, value: u64, wide: bool) -> bool {
+    let read = || {
+        // SAFETY: the caller checked the address and its alignment.
+        unsafe {
+            match wide {
+                true => (addr as *const u64).read_volatile(),
+                false => u64::from((addr as *const u32).read_volatile()),
+            }
+        }
+    };
+    let expected = match wide {
+        true => value,
+        false => u64::from(value as u32),
+    };
+    for _ in 0..*SPINS {
+        if read() != expected {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+    false
 }
