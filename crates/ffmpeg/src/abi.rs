@@ -136,6 +136,8 @@ pub mod frame {
     pub const NB_SAMPLES: usize = 112;
     pub const PTS: usize = 136;
     pub const REPEAT_PICT: usize = 176;
+    pub const SAMPLE_RATE: usize = 180;
+    pub const CH_LAYOUT: usize = 384;
 }
 
 /// `AVCodecHWConfig`.
