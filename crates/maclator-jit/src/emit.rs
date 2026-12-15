@@ -93,6 +93,8 @@ pub struct Unit {
     /// Set once an instruction has created an internal label (conditional code follows): cached
     /// state may then be used but not extended, or paths could disagree about what is cached.
     pub rc_frozen: bool,
+    /// The address in rax is SP-based (set by `base`, taken by `commpage_fix`).
+    pub addr_sp: bool,
     /// The next few instruction words of the current block (up to and including a terminator):
     /// only used to decide whether caching a register is worthwhile.
     pub look: Vec<u32>,
@@ -238,6 +240,7 @@ impl Unit {
             fuse: None,
             rc: RegCache::new(),
             rc_frozen: false,
+            addr_sp: false,
             look: Vec::new(),
             dead_flags: false,
             rc_fixed: false,
@@ -768,8 +771,18 @@ impl<'a> E<'a> {
         self.u.stubs.push(Stub { target, cont, slot });
     }
 
+    /// Address base Xn|SP into rax for the access that follows.
+    fn base(&mut self, rn: u32) {
+        self.ldx(rax, rn, true);
+        self.u.addr_sp = rn == 31;
+    }
+
     /// Guest effective address in rax; applies commpage redirection if needed.
     fn commpage_fix(&mut self) {
+        // The stack pointer carries no tag and never points into the commpage.
+        if std::mem::take(&mut self.u.addr_sp) {
+            return;
+        }
         // arm64 top-byte-ignore: drop bits 63:56 (flags are dead across memory accesses).
         a!(self, shl(rax, 8));
         a!(self, shr(rax, 8));
@@ -1155,6 +1168,7 @@ impl<'a> E<'a> {
 
     /// Returns false if the instruction must go to the interpreter.
     fn translate(&mut self, insn: u32) -> bool {
+        self.u.addr_sp = false;
         let op0 = (insn >> 25) & 0xf;
         let dis = disabled_classes();
         let class = match op0 {
@@ -1365,7 +1379,8 @@ impl<'a> E<'a> {
                     if immr != 0 {
                         a!(self, shr(rax, immr));
                     }
-                    if width < 64 {
+                    // LSR (imms 63): the shift already cleared the bits above the field.
+                    if width < 64 && imms != 63 {
                         if width == 32 {
                             a!(self, mov(eax, eax));
                         } else {
@@ -1378,7 +1393,9 @@ impl<'a> E<'a> {
                     let width = imms + 1;
                     let sh = 64 - immr;
                     a!(self, shl(rax, 64 - width));
-                    a!(self, shr(rax, 64 - width - sh));
+                    if 64 - width - sh != 0 {
+                        a!(self, shr(rax, 64 - width - sh));
+                    }
                 }
             } else {
                 // SBFM
@@ -2396,7 +2413,7 @@ impl<'a> E<'a> {
             let opc = bits(insn, 23, 22);
             let scale = if v && opc & 2 != 0 { 4 } else { size };
             let imm = (bits(insn, 21, 10) as u64) << scale;
-            self.ldx(rax, rn, true);
+            self.base(rn);
             if imm != 0 {
                 a!(self, add(rax, imm as i32));
             }
@@ -2407,7 +2424,7 @@ impl<'a> E<'a> {
             let opc = bits(insn, 23, 22);
             let imm = sext(bits(insn, 20, 12) as u64, 9);
             let mode = bits(insn, 11, 10);
-            self.ldx(rax, rn, true);
+            self.base(rn);
             match mode {
                 0 | 2 => {
                     if imm != 0 {
@@ -2450,7 +2467,7 @@ impl<'a> E<'a> {
             let scale = if v && opc & 2 != 0 { 4 } else { size };
             self.ldx(rcx, rm, false);
             self.extend(rcx, option, if s != 0 { scale } else { 0 });
-            self.ldx(rax, rn, true);
+            self.base(rn);
             a!(self, add(rax, rcx));
             self.access_sized(rt, v, size, opc)
         } else {
@@ -2618,7 +2635,7 @@ impl<'a> E<'a> {
         };
         let off = (sext(bits(insn, 21, 15) as u64, 7) << scale) as i32;
         let nb = 1i32 << scale;
-        self.ldx(rax, rn, true);
+        self.base(rn);
         if idx == 3 || idx == 2 || idx == 0 {
             if off != 0 {
                 a!(self, add(rax, off));
@@ -2634,7 +2651,8 @@ impl<'a> E<'a> {
         if l && !v && rt == rt2 {
             return false;
         }
-        let atomic_pair = kind == 3 && maclator_core::mem::native_pair_atomic();
+        // SP pairs are the thread's own spills: two plain accesses, no 16-byte atomicity path.
+        let atomic_pair = kind == 3 && rn != 31 && maclator_core::mem::native_pair_atomic();
         let mut ordinary = self.u.a.create_label();
         let mut accessed = self.u.a.create_label();
         if atomic_pair {
@@ -2676,6 +2694,7 @@ impl<'a> E<'a> {
             return false;
         }
         a!(self, lea(rax, qword_ptr(r9 + nb)));
+        self.u.addr_sp = rn == 31;
         if !self.access(rt2, v, kind, l as u32, false) {
             return false;
         }
