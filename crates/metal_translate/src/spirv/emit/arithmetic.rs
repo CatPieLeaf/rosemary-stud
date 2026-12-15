@@ -501,8 +501,9 @@ impl Emitter {
                 // whatever x is. GLSL's FMix leaves the form to the driver, and
                 // NVIDIA's x + (y - x) * a rounds y away when x is huge -
                 // Roblox's fog trick mixes a FogColor in the millions at a = 1.
-                // (x - x * a) + y * a is exact at both ends; NoContraction
-                // keeps the driver from refactoring it back.
+                // fma(a, y, fma(-a, x, x)) is exact at both ends whether or not
+                // the driver fuses each fma, and SPIR-V lets it reassociate
+                // neither, so nothing has to forbid contraction.
                 let result = instruction
                     .result
                     .ok_or_else(|| emission("mix has no result"))?;
@@ -510,14 +511,21 @@ impl Emitter {
                 let x = self.operand(first, values)?;
                 let y = self.operand(second, values)?;
                 let a = self.operand(weight, values)?;
+                let glsl = self.glsl_std_450;
                 let b = &mut self.builder;
-                let x_a = b.f_mul(ty, None, x, a).map_err(build_error)?;
-                let x_rest = b.f_sub(ty, None, x, x_a).map_err(build_error)?;
-                let y_a = b.f_mul(ty, None, y, a).map_err(build_error)?;
-                let mixed = b.f_add(ty, result_id, x_rest, y_a).map_err(build_error)?;
-                for id in [x_a, x_rest, y_a, mixed] {
-                    b.decorate(id, Decoration::NoContraction, []);
-                }
+                let negated = b.f_negate(ty, None, a).map_err(build_error)?;
+                let fma = |b: &mut rspirv::dr::Builder, id, [p, q, r]: [u32; 3]| {
+                    b.ext_inst(
+                        ty,
+                        id,
+                        glsl,
+                        GlslStd450Op::Fma as u32,
+                        [p, q, r].map(rspirv::dr::Operand::IdRef),
+                    )
+                    .map_err(build_error)
+                };
+                let x_rest = fma(b, None, [negated, x, x])?;
+                fma(b, result_id, [a, y, x_rest])?;
             }
             _ => unreachable!("not an arithmetic instruction"),
         }

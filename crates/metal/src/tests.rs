@@ -5758,6 +5758,50 @@ fn a_switch_falls_through_from_its_label_until_a_break() {
     assert_eq!(trails, [1212, 22, 9595, 9595, 395395, 55, 9595]);
 }
 
+/// Metal's `mix` gives `y` at a weight of one and `x` at zero exactly,
+/// however far apart they are: Roblox's fog mixes a colour in the millions
+/// at weight one. Read from a buffer, so nothing folds the arithmetic away.
+#[test]
+fn mix_is_exact_at_its_endpoints_on_the_gpu() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const SOURCE: &str = "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        kernel void ends(device const float* in [[buffer(0)]], device float* out [[buffer(1)]],\n\
+                         uint idx [[thread_position_in_grid]]) {\n\
+            out[idx] = mix(in[idx * 3], in[idx * 3 + 1], in[idx * 3 + 2]);\n\
+        }";
+    let cases: [[f32; 3]; 4] = [
+        [3_844_675.0, 0.02, 1.0],
+        [3_844_675.0, 0.02, 0.0],
+        [-1.0e30, 7.5, 1.0],
+        [0.25, 1.0e30, 0.0],
+    ];
+    let input: Vec<u8> = cases
+        .iter()
+        .flatten()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let input = buffer_with_bytes(device, &input);
+    let out = buffer_with_bytes(device, &[0; 16]);
+    run_source_kernel(device, SOURCE, "ends", &[input, out], cases.len() as u64);
+    let results: Vec<f32> = buffer_bytes(out, 16)
+        .chunks(4)
+        .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
+        .collect();
+    let expected: Vec<f32> = cases
+        .iter()
+        .map(|[x, y, a]| if *a == 1.0 { *y } else { *x })
+        .collect();
+    assert_eq!(
+        results.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "{results:?}"
+    );
+}
+
 /// `MTLPixelFormat`.
 const PIXEL_FORMAT_R32_UINT: u64 = 53;
 const PIXEL_FORMAT_RGBA8_UNORM: u64 = 70;

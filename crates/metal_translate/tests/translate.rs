@@ -2987,8 +2987,9 @@ fn a_signed_vertex_attribute_is_declared_signed() {
 /// Metal's `mix` returns `y` exactly at a weight of one, however large `x`
 /// is. GLSL's `FMix` leaves the form to the driver, and NVIDIA's rounds `y`
 /// away against a large `x`: Roblox's fog trick mixes a fog colour in the
-/// millions at weight one and lost every dark colour to it. The lowering must
-/// be an endpoint-exact form the driver may not refactor.
+/// millions at weight one and lost every dark colour to it. The lowering is
+/// `fma(a, y, fma(-a, x, x))`, exact at both ends fused or not, so it needs
+/// no `NoContraction` to keep the driver from fusing it.
 #[test]
 fn mix_is_exact_at_its_endpoints() {
     let module = buffer_kernel(
@@ -3008,29 +3009,44 @@ fn mix_is_exact_at_its_endpoints() {
         .entries
         .remove(0);
     let parsed = rspirv::dr::load_words(&artifact.words).unwrap();
+    const GLSL_FMA: u32 = 50;
+    const GLSL_FMIX: u32 = 46;
+    let ext: Vec<_> = body_instructions(&parsed, Op::ExtInst);
+    let opcode = |instruction: &rspirv::dr::Instruction| {
+        instruction.operands[1].unwrap_literal_ext_inst_integer()
+    };
     assert!(
-        body_instructions(&parsed, Op::ExtInst).is_empty(),
+        ext.iter()
+            .all(|instruction| opcode(instruction) != GLSL_FMIX),
         "mix is not left to GLSL.std.450 FMix"
     );
-    let arithmetic: Vec<u32> = [Op::FMul, Op::FSub, Op::FAdd]
-        .into_iter()
-        .flat_map(|op| body_instructions(&parsed, op))
-        .filter_map(|instruction| instruction.result_id)
-        .collect();
-    assert_eq!(arithmetic.len(), 4, "x * a, x - x * a, y * a and their sum");
-    for id in arithmetic {
-        assert!(
-            parsed.annotations.iter().any(|annotation| {
-                annotation.class.opcode == Op::Decorate
-                    && annotation.operands.first() == Some(&rspirv::dr::Operand::IdRef(id))
-                    && annotation.operands.get(1)
-                        == Some(&rspirv::dr::Operand::Decoration(
-                            rspirv::spirv::Decoration::NoContraction,
-                        ))
-            }),
-            "%{id} carries NoContraction"
-        );
-    }
+    let [inner, outer] = &ext[..] else {
+        panic!("expected two fma, got {} extended instructions", ext.len());
+    };
+    assert_eq!((opcode(inner), opcode(outer)), (GLSL_FMA, GLSL_FMA));
+    let ids = |instruction: &rspirv::dr::Instruction| -> Vec<u32> {
+        instruction.operands[2..]
+            .iter()
+            .map(|operand| operand.unwrap_id_ref())
+            .collect()
+    };
+    let [negate] = &body_instructions(&parsed, Op::FNegate)[..] else {
+        panic!("expected the weight negated once");
+    };
+    let (weight, x) = (negate.operands[0].unwrap_id_ref(), ids(inner)[1]);
+    assert_eq!(ids(inner), [negate.result_id.unwrap(), x, x], "x - a * x");
+    assert_eq!(ids(outer)[0], weight, "a * y + (x - a * x)");
+    assert_eq!(ids(outer)[2], inner.result_id.unwrap());
+    assert!(
+        !parsed
+            .annotations
+            .iter()
+            .any(|annotation| annotation.operands.get(1)
+                == Some(&rspirv::dr::Operand::Decoration(
+                    rspirv::spirv::Decoration::NoContraction
+                ))),
+        "nothing forbids the driver fusing either fma"
+    );
 }
 
 /// Emit a kernel which samples a 2D texture at an explicit level with
