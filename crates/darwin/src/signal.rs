@@ -875,7 +875,7 @@ static FAULT_FILTER: core::sync::atomic::AtomicUsize = core::sync::atomic::Atomi
 /// Have [`deliver`] ask `filter` about every `SIGSEGV` and `SIGBUS` first, and
 /// return without delivering when it answers true. `filter` must be
 /// async-signal-safe.
-pub fn set_fault_filter(filter: fn(c_int, *mut libc::siginfo_t) -> bool) {
+pub fn set_fault_filter(filter: fn(c_int, *mut libc::siginfo_t, *mut c_void) -> bool) {
     FAULT_FILTER.store(filter as usize, Ordering::Release);
 }
 
@@ -903,17 +903,17 @@ fn termination_filtered(host: c_int) -> bool {
     }
 }
 
-fn filtered(host: c_int, info: *mut libc::siginfo_t) -> bool {
+fn filtered(host: c_int, info: *mut libc::siginfo_t, context: *mut c_void) -> bool {
     if host != libc::SIGSEGV && host != libc::SIGBUS {
         return false;
     }
-    type Filter = fn(c_int, *mut libc::siginfo_t) -> bool;
+    type Filter = fn(c_int, *mut libc::siginfo_t, *mut c_void) -> bool;
     match FAULT_FILTER.load(Ordering::Acquire) {
         0 => false,
         f => {
             // SAFETY: only ever stored from a `Filter` by `set_fault_filter`.
             let filter: Filter = unsafe { core::mem::transmute::<usize, Filter>(f) };
-            filter(host, info)
+            filter(host, info, context)
         }
     }
 }
@@ -922,7 +922,7 @@ fn filtered(host: c_int, info: *mut libc::siginfo_t) -> bool {
 /// an `SA_SIGINFO` handler both structures, rebuilt in Darwin's numbering and
 /// layout. Async-signal-safe: no allocation, no locks.
 extern "C" fn deliver(host: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
-    if filtered(host, info) || termination_filtered(host) {
+    if filtered(host, info, context) || termination_filtered(host) {
         return;
     }
     let Some(darwin) = signal_from_host(host) else {

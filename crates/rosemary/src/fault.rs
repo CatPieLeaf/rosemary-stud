@@ -608,7 +608,14 @@ fn is_guarded_write(signal: i32, info: *mut libc::siginfo_t) -> bool {
 
 /// The same question for [`darwin::signal`]'s handler, which displaces this one
 /// when the guest installs a fault handler of its own.
-pub(crate) fn guarded_write_filter(signal: i32, info: *mut libc::siginfo_t) -> bool {
+/// Faults darwin's signal dispatch must leave to this runtime, ahead of any
+/// handler the guest installed: writes to guarded pages, and the host calling
+/// into translated guest code.
+pub(crate) fn guarded_write_filter(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::exec::translated::redirect(signal, context) {
+        return true;
+    }
     is_guarded_write(signal, info)
 }
 
