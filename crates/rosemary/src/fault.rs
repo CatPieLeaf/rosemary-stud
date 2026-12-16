@@ -712,6 +712,7 @@ extern "C" fn report(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
         if !in_translation(pc) {
             say_caller(out, context);
         }
+        say_translated_guest(out);
     }
     // An abort has no interesting pc of its own - it is always inside the C
     // library - so the frame walk is the whole report.
@@ -743,6 +744,46 @@ fn in_translation(pc: u64) -> bool {
     PLACED
         .try_lock()
         .is_ok_and(|placed| covering(&placed, pc).is_some())
+}
+
+thread_local! {
+    // The arm64 CPU state this thread is running under the translator, if any.
+    static TRANSLATED_CPU: std::cell::Cell<*const maclator_core::cpu::Cpu> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Make `cpu` the one a fault on this thread reports, returning the one it
+/// replaces.
+pub fn set_translated_cpu(cpu: *const maclator_core::cpu::Cpu) -> *const maclator_core::cpu::Cpu {
+    TRANSLATED_CPU.with(|current| current.replace(cpu))
+}
+
+/// The translated guest's own registers: its pc is the last one the
+/// translator wrote back, and its link register says who called.
+fn say_translated_guest(out: &mut Buffer) {
+    let cpu = TRANSLATED_CPU.with(|current| current.get());
+    if cpu.is_null() {
+        return;
+    }
+    let cpu = unsafe { &*cpu };
+    out.str("\n  arm64 guest pc ");
+    out.hex(cpu.pc);
+    let _ = say_image(out, cpu.pc);
+    out.str(", return address ");
+    out.hex(cpu.x[30]);
+    let _ = say_image(out, cpu.x[30]);
+    // The guest's frame records, while they stay on its stack.
+    const FRAMES: usize = 32;
+    let mut fp = readable(cpu.x[29], cpu.x[31]);
+    for _ in 0..FRAMES {
+        let Some((next, ret)) = fp.and_then(frame) else {
+            break;
+        };
+        out.str("\n    from ");
+        out.hex(ret);
+        let _ = say_image(out, ret);
+        fp = readable(next, cpu.x[31]);
+    }
 }
 
 /// Name the guest instruction the fault was reached *from*, when the faulting
