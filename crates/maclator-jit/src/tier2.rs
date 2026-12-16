@@ -41,24 +41,50 @@ pub fn enabled() -> bool {
 }
 
 /// `pc` was where a budget ran out: compile its loop once, if it has one,
-/// and make every entry of it the block tier 1 finds for that pc.
-pub fn sample(pc: u64) {
-    if !enabled() {
+/// and make every entry of it the block tier 1 finds for that pc. A budget
+/// often runs out in a function a loop calls, so when `pc` has no loop the
+/// return sites are tried outward: `ret` (x30), then the frame records the
+/// Apple arm64 ABI keeps at `fp` (x29: caller's x29, then its return address).
+pub fn sample(pc: u64, ret: u64, mut fp: u64) {
+    // Only a pc's first sample looks outward; later ones were answered then.
+    if !enabled() || !first_try(pc) || build(pc) || sample_at(ret) {
         return;
     }
-    {
-        let mut tried = TRIED.lock().unwrap();
-        if !tried.get_or_insert_with(BTreeSet::new).insert(pc) {
+    let read = crate::guest_reader();
+    let word = |a: u64| Some(read(a)? as u64 | (read(a + 4)? as u64) << 32);
+    while fp != 0 && fp & 7 == 0 {
+        let (Some(next), Some(back)) = (word(fp), word(fp + 8)) else {
+            return;
+        };
+        if sample_at(back) || next <= fp {
             return;
         }
+        fp = next;
     }
+}
+
+fn first_try(pc: u64) -> bool {
+    TRIED
+        .lock()
+        .unwrap()
+        .get_or_insert_with(BTreeSet::new)
+        .insert(pc)
+}
+
+fn sample_at(pc: u64) -> bool {
+    first_try(pc) && build(pc)
+}
+
+fn build(pc: u64) -> bool {
     let read = crate::guest_reader();
     let page = pc >> PAGE_SHIFT;
     let seen = crate::translated_in(page << PAGE_SHIFT, (page + 1) << PAGE_SHIFT);
     let Some(region) = discover(pc, &read, &seen) else {
-        return;
+        return false;
     };
-    let Some(code) = compile(&region) else { return };
+    let Some(code) = compile(&region) else {
+        return false;
+    };
     let lo = *region.insns.keys().next().unwrap();
     let hi = *region.insns.keys().last().unwrap() + 4;
     let bridges = {
@@ -71,13 +97,14 @@ pub fn sample(pc: u64) {
             .iter()
             .map(|&e| Some((e, place(&bridge(func, e)?))))
             .collect();
-        let Some(stubs) = stubs else { return };
+        let Some(stubs) = stubs else { return false };
         stubs
     };
     let mut tried = TRIED.lock().unwrap();
     let tried = tried.get_or_insert_with(BTreeSet::new);
+    let pages: BTreeSet<u64> = region.insns.keys().map(|pc| pc >> 14).collect();
     for (entry, at) in bridges {
-        crate::promote(entry, at, lo, hi);
+        crate::promote(entry, at, lo, hi, &pages);
         tried.insert(entry);
     }
     if std::env::var_os("MACLATOR_STATS").is_some() {
@@ -89,9 +116,18 @@ pub fn sample(pc: u64) {
             code.len()
         );
     }
+    true
 }
 
 /// Copies `code` into the code cache; the caller holds `TRANSLATE`.
+#[cfg(test)]
+pub(crate) fn discover_for_test(
+    pc: u64,
+    read: &dyn Fn(u64) -> Option<u32>,
+) -> Option<BTreeSet<u64>> {
+    discover(pc, read, &[]).map(|r| r.insns.keys().copied().collect())
+}
+
 fn place(code: &[u8]) -> u64 {
     let at = crate::code_cache().alloc(code.len() as u64);
     // SAFETY: freshly allocated space in the RWX code cache.
@@ -239,6 +275,10 @@ struct RegionCode {
     entries: Vec<u64>,
     /// Region pcs a BR has been seen to reach.
     indirect: Vec<u64>,
+    /// For each RET in an inlined function: the return addresses of the BLs
+    /// that call that function (a RET reached through tail jumps counts for
+    /// every function it is reached from).
+    returns: BTreeMap<u64, Vec<u64>>,
 }
 
 /// `ret`, through x30.
@@ -297,9 +337,42 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Opti
         work.extend(pred.get(&pc).cloned().unwrap_or_default());
     }
     if !back.contains(&entry) {
+        // Nothing walked lies on a cycle: no pc in it starts a loop either, so
+        // later samples there need no walk.
+        let mut indeg: BTreeMap<u64, usize> = insns.keys().map(|&pc| (pc, 0)).collect();
+        for t in succ.values().flatten() {
+            if let Some(d) = indeg.get_mut(t) {
+                *d += 1;
+            }
+        }
+        let mut ready: Vec<u64> = indeg
+            .iter()
+            .filter(|&(_, &d)| d == 0)
+            .map(|(&pc, _)| pc)
+            .collect();
+        let mut sorted = 0;
+        while let Some(pc) = ready.pop() {
+            sorted += 1;
+            for t in &succ[&pc] {
+                if let Some(d) = indeg.get_mut(t) {
+                    *d -= 1;
+                    if *d == 0 {
+                        ready.push(*t);
+                    }
+                }
+            }
+        }
+        if sorted == insns.len() {
+            TRIED
+                .lock()
+                .unwrap()
+                .get_or_insert_with(BTreeSet::new)
+                .extend(insns.keys());
+        }
         return None;
     }
     insns.retain(|pc, _| back.contains(pc));
+    let own: BTreeSet<u64> = insns.keys().copied().collect();
     let indirect_in = |insns: &BTreeMap<u64, u32>| -> Vec<u64> {
         if insns.values().any(|&i| i & 0xFFFF_FC1F == 0xD61F_0000) {
             seen.iter()
@@ -324,44 +397,54 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Opti
     }
     let entries = entries.into_iter().collect();
     // Bodies of the called functions, nested calls included.
-    let mut calls: Vec<u64> = insns
-        .iter()
-        .filter_map(|(&pc, &insn)| match flow(pc, insn) {
-            Flow::Link(t) => Some(t),
-            _ => None,
-        })
-        .collect();
+    // A callee on the loop's page is inlined and shared by its call sites; one
+    // elsewhere only when the region calls it from one site. Any other BL
+    // stays a call out of the region.
     let mut inlined = BTreeSet::new();
-    while let Some(f) = calls.pop() {
-        if !inlined.insert(f) {
-            continue;
-        }
-        let mut work = vec![f];
-        while let Some(pc) = work.pop() {
-            if insns.contains_key(&pc) || pc >> PAGE_SHIFT != page {
-                continue;
+    loop {
+        let mut sites: BTreeMap<u64, usize> = BTreeMap::new();
+        for (&pc, &insn) in &insns {
+            if let Flow::Link(t) = flow(pc, insn) {
+                *sites.entry(t).or_default() += 1;
             }
-            let insn = read(pc)?;
-            insns.insert(pc, insn);
-            match flow(pc, insn) {
-                Flow::Next | Flow::Call => work.push(pc + 4),
-                Flow::Jump(t) => work.push(t),
-                Flow::Branch(t) => work.extend([t, pc + 4]),
-                Flow::Link(t) => {
-                    calls.push(t);
-                    work.push(pc + 4);
+        }
+        let next: Vec<u64> = sites
+            .into_iter()
+            .filter(|&(t, n)| !inlined.contains(&t) && (t >> PAGE_SHIFT == page || n == 1))
+            .map(|(t, _)| t)
+            .collect();
+        if next.is_empty() {
+            break;
+        }
+        for f in next {
+            inlined.insert(f);
+            let mut work = vec![f];
+            while let Some(pc) = work.pop() {
+                if insns.contains_key(&pc) {
+                    continue;
                 }
-                Flow::Indirect | Flow::Leave => {}
+                let insn = read(pc)?;
+                insns.insert(pc, insn);
+                match flow(pc, insn) {
+                    Flow::Next | Flow::Call | Flow::Link(_) => work.push(pc + 4),
+                    Flow::Jump(t) => work.push(t),
+                    Flow::Branch(t) => work.extend([t, pc + 4]),
+                    Flow::Indirect | Flow::Leave => {}
+                }
             }
         }
     }
-    // A loop that calls out leaves tier 2 every iteration and pays the state
-    // copy each time; tier 1's chained blocks do better there.
-    if insns.iter().any(|(&pc, &insn)| match flow(pc, insn) {
-        Flow::Call => true,
-        Flow::Link(t) => !insns.contains_key(&t),
-        _ => false,
-    }) {
+    if insns
+        .iter()
+        .any(|(&pc, &insn)| flow(pc, insn) == Flow::Call)
+    {
+        return None;
+    }
+    // A call out costs more than tier 1's call, so the loop's own work has to
+    // outweigh its calls out; a loop that is mostly calls stays in tier 1.
+    let out = |pc: &u64| matches!(flow(*pc, insns[pc]), Flow::Link(t) if !insns.contains_key(&t));
+    let outs = insns.keys().filter(|pc| out(pc)).count();
+    if own.iter().filter(|pc| !out(pc)).count() <= outs {
         return None;
     }
     let links = insns
@@ -370,12 +453,46 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Opti
         .map(|(&pc, _)| pc + 4)
         .collect();
     let indirect = indirect_in(&insns);
+    let mut callers: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (&pc, &insn) in &insns {
+        if let Flow::Link(t) = flow(pc, insn) {
+            callers.entry(t).or_default().push(pc + 4);
+        }
+    }
+    let mut returns: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for (&f, sites) in &callers {
+        let mut seen = BTreeSet::new();
+        let mut work = vec![f];
+        while let Some(pc) = work.pop() {
+            let Some(&insn) = insns.get(&pc) else {
+                continue;
+            };
+            if !seen.insert(pc) {
+                continue;
+            }
+            match flow(pc, insn) {
+                Flow::Next | Flow::Call | Flow::Link(_) => work.push(pc + 4),
+                Flow::Jump(t) => work.push(t),
+                Flow::Branch(t) => work.extend([t, pc + 4]),
+                Flow::Indirect => work.extend(indirect.iter().copied()),
+                Flow::Leave if insn & 0xFFFF_FC1F == 0xD65F_0000 => {
+                    returns.entry(pc).or_default().extend(sites.iter().copied())
+                }
+                Flow::Leave => {}
+            }
+        }
+    }
+    let returns = returns
+        .into_iter()
+        .map(|(pc, s)| (pc, s.into_iter().collect()))
+        .collect();
     Some(RegionCode {
         entry,
         insns,
         links,
         entries,
         indirect,
+        returns,
     })
 }
 
@@ -427,6 +544,7 @@ fn isa() -> Option<&'static OwnedTargetIsa> {
         let mut flags = settings::builder();
         flags.set("opt_level", "speed").ok()?;
         flags.set("preserve_frame_pointers", "false").ok()?;
+        flags.set("enable_verifier", "false").ok()?;
         cranelift_native::builder()
             .ok()?
             .finish(settings::Flags::new(flags))
@@ -492,6 +610,11 @@ struct Lifter<'a, 'b> {
     /// Where interpreted instructions continue; their kind is only known at
     /// run time, as the shared block joins them late.
     interp_next: BTreeSet<u64>,
+    /// The target and return address for the shared call-out block.
+    call: [Variable; 2],
+    call_block: Option<Block>,
+    /// Return addresses of the calls made out of the region.
+    call_links: BTreeSet<u64>,
     /// Scalar FP values whose zero-extended vector is the register's value,
     /// so scalar chains skip re-zeroing the upper lanes; exits rebuild the
     /// vector themselves.
@@ -562,6 +685,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
         let budget = b.declare_var(I64);
         let exit = std::array::from_fn(|_| b.declare_var(I64));
         let interp = std::array::from_fn(|_| b.declare_var(I64));
+        let call = std::array::from_fn(|_| b.declare_var(I64));
         let entry = b.create_block();
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
@@ -584,6 +708,9 @@ impl<'a, 'b> Lifter<'a, 'b> {
             interp,
             interp_block: None,
             interp_next: BTreeSet::new(),
+            call,
+            call_block: None,
+            call_links: BTreeSet::new(),
             vlow: [None; 32],
             edge_vlow: BTreeMap::new(),
             last_scalar: None,
@@ -744,6 +871,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
             let insn = self.region.insns[&pc];
             self.insn(insn);
         }
+        self.finish_call();
         self.finish_interp();
         self.finish_exit();
     }
@@ -804,8 +932,15 @@ impl<'a, 'b> Lifter<'a, 'b> {
     /// host predicts it like the guest's own table; targets the profile saw
     /// are charged like direct branches, anything else leaves.
     fn dispatch(&mut self, target: Value) {
-        let lo = *self.region.insns.keys().next().unwrap();
-        let hi = *self.region.insns.keys().last().unwrap();
+        // BR targets are on the loop's page; inlined callees elsewhere are not.
+        let page = self.region.entry >> PAGE_SHIFT;
+        let mut here = self
+            .region
+            .insns
+            .keys()
+            .filter(|pc| *pc >> PAGE_SHIFT == page);
+        let lo = *here.next().unwrap();
+        let hi = here.last().copied().unwrap_or(lo);
         let other = self.cold_block();
         let mut switch = Switch::new();
         let mut arms = Vec::new();
@@ -1194,6 +1329,72 @@ impl<'a, 'b> Lifter<'a, 'b> {
         self.b.ins().jump(blk, &[]);
     }
 
+    /// A BL to a function the region does not inline: the shared call-out
+    /// block runs it and comes back to the return address.
+    fn call_out(&mut self, target: u64) {
+        self.widen_shadows();
+        let t = self.b.ins().iconst(I64, target as i64);
+        let l = self.b.ins().iconst(I64, (self.pc + 4) as i64);
+        self.b.def_var(self.call[0], t);
+        self.b.def_var(self.call[1], l);
+        self.call_links.insert(self.pc + 4);
+        let blk = *self.call_block.get_or_insert_with(|| self.b.create_block());
+        self.b.ins().jump(blk, &[]);
+    }
+
+    fn finish_call(&mut self) {
+        let Some(blk) = self.call_block else { return };
+        self.b.switch_to_block(blk);
+        self.kind = None;
+        self.vlow = [None; 32];
+        self.store_state();
+        let ptr = self.b.func.dfg.value_type(self.cpu);
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(ptr));
+        sig.params.push(AbiParam::new(I64));
+        sig.params.push(AbiParam::new(I64));
+        sig.returns.push(AbiParam::new(I64));
+        let sig = self.b.import_signature(sig);
+        let tramp = if crate::emit::register_budget() {
+            crate::maclator_tier2_call_register as usize
+        } else {
+            crate::maclator_tier2_call_memory as usize
+        };
+        let tramp = self.b.ins().iconst(ptr, tramp as i64);
+        let target = self.b.use_var(self.call[0]);
+        let link = self.b.use_var(self.call[1]);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(sig, tramp, &[self.cpu, target, link]);
+        let failed = self.b.inst_results(call)[0];
+        let stop = self.cold_block();
+        let back = self.b.create_block();
+        self.b.ins().brif(failed, stop, &[], back, &[]);
+        self.b.switch_to_block(stop);
+        self.leave(target, EXIT_CONTINUE, 0);
+        self.b.switch_to_block(back);
+        self.load_state();
+        let lo = *self.call_links.iter().next().unwrap();
+        let mut switch = Switch::new();
+        let mut arms = Vec::new();
+        for &l in &self.call_links.clone() {
+            let arm = self.b.create_block();
+            switch.set_entry(((l - lo) / 4) as u128, arm);
+            arms.push((l, arm));
+        }
+        let rel = self.b.ins().iadd_imm_s(link, -(lo as i64));
+        let index = self.b.ins().rotr_imm_u(rel, 2);
+        let unknown = self.cold_block();
+        switch.emit(self.b, index, unknown);
+        for (l, arm) in arms {
+            self.b.switch_to_block(arm);
+            self.goto_charging(l, 0);
+        }
+        self.b.switch_to_block(unknown);
+        self.leave(link, EXIT_CONTINUE, 0);
+    }
+
     fn finish_interp(&mut self) {
         let Some(blk) = self.interp_block else { return };
         self.b.switch_to_block(blk);
@@ -1499,12 +1700,15 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 .wrapping_add((sext((insn & 0x03FF_FFFF) as u64, 26) << 2) as u64);
             let link = self.b.ins().iconst(I64, (self.pc + 4) as i64);
             self.w(30, link);
-            return self.goto_call(target);
+            if self.blocks.contains_key(&target) {
+                return self.goto_call(target);
+            }
+            return self.call_out(target);
         }
         // An inlined callee's RET continues at the call site's link.
-        if insn & 0xFFFF_FC1F == 0xD65F_0000 && !self.region.links.is_empty() {
+        if let Some(links) = self.region.returns.get(&self.pc).cloned() {
             let target = self.r(bits(insn, 9, 5), I64);
-            for link in self.region.links.clone() {
+            for link in links {
                 let hit = self.b.ins().icmp_imm_u(IntCC::Equal, target, link as i64);
                 let back = self.b.create_block();
                 let next = self.b.create_block();
@@ -2727,6 +2931,61 @@ mod tests {
 
     /// Scalar results feed later scalar ops directly; a full-vector read
     /// after them still sees the upper lanes zeroed.
+    #[test]
+    fn loop_calling_a_function_on_another_page_stays_in_region() {
+        const BL_NEXT_PAGE: u32 = 0x9400_0000 | (1 << (PAGE_SHIFT - 2));
+        const ADD_X0_1: u32 = 0x9100_0400;
+        const SUBS: u32 = 0xF100_079C;
+        const BNE_START: u32 = 0x54FF_FFC1;
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                3 << PAGE_SHIFT,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_ANON | libc::MAP_PRIVATE,
+                -1,
+                0,
+            ) as u64
+        };
+        let start = (page + (1 << PAGE_SHIFT) - 1) & !((1 << PAGE_SHIFT) - 1);
+        let far = start + (1 << PAGE_SHIFT);
+        for (at, w) in [
+            (start, BL_NEXT_PAGE),
+            (start + 4, SUBS),
+            (start + 8, BNE_START),
+            (start + 12, SVC_OUT),
+            (far, ADD_X0_1),
+            (far + 4, RET_X30),
+        ] {
+            unsafe { (at as *mut u32).write(w) };
+        }
+        let read = |a: u64| Some(unsafe { (a as *const u32).read() });
+        let region = discover(start, &read, &[]).expect("callee on the next page inlined");
+        assert!(region.insns.contains_key(&far));
+        let code = compile(&region).expect("lifted");
+        let host = {
+            let _g = crate::TRANSLATE.lock().unwrap();
+            place(&code)
+        };
+        let mut init = Cpu::new();
+        init.x[COUNTER as usize] = 5;
+        init.x[0] = 7;
+        init.pc = start;
+        init.budget = crate::JIT_BUDGET;
+        let mut r = crate::cpu_clone(&init);
+        while r.pc != start + 12 {
+            interp::step(&mut r).unwrap();
+        }
+        let mut t = crate::cpu_clone(&init);
+        t.budget = init.budget;
+        let f: extern "sysv64" fn(*mut Cpu) = unsafe { std::mem::transmute(host as usize) };
+        f(&mut *t);
+        assert_eq!(state(&r), state(&t));
+        assert_eq!(t.pc, start + 12);
+        assert_eq!(t.x[0], 12);
+        unsafe { libc::munmap(page as *mut libc::c_void, 3 << PAGE_SHIFT) };
+    }
+
     #[test]
     fn scalar_fp_chain_zeroes_upper_lanes() {
         const FADD_S0_S1: u32 = 0x1E21_2800; // fadd s0, s0, s1

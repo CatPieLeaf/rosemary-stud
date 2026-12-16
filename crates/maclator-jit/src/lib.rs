@@ -162,11 +162,93 @@ std::arch::global_asm!(
     cont = const emit::EXIT_CONTINUE,
 );
 
+// A tier-2 region's call to a function it does not inline: runs the callee's
+// translated code as a guest call made as a host call (push the return address,
+// call; the callee's RET returns here when x30 matches). The region has stored
+// the guest state. Returns 0 when the callee returned, 1 when it could not be
+// called (host stack at its limit, or the target not in the IBTC). A callee that
+// leaves for the dispatcher unwinds past this frame and the region's.
+std::arch::global_asm!(
+    concat!(".globl ", sym!("maclator_tier2_call_register")),
+    concat!(".globl ", sym!("maclator_tier2_call_memory")),
+    ".p2align 4",
+    concat!(sym!("maclator_tier2_call_register"), ":"),
+    "push rbp",
+    "mov rbp, rsp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov r15, rdi",
+    "mov r14, [r15 + {budget}]",
+    "call 2f",
+    "mov [r15 + {budget}], r14",
+    "jmp 3f",
+    ".p2align 4",
+    concat!(sym!("maclator_tier2_call_memory"), ":"),
+    "push rbp",
+    "mov rbp, rsp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov r15, rdi",
+    "call 2f",
+    "3:",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+    "2:",
+    "cmp rsp, [r15 + {limit}]",
+    "jbe 4f",
+    "mov rax, rsi",
+    "mov ecx, esi",
+    "shr ecx, 2",
+    "and ecx, {mask}",
+    "shl ecx, 4",
+    "add rcx, [r15 + {ibtc}]",
+    "cmp rax, [rcx]",
+    "jne 4f",
+    "mov rbx, [rcx + 8]",
+    "mov rsi, [r15 + {p0}]",
+    "mov rdi, [r15 + {p1}]",
+    "mov r10, [r15 + {p2}]",
+    "mov r11, [r15 + {p3}]",
+    "push rdx",
+    "call rbx",
+    "add rsp, 8",
+    "mov [r15 + {p0}], rsi",
+    "mov [r15 + {p1}], rdi",
+    "mov [r15 + {p2}], r10",
+    "mov [r15 + {p3}], r11",
+    "xor eax, eax",
+    "ret",
+    "4:",
+    "mov eax, 1",
+    "ret",
+    budget = const maclator_core::cpu::off::BUDGET,
+    limit = const maclator_core::cpu::off::HOST_SP_LIMIT,
+    ibtc = const maclator_core::cpu::off::IBTC,
+    mask = const IBTC_SIZE - 1,
+    p0 = const maclator_core::cpu::off::xreg(emit::PIN_GUEST[0] as usize),
+    p1 = const maclator_core::cpu::off::xreg(emit::PIN_GUEST[1] as usize),
+    p2 = const maclator_core::cpu::off::xreg(emit::PIN_GUEST[2] as usize),
+    p3 = const maclator_core::cpu::off::xreg(emit::PIN_GUEST[3] as usize),
+);
+
 extern "C" {
     fn maclator_jit_enter_register(cpu: *mut Cpu, code: u64);
     fn maclator_jit_enter_memory(cpu: *mut Cpu, code: u64);
     fn maclator_jit_exit_register();
     fn maclator_jit_exit_memory();
+    pub(crate) fn maclator_tier2_call_register(cpu: *mut Cpu, target: u64, link: u64) -> u64;
+    pub(crate) fn maclator_tier2_call_memory(cpu: *mut Cpu, target: u64, link: u64) -> u64;
 }
 
 /// Lowest host stack pointer at which generated code may still make a guest call
@@ -591,7 +673,7 @@ pub(crate) fn translated_in(lo: u64, hi: u64) -> Vec<u64> {
 
 /// Makes `host` the block for `pc` and unlinks chains into the old one, so
 /// they find `host` next time; invalidation of `lo..hi` drops it.
-pub(crate) fn promote(pc: u64, host: u64, lo: u64, hi: u64) {
+pub(crate) fn promote(pc: u64, host: u64, lo: u64, hi: u64, pages: &std::collections::BTreeSet<u64>) {
     let _g = TRANSLATE.lock().unwrap();
     let mut ix_guard = INDEX.lock().unwrap();
     let ix = ix_guard.get_or_insert_with(JitIndex::default);
@@ -605,7 +687,7 @@ pub(crate) fn promote(pc: u64, host: u64, lo: u64, hi: u64) {
     }
     let id = ix.units.len() as u32;
     ix.units.push(UnitRec { entry: pc, host, lo, hi, alive: true, returns: Vec::new() });
-    for page in (lo >> 14)..=((hi - 1) >> 14) {
+    for &page in pages {
         ix.pages.entry(page).or_default().push(id);
     }
     EPOCH.fetch_add(1, Ordering::SeqCst);
@@ -879,7 +961,7 @@ pub fn run(cpu: &mut Cpu, mut on_exit: OnExit) {
         match cpu.exit_reason {
             EXIT_CONTINUE => {
                 if cpu.budget > JIT_BUDGET && !verify_mode() {
-                    tier2::sample(cpu.pc);
+                    tier2::sample(cpu.pc, cpu.x[30], cpu.x[29]);
                 }
                 let slot = cpu.exit_data;
                 if slot != 0 && !verify_mode() {
@@ -1071,6 +1153,42 @@ mod tests {
 
     /// Pinned registers stay current across tier 1 and a tier-2 loop in both
     /// directions (the call slot leads to the region's bridge).
+    #[test]
+    fn tier2_calls_out_to_a_function_it_shares_with_two_call_sites() {
+        const OUTER: u64 = 1 << 20;
+        const PAGE: u64 = 16384;
+        let buf = vec![0u32; 3 * PAGE as usize / 4].leak();
+        let start = (buf.as_ptr() as u64 + PAGE - 1) & !(PAGE - 1);
+        let far = start + PAGE;
+        let bl = |from: u64| 0x9400_0000 | ((far - from) / 4) as u32;
+        let code = [
+            (start, 0xD2A0_0203),
+            (start + 4, bl(start + 4)),
+            (start + 8, bl(start + 8)),
+            (start + 12, 0x9100_0421),
+            (start + 16, 0xF100_0463),
+            (start + 20, 0x54FF_FF81),
+            (start + 24, SVC_STOP),
+            (far, 0x9100_0400),
+            (far + 4, RET),
+        ];
+        for (at, w) in code {
+            unsafe { (at as *mut u32).write(w) };
+        }
+        let mut cpu = Cpu::new();
+        cpu.pc = start;
+        super::run(&mut cpu, &mut |_: &mut Cpu, exit: Exit| match exit {
+            Exit::Svc(1) => false,
+            other => panic!("unexpected {other:?}"),
+        });
+        assert_eq!(cpu.x[0], 2 * OUTER);
+        assert_eq!(cpu.x[1], OUTER);
+        assert_eq!(cpu.x[30], start + 12);
+        let read = super::guest_reader();
+        let region = super::tier2::discover_for_test(start + 4, &read).expect("loop calling out has a region");
+        assert!(!region.contains(&far), "a callee with two call sites is called, not inlined");
+    }
+
     #[test]
     fn tier1_sees_pinned_writes_of_tier2() {
         // Calls well under the budget, so most return through the bridge
