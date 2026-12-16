@@ -479,6 +479,51 @@ pub unsafe extern "C" fn vm_allocate(task: Name, address: *mut u64, size: u64, f
 /// # Safety
 ///
 /// `address` is readable and writable.
+/// The kernel half of libmalloc's deferred-reclamation ring,
+/// `mach_vm_deferred_reclamation_buffer_allocate(task, mach_vm_address_t *ring,
+/// uint64_t *sampling_period, uint32_t initial_capacity, uint32_t max_capacity)`.
+/// The ring itself is the library's; the kernel's work, reclaiming the queued
+/// memory under pressure, is never needed here, so the ring's memory is all this
+/// hands back, sized for its largest capacity so a resize never moves it.
+pub unsafe extern "C" fn mach_vm_deferred_reclamation_buffer_allocate(
+    task: Name,
+    ring: *mut u64,
+    sampling_period: *mut u64,
+    _initial_capacity: u32,
+    max_capacity: u32,
+) -> i32 {
+    // libsystem_kernel's ring: a header, then 16-byte entries.
+    const HEADER: u64 = 0x80;
+    const ENTRY: u64 = 16;
+    if ring.is_null() || sampling_period.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let mut at = 0u64;
+    let size = HEADER + u64::from(max_capacity) * ENTRY;
+    let rc = unsafe { vm_allocate(task, &mut at, size, VM_FLAGS_ANYWHERE) };
+    if rc == KERN_SUCCESS {
+        unsafe {
+            ring.write(at);
+            sampling_period.write(0);
+        }
+    }
+    rc
+}
+
+/// `mach_vm_deferred_reclamation_buffer_flush(task, uint32_t, uint64_t *)`
+/// and `..._resize(task, uint32_t, uint64_t *)`: nothing is reclaimed, and the
+/// ring already has room for its largest capacity.
+pub unsafe extern "C" fn mach_vm_deferred_reclamation_buffer_unchanged(
+    _task: Name,
+    _count: u32,
+    out: *mut u64,
+) -> i32 {
+    if !out.is_null() {
+        unsafe { out.write(0) };
+    }
+    KERN_SUCCESS
+}
+
 pub unsafe extern "C" fn mach_vm_map(
     task: Name,
     address: *mut u64,
