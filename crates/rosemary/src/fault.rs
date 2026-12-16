@@ -614,6 +614,10 @@ pub(crate) fn guarded_write_filter(signal: i32, info: *mut libc::siginfo_t) -> b
 
 /// The handler. Prints, restores the previous disposition, and returns.
 extern "C" fn report(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::exec::translated::redirect(signal, context) {
+        return;
+    }
     // A store to a page the code cache guarded is not a crash: unprotect, note it,
     // and let the store retry. First, and before any lock, since the store may be a
     // host `memcpy` as easily as lifted code. See [`crate::smc`].

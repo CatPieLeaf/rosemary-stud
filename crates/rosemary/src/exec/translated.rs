@@ -240,6 +240,9 @@ impl SymbolProvider for HostFunctions {
 struct StubbingProvider<'a> {
     inner: &'a [&'a dyn SymbolProvider],
     stubs: &'a Stubs,
+    /// Libraries Rosemary answers for in place of the guest's own image, each
+    /// with the one provider that speaks for it.
+    claims: &'a [(&'a str, &'a dyn SymbolProvider)],
 }
 
 impl SymbolProvider for StubbingProvider<'_> {
@@ -247,8 +250,23 @@ impl SymbolProvider for StubbingProvider<'_> {
         self.inner.iter().any(|p| p.provides(install_name))
     }
 
+    fn stands_for(&self, install_name: &str) -> bool {
+        self.claims.iter().any(|&(name, _)| name == install_name)
+    }
+
     fn resolve(&self, sym: &SymbolRef<'_>) -> Option<Resolved> {
-        let resolved = machish::resolve::resolve_in(self.inner, sym)?;
+        // A claimed library answers from its own provider only, never from a
+        // flat one that would take any name asked of it.
+        let claimed = match sym.library {
+            machish::fixups::LibraryRef::InstallName(name) => {
+                self.claims.iter().find(|&&(claim, _)| claim == name).map(|&(_, p)| p)
+            }
+            _ => None,
+        };
+        let resolved = match claimed {
+            Some(provider) => machish::resolve::resolve_in(&[provider], sym)?,
+            None => machish::resolve::resolve_in(self.inner, sym)?,
+        };
         Some(match resolved.kind {
             SymbolKind::Function if resolved.addr != 0 && !self.stubs.contains(resolved.addr) => Resolved {
                 addr: self.stubs.stub_for_named(resolved.addr, sym.name),
@@ -292,6 +310,11 @@ impl Translated {
 
         let eager = eager_binding_shims();
         let corecrypto = super::corecrypto::provider(|host| stubs.stub_for(host));
+        // libdispatch is Rosemary's, as in native mode: the host's frameworks
+        // and run loop use its queues, and `_dispatch_main_q` is data a guest
+        // image binds to, so the guest's own copy cannot stand in.
+        let mut dispatch = machish::resolve::SyntheticDylib::new(darwin::library::DISPATCH);
+        (darwin::dispatch::MODULE.provide)(&mut exports::NonNull(&mut dispatch));
         let runtime = crate::shims::runtime::provider();
         let platform = darwin::provider();
         let objc = crate::objc::dispatch::provider();
@@ -319,10 +342,12 @@ impl Translated {
         ];
         inner.extend(base_reexports.iter().map(|lib| lib as &dyn SymbolProvider));
         inner.push(&corecrypto);
+        inner.push(&dispatch);
         inner.push(&HostFunctions);
         let stubbing = StubbingProvider {
             inner: &inner,
             stubs: &stubs,
+            claims: &[(darwin::library::DISPATCH, &dispatch)],
         };
         let providers: Vec<&dyn SymbolProvider> = vec![&stubbing];
 
@@ -331,7 +356,7 @@ impl Translated {
         // emulator's trampolines.
         crate::trampoline::disarm();
         let loader = Loader::new(Arm64);
-        let report = loader
+        let mut report = loader
             .link_with(
                 bytes,
                 path,
@@ -342,6 +367,9 @@ impl Translated {
                 &providers,
             )
             .map_err(|e| load_error(&e))?;
+        // dyld's `__interpose`, which an allocator such as mimalloc uses to own
+        // every image's malloc and free.
+        crate::interpose::apply(&mut report, &mut memory).map_err(|e| load_error(&e))?;
         crate::dyld::set_executable_path(path, report.root().map_or(0, |i| i.slide));
         if let Some(root) = report.root() {
             crate::dyld::set_executable_header(root.base);
@@ -349,6 +377,14 @@ impl Translated {
         crate::dyld::register_mapped_images(&report);
         crate::tls::set_translated_entry(stubs.thread_local_thunk());
         crate::tls::register(&report, crate::exec::Engine::Translated);
+        // The host never runs arm64 code: a host call into it faults, and
+        // `redirect` turns that into a call through the translator.
+        let mut code = vec![(stubs.base, stubs.base + (MAX_IMPORTS as u64 + 1) * STUB_BYTES)];
+        for seg in report.images.iter().flat_map(|i| &i.segments).filter(|s| s.executable && s.vmsize != 0) {
+            unsafe { libc::mprotect(seg.vmaddr as *mut _, seg.vmsize as usize, libc::PROT_READ) };
+            code.push((seg.vmaddr, seg.vmaddr + seg.vmsize));
+        }
+        let _ = GUEST_CODE.set(code);
 
         let unbound = crate::program::announce_unbound_imports(&report, path);
         if !unbound.is_empty() && crate::program::strict_imports() {
@@ -370,10 +406,14 @@ impl Translated {
         })
     }
 
-    fn run(&self, entry: u64, args: &[u64], sp: u64) -> Result<u64, VmError> {
+    /// Run guest code at `entry` until it returns; its x0 and v0.
+    fn run(&self, entry: u64, args: &[u64], vectors: &[u64], sp: u64) -> Result<(u64, u64), VmError> {
         let mut cpu = Cpu::new();
         for (slot, &arg) in cpu.x.iter_mut().zip(args) {
             *slot = arg;
+        }
+        for (slot, &arg) in cpu.v.iter_mut().zip(vectors) {
+            *slot = [arg, 0];
         }
         cpu.x[30] = self.stubs.return_address();
         cpu.helpers[maclator_jit::emit::HELPER_SVC] = host_svc as *const () as usize as u64;
@@ -412,7 +452,7 @@ impl Translated {
         };
         maclator_jit::run(&mut cpu, &mut on_exit);
         crate::fault::set_translated_cpu(outer);
-        failure.map_or(Ok(cpu.x[0]), Err)
+        failure.map_or(Ok((cpu.x[0], cpu.v[0][0])), Err)
     }
 
     // ponytail: integer and pointer arguments in x0-x5 only; floating point
@@ -435,8 +475,9 @@ impl Translated {
     }
 
     /// The guest's system libraries reach the kernel through Mach traps and MIG
-    /// subsystems Rosemary does not serve, and keep pthread keys in an
-    /// allocator of their own over the TSD Rosemary's keys live in too. Each of
+    /// subsystems Rosemary does not serve, keep pthread keys in an allocator of
+    /// their own over the TSD Rosemary's keys live in too, and have a heap of
+    /// their own. Each of
     /// those routines that Rosemary implements becomes Rosemary's, as native
     /// mode binds it: the routine's entry turns into its host stub, which also
     /// catches the library's calls to itself. Must run before guest code does.
@@ -454,6 +495,12 @@ impl Translated {
             "pthread_setspecific",
         ];
         self.route(darwin::library::SYSTEM_PTHREAD, &keys);
+        // One heap: Rosemary's functions hand the guest memory from darwin's
+        // allocator, which the guest then frees.
+        // ponytail: a malloc_zone_t's function pointers stay host addresses; a
+        // guest calling one directly would need them as stubs.
+        let malloc = (darwin::malloc::MODULE.names)();
+        self.route(darwin::library::SYSTEM_MALLOC, &malloc);
     }
 
     fn route(&self, library: &str, names: &[&str]) {
@@ -464,17 +511,43 @@ impl Translated {
             image.segments.iter().any(|s| s.executable && (s.vmaddr..s.vmaddr + s.vmsize).contains(&va))
         };
         let exports = crate::dyld::program_exports(library);
+        // Every routine's start, the image's own ones too: an export can sit
+        // just before one only `LC_FUNCTION_STARTS` names.
+        let local = machish::Bytes::map(&image.path).ok().and_then(|bytes| {
+            let obj = machish::image::MachObject::parse_any(&bytes, Arm64).ok()?;
+            machish::image::function_starts(&obj).ok()
+        });
         let mut starts: Vec<u64> = exports.iter().map(|&(_, at)| at).collect();
+        starts.extend(local.unwrap_or_default().into_iter().map(|at| at.wrapping_add(image.slide)));
         starts.sort_unstable();
-        // A stub must not run into the next routine. Entries too close together
-        // are branches to a routine of their own (vm_* to mach_vm_*), which
-        // gets the stub instead.
+        starts.dedup();
+        // A stub must not run into the next routine. An entry with no room is a
+        // lone `b` to the routine that does the work, with the same arguments,
+        // so the stub goes there instead.
         let fits = |entry: u64| {
             let next = starts.partition_point(|&at| at <= entry);
             starts.get(next).is_none_or(|&next| next - entry >= 3 * 4)
         };
+        let branch_target = |entry: u64| {
+            let insn = unsafe { (entry as *const u32).read() };
+            (insn & 0xfc00_0000 == 0x1400_0000).then(|| {
+                let offset = ((insn << 6) as i32 >> 6) as i64 * 4;
+                entry.wrapping_add(offset as u64)
+            })
+        };
+        let mut patched = std::collections::HashSet::new();
         for (name, entry) in exports.iter().map(|(name, at)| (name.as_str(), *at)) {
-            if !code(entry) || !names.contains(&name) || !fits(entry) {
+            if !code(entry) || !names.contains(&name) {
+                continue;
+            }
+            let entry = match fits(entry) {
+                true => entry,
+                false => match branch_target(entry).filter(|&target| code(target)) {
+                    Some(target) => target,
+                    None => continue,
+                },
+            };
+            if !patched.insert(entry) {
                 continue;
             }
             let Some(host) = darwin::own_symbol(name) else {
@@ -487,7 +560,7 @@ impl Translated {
             unsafe {
                 libc::mprotect(start as *mut _, len, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC);
                 std::ptr::copy_nonoverlapping(stub as *const u32, entry as *mut u32, 3);
-                libc::mprotect(start as *mut _, len, libc::PROT_READ | libc::PROT_EXEC);
+                libc::mprotect(start as *mut _, len, libc::PROT_READ);
             }
         }
     }
@@ -509,6 +582,19 @@ impl Translated {
         let header = self.report.root().map_or(0, |root| root.base);
         let [argc, argv, envp, progname] = std::array::from_fn(|i| &cells[i] as *const u64 as u64);
         Box::leak(Box::new([header, argc, argv, envp, progname])).as_ptr() as u64
+    }
+
+    /// A call into guest code from this thread, below whatever guest frame it
+    /// is already running.
+    // ponytail: every thread shares the main guest stack; per-thread stacks come
+    // with guest threads (bring-up step 5).
+    fn call_with(&self, entry: u64, args: &[u64], vectors: &[u64]) -> Result<(u64, u64), VmError> {
+        let sp = match GUEST_SP.get() {
+            0 => (self.stack.initial_rsp() + 8) & !0xf,
+            caller => (caller - RED_ZONE) & !0xf,
+        };
+        let _darwin = darwin::tls::DarwinThread::enter();
+        self.run(entry, args, vectors, sp)
     }
 
     fn call_host(cpu: &mut Cpu) -> Result<(), VmError> {
@@ -572,15 +658,11 @@ impl Execution for Translated {
     }
 
     fn call(&self, entry: u64, args: &[u64]) -> Result<u64, VmError> {
-        let sp = match GUEST_SP.get() {
-            0 => (self.stack.initial_rsp() + 8) & !0xf,
-            caller => (caller - RED_ZONE) & !0xf,
-        };
-        let _darwin = darwin::tls::DarwinThread::enter();
-        self.run(entry, args, sp)
+        self.call_with(entry, args, &[]).map(|(x0, _)| x0)
     }
 
     fn prepare(&self) -> Result<(), VmError> {
+        ACTIVE.store(self as *const Translated as *mut Translated, Ordering::Release);
         // The base's libSystem has no initializer, so this does the start of
         // Apple's libSystem_initializer: the kernel, platform and pthread layers,
         // in its order, each on the arguments it takes.
@@ -615,6 +697,10 @@ impl Execution for Translated {
         if let Some(init) = guest("__malloc_init") {
             self.call(init, &[apple])?;
         }
+        // libobjc's own start, which libSystem's initializer runs next on a Mac.
+        if crate::frameworks::using_builtin() {
+            crate::objc::realize_program(self)?;
+        }
         Ok(())
     }
 
@@ -630,16 +716,19 @@ impl Execution for Translated {
     }
 
     // ponytail: no Objective-C for arm64 guests yet; the spike's programs are plain C.
-    fn realize_loaded_objc(&self, _report: &LinkReport) -> Result<(), VmError> {
-        Ok(())
+    fn realize_loaded_objc(&self, report: &LinkReport) -> Result<(), VmError> {
+        crate::objc::realize_loaded(self, report)
     }
 
-    fn run_loaded_load_methods(&self, _report: &LinkReport) -> Result<usize, VmError> {
-        Ok(0)
+    fn run_loaded_load_methods(&self, report: &LinkReport) -> Result<usize, VmError> {
+        match crate::objc::published() {
+            Some(rt) => crate::objc::call_loaded_load_methods(self, rt, report),
+            None => Ok(0),
+        }
     }
 
     fn objc_realizer(&self) -> &dyn crate::objc::Realizer {
-        unimplemented!("Objective-C for arm64 guests")
+        self
     }
 }
 
@@ -665,6 +754,126 @@ extern "C" fn host_svc(cpu: *mut Cpu, imm: u32, _next: u64) -> u64 {
 
 fn thread_local(cpu: &mut Cpu) {
     cpu.x[0] = crate::tls::tlv_allocate(cpu.x[0] as *const u8) as u64;
+}
+
+impl crate::objc::Realizer for Translated {
+    fn report(&self) -> &LinkReport {
+        &self.report
+    }
+
+    fn memory(&self) -> Box<dyn crate::abi::GuestMemory + '_> {
+        Box::new(super::native::HostView(&self.memory))
+    }
+
+    fn is_guest_address(&self, va: u64) -> bool {
+        use machish::memory::Regions;
+        self.memory.region_at(va).is_some() || crate::dyld::contains(va)
+    }
+
+    fn call(&self, f: u64, args: &[u64]) -> Result<u64, VmError> {
+        Execution::call(self, f, args)
+    }
+
+    /// The guest's own code: a host call into it is redirected into the
+    /// translator, so it needs no trampoline.
+    fn imp_for(
+        &self,
+        m: &machish::extensions::objc::ObjcMethod,
+    ) -> Result<(u64, Option<&'static str>), &'static str> {
+        Ok((m.imp, None))
+    }
+
+    /// The registered class, as for a native image: nothing intercepts the
+    /// sends guest code makes.
+    fn class_value(&self, rt: &crate::objc::ObjcRuntime, guest_va: u64) -> u64 {
+        rt.host_or(guest_va)
+    }
+}
+
+/// The running translated program, for host calls into its code.
+static ACTIVE: std::sync::atomic::AtomicPtr<Translated> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Every range of guest code: the images' executable segments and the stub page.
+static GUEST_CODE: std::sync::OnceLock<Vec<(u64, u64)>> = std::sync::OnceLock::new();
+
+/// From the fault handler: a SIGSEGV whose pc is guest code is the host calling
+/// into it, which continues in [`host_entry`] with the target in r10.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn redirect(signal: i32, context: *mut libc::c_void) -> bool {
+    let Some(code) = GUEST_CODE.get() else {
+        return false;
+    };
+    if signal != libc::SIGSEGV || context.is_null() {
+        return false;
+    }
+    let regs = unsafe { &mut (*(context as *mut libc::ucontext_t)).uc_mcontext.gregs };
+    let pc = regs[libc::REG_RIP as usize] as u64;
+    if !code.iter().any(|&(start, end)| (start..end).contains(&pc)) {
+        return false;
+    }
+    regs[libc::REG_R10 as usize] = pc as i64;
+    regs[libc::REG_RIP as usize] = host_entry as *const () as usize as i64;
+    true
+}
+
+/// A SysV function standing for the guest code in r10: it saves the argument
+/// registers, runs the guest on them, and returns x0 in rax and v0 in xmm0.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[unsafe(naked)]
+unsafe extern "C" fn host_entry() {
+    core::arch::naked_asm!(
+        "push rbp",
+        "mov rbp, rsp",
+        "sub rsp, 0x80",
+        "mov [rsp], rdi",
+        "mov [rsp + 0x08], rsi",
+        "mov [rsp + 0x10], rdx",
+        "mov [rsp + 0x18], rcx",
+        "mov [rsp + 0x20], r8",
+        "mov [rsp + 0x28], r9",
+        "movsd [rsp + 0x30], xmm0",
+        "movsd [rsp + 0x38], xmm1",
+        "movsd [rsp + 0x40], xmm2",
+        "movsd [rsp + 0x48], xmm3",
+        "movsd [rsp + 0x50], xmm4",
+        "movsd [rsp + 0x58], xmm5",
+        "movsd [rsp + 0x60], xmm6",
+        "movsd [rsp + 0x68], xmm7",
+        "mov rdi, r10",
+        "mov rsi, rsp",
+        "lea rdx, [rbp + 0x10]",
+        "call {enter}",
+        "mov rax, [rsp + 0x70]",
+        "movsd xmm0, [rsp + 0x78]",
+        "leave",
+        "ret",
+        enter = sym enter,
+    )
+}
+
+/// [`host_entry`]'s frame: six integer arguments, eight vector ones, then the
+/// two results. `stack` is the caller's stack arguments, the 7th integer on.
+// ponytail: past eight integer arguments the guest would want them on its own
+// stack; no callback has needed that yet.
+extern "C" fn enter(target: u64, frame: *mut [u64; 16], stack: *const u64) {
+    let frame = unsafe { &mut *frame };
+    let stack = unsafe { std::slice::from_raw_parts(stack, 2) };
+    let args = [frame[0], frame[1], frame[2], frame[3], frame[4], frame[5], stack[0], stack[1]];
+    let translated = ACTIVE.load(Ordering::Acquire);
+    if translated.is_null() {
+        eprintln!("rosemary: the host called guest code at {target:#x} before the program started");
+        std::process::abort();
+    }
+    match unsafe { &*translated }.call_with(target, &args, &frame[6..14]) {
+        Ok((x0, v0)) => {
+            frame[14] = x0;
+            frame[15] = v0;
+        }
+        Err(e) => {
+            eprintln!("rosemary: guest code {target:#x}, called by the host: {e}");
+            std::process::abort();
+        }
+    }
 }
 
 /// Darwin returns a failed system call's errno in x0 with the carry flag set.

@@ -391,53 +391,17 @@ impl Native {
     /// Realize the Objective-C metadata of an image the guest `dlopen`ed.
     /// before the other's classes went in and would then replace it.
     fn realize_loaded(&self, report: &LinkReport) -> Result<(), VmError> {
-        static REGISTERING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = REGISTERING.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(current) = crate::objc::published() else {
-            // Nothing has registered, so there is no runtime to extend and no
-            // class of the program's this image could subclass. The selectors
-            // are still its own.
-            crate::objc::unique_loaded_selectors(self, report)?;
-            return Ok(());
-        };
-        let mut extended = current.clone();
-        let before = extended.refusals().len();
-        crate::objc::register_loaded(self, &mut extended, report)?;
-        // A class refused here is one the image's own code still sends to, and
-        // the send reads guest bytes as a class this runtime never made.
-        for r in &extended.refusals()[before..] {
-            eprintln!("rosemary: objc: {r:?}");
-        }
-        let leaked: &'static crate::objc::ObjcRuntime = Box::leak(Box::new(extended));
-        crate::objc::publish(leaked);
-        crate::objc::rewrite_refs(self, leaked, report)?;
-        Ok(())
+        crate::objc::realize_loaded(self, report)
     }
 
-    /// Realize the image's Objective-C metadata in this tree's own runtime.
-    ///
-    /// What `_objc_map_images` does for the host's libobjc, minus the part dyld
-    /// would have done: the classes are rebuilt through the public C API, and
-    /// the guest's own references to them are pointed at the result.
     fn realize_objc(&self) -> Result<(), VmError> {
-        // Before the program can send one: a format method reached as an `IMP`
-        // has no variadic tail without this.
         crate::shims::variadic::install();
-        let rt = Box::leak(Box::new(crate::objc::register(self)?));
-        for r in rt.refusals() {
-            eprintln!("rosemary: objc: {r:?}");
-        }
-        crate::objc::publish(rt);
-        crate::objc::rewrite_refs(self, rt, &self.report)?;
-        // `+load` before the C constructors of the same image, which is dyld's
-        // order and the one a program that uses both depends on.
-        crate::objc::call_load_methods(self, rt)?;
-        Ok(())
+        crate::objc::realize_program(self)
     }
 }
 
 /// The program's memory, for the passes that write back into its own metadata.
-struct HostView<'a>(&'a MmapSpace);
+pub(crate) struct HostView<'a>(pub(crate) &'a MmapSpace);
 
 impl HostView<'_> {
     fn span(&self, va: u64, len: usize) -> Result<*mut u8, machish::Error> {

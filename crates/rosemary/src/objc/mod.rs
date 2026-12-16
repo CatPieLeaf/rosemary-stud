@@ -243,6 +243,39 @@ impl ObjcRuntime {
 }
 
 /// Register every image's Objective-C metadata with the host runtime.
+/// Register the program's Objective-C metadata, publish the runtime, point the
+/// program's references at it, and run `+load`.
+pub(crate) fn realize_program(r: &dyn Realizer) -> Result<(), VmError> {
+    let rt = Box::leak(Box::new(register(r)?));
+    for refusal in rt.refusals() {
+        eprintln!("rosemary: objc: {refusal:?}");
+    }
+    publish(rt);
+    rewrite_refs(r, rt, r.report())?;
+    call_load_methods(r, rt)?;
+    Ok(())
+}
+
+/// The same for images loaded after the program started.
+pub(crate) fn realize_loaded(r: &dyn Realizer, report: &LinkReport) -> Result<(), VmError> {
+    static REGISTERING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = REGISTERING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(current) = published() else {
+        unique_loaded_selectors(r, report)?;
+        return Ok(());
+    };
+    let mut extended = current.clone();
+    let before = extended.refusals().len();
+    register_loaded(r, &mut extended, report)?;
+    for refusal in &extended.refusals()[before..] {
+        eprintln!("rosemary: objc: {refusal:?}");
+    }
+    let leaked: &'static ObjcRuntime = Box::leak(Box::new(extended));
+    publish(leaked);
+    rewrite_refs(r, leaked, report)?;
+    Ok(())
+}
+
 pub fn register(r: &dyn Realizer) -> Result<ObjcRuntime, VmError> {
     let mut rt = ObjcRuntime::default();
     register_images(r, &mut rt, &images_of(r.report()))?;
