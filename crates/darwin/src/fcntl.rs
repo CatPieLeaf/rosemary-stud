@@ -284,7 +284,7 @@ unsafe fn getpath(fd: libc::c_int, out: *mut libc::c_char) -> libc::c_int {
         crate::errno::set(libc::EFAULT);
         return -1;
     }
-    let Some(host) = starnix::fd::path(fd) else {
+    let Some(host) = starnix::fd::resolved(fd) else {
         crate::errno::set(libc::EBADF);
         return -1;
     };
@@ -542,6 +542,18 @@ pub mod entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// libc's getcwd trusts F_GETPATH only when it names the directory itself.
+    #[test]
+    fn getpath_names_the_directory_a_descriptor_has_open() {
+        use std::os::fd::AsRawFd;
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let open = std::fs::File::open(&dir).unwrap();
+        let mut out = [0 as libc::c_char; crate::stat::DARWIN_PATH_MAX];
+        assert_eq!(unsafe { getpath(open.as_raw_fd(), out.as_mut_ptr()) }, 0);
+        let got = unsafe { std::ffi::CStr::from_ptr(out.as_ptr()) };
+        assert!(got.to_str().unwrap().ends_with(dir.to_str().unwrap()), "{got:?}");
+    }
 
     /// The guest's numbers are the guest's, whatever the host's happen to be.
     #[test]
