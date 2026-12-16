@@ -172,6 +172,7 @@ fn original(sel: Sel) -> Option<Imp> {
 /// `tail` is a `va_list` on x86-64 and the address of the first stack argument
 /// on AArch64, which is what Darwin's `va_list` is there.
 unsafe extern "C" fn service(receiver: u64, sel: Sel, format: u64, tail: u64) -> u64 {
+    let tail = super::nslog::native::variadic_tail(tail);
     if Some(sel as u64) == PREDICATE.get().copied() {
         // SAFETY: `+predicateWithFormat:`'s format is an `NSString`.
         let text = unsafe { foundation::string::bytes(format as usize as objc::object::Id) };

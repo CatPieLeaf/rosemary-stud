@@ -516,12 +516,24 @@ pub mod native {
         let mem = ProcessMemory;
         let bytes = cf_string_bytes(format)?;
         let describe = |obj: u64| description_bytes(obj).unwrap_or_default();
-        #[cfg(target_arch = "aarch64")]
-        let args: crate::abi::Result<VarArgs> = Ok(VarArgs::from_stack(symbol, &mem, tail));
-        #[cfg(not(target_arch = "aarch64"))]
-        let args: crate::abi::Result<VarArgs> = VarArgs::from_va_list(symbol, &mem, tail);
-        let mut args = args.ok()?.describing(&describe);
+        let mut args = arguments(symbol, &mem, tail).ok()?.describing(&describe);
         render(&bytes, &mut args).ok()
+    }
+
+    /// The arguments at `tail`: Darwin's arm64 `va_list`, the address of the
+    /// first stack slot, for an arm64 program whatever the host; otherwise the
+    /// host's own `va_list`.
+    fn arguments<'a>(symbol: &'a str, mem: &'a ProcessMemory, tail: u64) -> crate::abi::Result<VarArgs<'a>> {
+        if cfg!(target_arch = "aarch64") || crate::exec::translated::running() {
+            return Ok(VarArgs::from_stack(symbol, mem, tail));
+        }
+        VarArgs::from_va_list(symbol, mem, tail)
+    }
+
+    /// Where a variadic call's arguments start: on an arm64 guest's own stack
+    /// under the translator, which the host's trampoline never saw.
+    pub fn variadic_tail(host: u64) -> u64 {
+        crate::exec::translated::guest_stack_args().unwrap_or(host)
     }
 
     /// The arguments of a captured tail, one per conversion in `kinds`: `d`
@@ -533,10 +545,7 @@ pub mod native {
     ) -> Option<Vec<foundation::predicate::Argument>> {
         use foundation::predicate::Argument;
         let mem = ProcessMemory;
-        #[cfg(target_arch = "aarch64")]
-        let mut args = VarArgs::from_stack(symbol, &mem, tail);
-        #[cfg(not(target_arch = "aarch64"))]
-        let mut args = VarArgs::from_va_list(symbol, &mem, tail).ok()?;
+        let mut args = arguments(symbol, &mem, tail).ok()?;
         kinds
             .iter()
             .map(|kind| {
@@ -556,7 +565,7 @@ pub mod native {
     }
 
     unsafe extern "C" fn render_native(fmt: u64, tail: u64) {
-        if let Some(out) = render_tail("NSLog", fmt, tail) {
+        if let Some(out) = render_tail("NSLog", fmt, variadic_tail(tail)) {
             emit(&out);
         }
     }
@@ -573,7 +582,7 @@ pub mod native {
         format: u64,
         tail: u64,
     ) -> u64 {
-        match render_tail("CFStringCreateWithFormat", format, tail) {
+        match render_tail("CFStringCreateWithFormat", format, variadic_tail(tail)) {
             Some(out) => corefoundation::string::from_bytes(&out, false) as usize as u64,
             None => 0,
         }
@@ -588,7 +597,7 @@ pub mod native {
         tail: u64,
     ) -> i64 {
         let title = cf_string_bytes(title).unwrap_or_default();
-        let message = render_tail("NSRunAlertPanel", format, tail).unwrap_or_default();
+        let message = render_tail("NSRunAlertPanel", format, variadic_tail(tail)).unwrap_or_default();
         let [default, alternate, other] =
             [default_button, alternate_button, other_button].map(cf_string_bytes);
         appkit::alert::run_alert_panel(
