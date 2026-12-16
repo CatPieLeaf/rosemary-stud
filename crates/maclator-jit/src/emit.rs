@@ -260,27 +260,46 @@ impl Unit {
         let a = &mut self.a;
         a.set_label(&mut self.exit_label).unwrap();
         a.jmp(qword_ptr(r15 + off::JIT_EXIT)).unwrap();
+        // Each exit and call stub loads only its own pc (and slot) and shares
+        // the rest per unit: a unit of calls has one of each per call site.
         let budget_exits = std::mem::take(&mut self.budget_exits);
-        for (mut label, pc) in budget_exits {
-            self.a.set_label(&mut label).unwrap();
-            let mut e = E { u: self, pc, fuse_in: None };
-            e.st_pc_and_exit(pc);
+        if !budget_exits.is_empty() {
+            let a = &mut self.a;
+            let mut tail = a.create_label();
+            for (mut label, pc) in budget_exits {
+                a.set_label(&mut label).unwrap();
+                a.mov(rax, pc).unwrap();
+                a.jmp(tail).unwrap();
+            }
+            a.set_label(&mut tail).unwrap();
+            a.mov(qword_ptr(r15 + off::PC), rax).unwrap();
+            a.mov(qword_ptr(r15 + off::EXIT_REASON), EXIT_CONTINUE as i32).unwrap();
+            a.mov(qword_ptr(r15 + off::EXIT_DATA), 0).unwrap();
+            a.jmp(self.exit_label).unwrap();
         }
         let stubs = std::mem::take(&mut self.stubs);
-        for mut s in stubs.into_iter() {
+        if !stubs.is_empty() {
+            let patchable = self.stub_kind == StubKind::Patchable;
             let a = &mut self.a;
-            a.set_label(&mut s.cont).unwrap();
-            a.mov(rax, s.target).unwrap();
+            let mut tail = a.create_label();
+            for mut s in stubs.into_iter() {
+                a.set_label(&mut s.cont).unwrap();
+                a.mov(rax, s.target).unwrap();
+                if patchable {
+                    a.lea(rdx, qword_ptr(s.slot)).unwrap();
+                }
+                a.jmp(tail).unwrap();
+                self.finished_stubs.push(s);
+            }
+            a.set_label(&mut tail).unwrap();
             a.mov(qword_ptr(r15 + off::PC), rax).unwrap();
-            if self.stub_kind == StubKind::Patchable {
-                a.lea(rax, qword_ptr(s.slot)).unwrap();
-                a.mov(qword_ptr(r15 + off::EXIT_DATA), rax).unwrap();
+            if patchable {
+                a.mov(qword_ptr(r15 + off::EXIT_DATA), rdx).unwrap();
             } else {
                 a.mov(qword_ptr(r15 + off::EXIT_DATA), 0).unwrap();
             }
             a.mov(qword_ptr(r15 + off::EXIT_REASON), EXIT_CONTINUE as i32).unwrap();
             a.jmp(qword_ptr(r15 + off::JIT_EXIT)).unwrap();
-            self.finished_stubs.push(s);
         }
         if self.stub_kind == StubKind::Patchable && !self.finished_stubs.is_empty() {
             let a = &mut self.a;
