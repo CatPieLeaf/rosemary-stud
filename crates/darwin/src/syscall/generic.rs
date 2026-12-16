@@ -110,6 +110,93 @@ const BY_NAME: &[(u32, &str, bool)] = {
         (SYS_futimes, "futimes", false),
         (SYS_shm_open, "shm_open", false),
         (SYS_shm_unlink, "shm_unlink", false),
+        (SYS_getxattr, "getxattr", true),
+        (SYS_fgetxattr, "fgetxattr", true),
+        (SYS_setxattr, "setxattr", false),
+        (SYS_fsetxattr, "fsetxattr", false),
+        (SYS_listxattr, "listxattr", true),
+        (SYS_flistxattr, "flistxattr", true),
+        (SYS_removexattr, "removexattr", false),
+        (SYS_fremovexattr, "fremovexattr", false),
+        (SYS_close_nocancel, "close", false),
+        (SYS_open_nocancel, "open", false),
+        (SYS_openat_nocancel, "openat", false),
+        (SYS_fcntl_nocancel, "fcntl", false),
+        (SYS_connect_nocancel, "connect", false),
+        (SYS_flock, "flock", false),
+        (SYS_link, "link", false),
+        (SYS_chown, "chown", false),
+        (SYS_lchown, "lchown", false),
+        (SYS_fchflags, "fchflags", false),
+        (SYS_getpeername, "getpeername", false),
+        (SYS_getsockname, "getsockname", false),
+        (SYS_bind, "bind", false),
+        (SYS_setsockopt, "setsockopt", false),
+        (SYS_getsockopt, "getsockopt", false),
+        (SYS_connectx, "connectx", false),
+        (SYS_setuid, "setuid", false),
+        (SYS_setgid, "setgid", false),
+        (SYS_seteuid, "seteuid", false),
+        (SYS_setegid, "setegid", false),
+        (SYS_setreuid, "setreuid", false),
+        (SYS_setregid, "setregid", false),
+        (SYS_getgroups, "getgroups", false),
+        (SYS_setgroups, "setgroups", false),
+        (SYS_sigpending, "sigpending", false),
+        (SYS_waitid, "waitid", false),
+        (SYS_waitid_nocancel, "waitid", false),
+        (SYS_pathconf, "pathconf", true),
+        (SYS_fpathconf, "fpathconf", true),
+        (SYS_getattrlist, "getattrlist", false),
+        (SYS_setattrlist, "setattrlist", false),
+        (SYS_fgetattrlist, "fgetattrlist", false),
+        (SYS_fsetattrlist, "fsetattrlist", false),
+        (SYS_getattrlistat, "getattrlistat", false),
+        (SYS_getattrlistbulk, "getattrlistbulk", false),
+        (SYS_kqueue, "kqueue", false),
+        (SYS_kevent, "kevent", false),
+        (SYS_kevent64, "kevent64", false),
+        (SYS_pselect, "pselect", false),
+        (SYS_pselect_nocancel, "pselect", false),
+        (SYS_getfsstat, "getfsstat", false),
+        (SYS_gethostuuid, "gethostuuid", false),
+        (SYS_settimeofday, "settimeofday", false),
+        (SYS_fsctl, "fsctl", false),
+        (SYS_ffsctl, "ffsctl", false),
+        (SYS_clonefileat, "clonefileat", false),
+        (SYS_renameat, "renameat", false),
+        (SYS_renameatx_np, "renameatx_np", false),
+        (SYS_faccessat, "faccessat", false),
+        (SYS_fchmodat, "fchmodat", false),
+        (SYS_fchownat, "fchownat", false),
+        (SYS_linkat, "linkat", false),
+        (SYS_unlinkat, "unlinkat", false),
+        (SYS_readlinkat, "readlinkat", true),
+        (SYS_symlinkat, "symlinkat", false),
+        (SYS_mkdirat, "mkdirat", false),
+        (SYS_sendfile, "sendfile", false),
+        (SYS_ftruncate, "ftruncate", false),
+        (SYS_fchmod, "fchmod", false),
+        (SYS_fchdir, "fchdir", false),
+        (SYS_umask, "umask", false),
+        (SYS_getpriority, "getpriority", false),
+        (SYS_setpriority, "setpriority", false),
+        (SYS_getdtablesize, "getdtablesize", false),
+        (SYS_mincore, "mincore", false),
+        (SYS_getdirentries64, "__getdirentries64", true),
+        (SYS_fstatat64, "fstatat", false),
+        (SYS___pthread_sigmask, "pthread_sigmask", false),
+        (SYS_shutdown, "shutdown", false),
+        (SYS_listen, "listen", false),
+        (SYS_setsid, "setsid", false),
+        (SYS_getsid, "getsid", false),
+        (SYS_setpgid, "setpgid", false),
+        (SYS_getpgid, "getpgid", false),
+        (SYS_getpgrp, "getpgrp", false),
+        (SYS_execve, "execve", false),
+        (SYS_ulock_wait, "__ulock_wait", false),
+        (SYS_ulock_wait2, "__ulock_wait2", false),
+        (SYS_ulock_wake, "__ulock_wake", false),
     ]
 };
 
@@ -136,11 +223,60 @@ fn by_name(number: u32, args: [u64; 6]) -> Option<Result<u64, i32>> {
     })
 }
 
-fn handle_unix_syscall(number: u32, args: [u64; 6]) -> Result<u64, i32> {
+/// XNU's flag asking for POSIX rather than legacy `RLIMIT_NOFILE` semantics,
+/// which the kernel strips and the C functions never see.
+const RLIMIT_POSIX_FLAG: u64 = 0x1000;
+
+fn handle_unix_syscall(number: u32, mut args: [u64; 6]) -> Result<u64, i32> {
+    if matches!(number, numbers::bsd::SYS_getrlimit | numbers::bsd::SYS_setrlimit) {
+        args[0] &= !RLIMIT_POSIX_FLAG;
+    }
     if let Some(result) = by_name(number, args) {
         return result;
     }
     match number {
+        numbers::bsd::SYS_sigaction => {
+            // The kernel's `struct __sigaction` carries libc's trampoline before
+            // the mask; Rosemary delivers signals through its own.
+            #[repr(C)]
+            struct KernelAction {
+                handler: u64,
+                _trampoline: u64,
+                mask: u32,
+                flags: u32,
+            }
+            let act = unsafe { (args[1] as *const KernelAction).as_ref() }.map(|k| {
+                crate::signal::Disposition { handler: k.handler, mask: k.mask, flags: k.flags }
+            });
+            let act = act.as_ref().map_or(std::ptr::null(), |a| a as *const _);
+            let old = args[2] as *mut crate::signal::Disposition;
+            match unsafe { crate::signal::entry::sigaction_(args[0] as i32, act, old) } {
+                -1 => Err(errno::guest_errno()),
+                _ => Ok(0),
+            }
+        }
+        numbers::bsd::SYS___semwait_signal => {
+            // libc's nanosleep: no semaphores, only a timeout that is meant to
+            // run out, which XNU reports as ETIMEDOUT.
+            let [cond, mutex, timeout, relative, sec, nsec] = args;
+            if cond != 0 || mutex != 0 || timeout == 0 {
+                return Err(DARWIN_ENOSYS);
+            }
+            let at = libc::timespec { tv_sec: sec as _, tv_nsec: nsec as _ };
+            let rc = match relative {
+                0 => unsafe {
+                    libc::clock_nanosleep(libc::CLOCK_REALTIME, libc::TIMER_ABSTIME, &at, std::ptr::null_mut())
+                },
+                _ => match unsafe { libc::nanosleep(&at, std::ptr::null_mut()) } {
+                    0 => 0,
+                    _ => std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINTR),
+                },
+            };
+            Err(errno::from_host(match rc {
+                0 => libc::ETIMEDOUT,
+                error => error,
+            }))
+        }
         numbers::bsd::SYS_getentropy => {
             let (buf, len) = (args[0] as *mut libc::c_void, args[1] as usize);
             match unsafe { libc::getentropy(buf, len) } {
