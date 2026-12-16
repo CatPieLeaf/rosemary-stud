@@ -951,7 +951,26 @@ impl<'a, 'b> Lifter<'a, 'b> {
         self.b.ins().return_(&[]);
     }
 
+    /// At an exit whose target sets NZCV before reading it, the flags are
+    /// dead: constants stand in so the loop need not keep their inputs live.
+    fn forget_dead_flags(&mut self, target: u64) {
+        let insns = &self.region.insns;
+        if !crate::emit::flags_dead_at(target, &|pc| insns.get(&pc).copied()) {
+            return;
+        }
+        let zero = self.b.ins().iconst(I8, 0);
+        for f in 0..4 {
+            self.b.def_var(self.nzcv[f], zero);
+        }
+        let mat = self.b.ins().iconst(I8, Kind::Mat.tag());
+        self.b.def_var(self.fkind, mat);
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.def_var(self.fa, zero);
+        self.b.def_var(self.fb, zero);
+    }
+
     fn leave_to(&mut self, pc: u64) {
+        self.forget_dead_flags(pc);
         let v = self.b.ins().iconst(I64, pc as i64);
         self.leave(v, EXIT_CONTINUE, 0);
     }
@@ -1075,6 +1094,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
             let exit = self.cold_block();
             self.b.ins().brif(out, exit, &[], stay, &[]);
             self.b.switch_to_block(exit);
+            self.forget_dead_flags(target);
             let pc = self.b.ins().iconst(I64, target as i64);
             self.leave(pc, EXIT_SPENT, 0);
             self.b.switch_to_block(stay);

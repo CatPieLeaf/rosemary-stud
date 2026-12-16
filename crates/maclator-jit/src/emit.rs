@@ -944,7 +944,7 @@ fn writes_all_flags(insn: u32) -> bool {
 
 /// Are the flags dead at `pc`: overwritten before anything reads them, looking at most a few
 /// straight-line instructions ahead (unconditional direct branches are followed).
-fn flags_dead_at(mut pc: u64, read: &dyn Fn(u64) -> Option<u32>) -> bool {
+pub(crate) fn flags_dead_at(mut pc: u64, read: &dyn Fn(u64) -> Option<u32>) -> bool {
     let mut hops = 0;
     for _ in 0..24 {
         let Some(w) = read(pc) else { return false };
