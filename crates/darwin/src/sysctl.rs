@@ -875,6 +875,22 @@ pub(crate) fn physical_cpus() -> u32 {
     starnix::system::physical_cores().map_or(logical, |cores| cores.min(logical))
 }
 
+/// CPU clusters: the distinct clusters the kernel's topology puts the CPUs in,
+/// or one where it names none.
+pub(crate) fn cpu_clusters() -> u32 {
+    let Ok(cpus) = std::fs::read_dir("/sys/devices/system/cpu") else {
+        return 1;
+    };
+    let mut clusters: Vec<String> = cpus
+        .flatten()
+        .filter_map(|cpu| std::fs::read_to_string(cpu.path().join("topology/cluster_id")).ok())
+        .map(|id| id.trim().to_string())
+        .collect();
+    clusters.sort_unstable();
+    clusters.dedup();
+    (clusters.len() as u32).max(1)
+}
+
 pub(crate) fn page_size() -> u32 {
     (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u32
 }

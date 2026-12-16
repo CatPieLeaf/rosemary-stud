@@ -154,6 +154,7 @@ const ARM64_COMM_PAGE_LENGTH: usize = 0x4000;
 /// readers take as "not available" and answer with the system call instead.
 fn fill_arm64(page: &mut [u8]) {
     const NCPUS: usize = 0x022;
+    const CPU_CLUSTERS: usize = 0x02f;
     const USER_PAGE_SHIFT_32: usize = 0x024;
     const USER_PAGE_SHIFT_64: usize = 0x025;
     const CACHE_LINESIZE: usize = 0x026;
@@ -186,6 +187,9 @@ fn fill_arm64(page: &mut [u8]) {
     // checks (logical must be a multiple of physical) before it starts.
     put(PHYSICAL_CPUS, &[ncpus]);
     put(LOGICAL_CPUS, &[ncpus]);
+    // libmalloc sizes its per-cluster state from this; zero clusters leaves it
+    // none at all.
+    put(CPU_CLUSTERS, &[crate::sysctl::cpu_clusters().min(u8::MAX as u32) as u8]);
     put(KERNEL_PAGE_SHIFT, &[page_shift]);
     put(MEMORY_SIZE, &crate::sysctl::memsize().to_le_bytes());
 }
@@ -288,6 +292,7 @@ mod tests {
         assert_eq!(1u64 << page[0x037], crate::sysctl::page_size() as u64);
         assert_eq!(page[0x022], page[0x036]);
         assert_eq!(page[0x036] % page[0x035], 0);
+        assert!(page[0x02f] >= 1, "at least one CPU cluster");
     }
 
     #[test]
