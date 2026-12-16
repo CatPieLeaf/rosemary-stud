@@ -6,7 +6,8 @@
 //! returns to the dispatcher, which carries on in tier 1.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -32,6 +33,8 @@ const SP: usize = 31;
 const TBI_MASK: i64 = 0x00FF_FFFF_FFFF_FFFF;
 
 static TRIED: Mutex<Option<BTreeSet<u64>>> = Mutex::new(None);
+/// Counts guest code invalidations, so a region compiled meanwhile is dropped.
+static INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
 
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -92,44 +95,73 @@ fn build(pc: u64, x: &[u64]) -> bool {
     let Some(region) = discover_calling(pc, &read, &seen, &guess) else {
         return false;
     };
+    let generation = INVALIDATIONS.load(Ordering::SeqCst);
+    // Taken now: the loop's other entries keep sampling until it is installed.
+    TRIED
+        .lock()
+        .unwrap()
+        .get_or_insert_with(BTreeSet::new)
+        .extend(&region.entries);
     let Some(code) = compile(&region) else {
         return false;
     };
-    let lo = *region.insns.keys().next().unwrap();
-    let hi = *region.insns.keys().last().unwrap() + 4;
-    let bridges = {
-        // Tier 1 assembles at the cache cursor under this lock and asserts
-        // nothing else allocated meanwhile.
-        let _g = crate::TRANSLATE.lock().unwrap();
-        let func = place(&code);
-        let stubs: Option<Vec<(u64, u64)>> = region
-            .entries
-            .iter()
-            .map(|&e| Some((e, place(&bridge(func, e)?))))
-            .collect();
-        let Some(stubs) = stubs else { return false };
-        stubs
-    };
-    let mut tried = TRIED.lock().unwrap();
-    let tried = tried.get_or_insert_with(BTreeSet::new);
-    let pages: BTreeSet<u64> = region.insns.keys().map(|pc| pc >> 14).collect();
-    for (entry, at) in bridges {
-        crate::promote(entry, at, lo, hi, &pages);
-        tried.insert(entry);
-    }
-    if std::env::var_os("MACLATOR_STATS").is_some() {
-        eprintln!(
-            "[maclator] tier2: {:#x}: {} insns, {} entries, {} bytes",
-            pc,
-            region.insns.len(),
-            region.entries.len(),
-            code.len()
-        );
-    }
+    install(pc, &region, &code, generation, "cranelift");
+    #[cfg(feature = "llvm")]
+    let _ = compiler().send((pc, region, generation));
     true
 }
 
-/// Copies `code` into the code cache; the caller holds `TRANSLATE`.
+/// LLVM builds run on their own thread, so the guest keeps running the
+/// Cranelift build meanwhile; the LLVM build then replaces it.
+#[cfg(feature = "llvm")]
+fn compiler() -> &'static mpsc::Sender<(u64, RegionCode, u64)> {
+    static TX: OnceLock<mpsc::Sender<(u64, RegionCode, u64)>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(u64, RegionCode, u64)>();
+        std::thread::Builder::new()
+            .name("tier2".into())
+            .spawn(move || {
+                for (pc, region, generation) in rx {
+                    if let Some(code) = compile_llvm(&region) {
+                        install(pc, &region, &code, generation, "llvm");
+                    }
+                }
+            })
+            .expect("tier-2 compiler thread");
+        tx
+    })
+}
+
+fn install(pc: u64, region: &RegionCode, code: &Code, generation: u64, backend: &str) {
+    let _g = crate::TRANSLATE.lock().unwrap();
+    // Guest code changed while the region compiled: it may describe old code.
+    if INVALIDATIONS.load(Ordering::SeqCst) != generation {
+        return;
+    }
+    let lo = *region.insns.keys().next().unwrap();
+    let hi = *region.insns.keys().last().unwrap() + 4;
+    let func = place(&code.bytes, code.align);
+    let stubs: Option<Vec<(u64, u64)>> = region
+        .entries
+        .iter()
+        .map(|&e| Some((e, place(&bridge(func, e)?, 1))))
+        .collect();
+    let Some(stubs) = stubs else { return };
+    let pages: BTreeSet<u64> = region.insns.keys().map(|pc| pc >> PAGE_SHIFT).collect();
+    for (entry, at) in stubs {
+        crate::promote_held(entry, at, lo, hi, &pages);
+    }
+    if std::env::var_os("MACLATOR_STATS").is_some() {
+        eprintln!(
+            "[maclator] tier2 {backend}: {:#x}: {} insns, {} entries, {} bytes",
+            pc,
+            region.insns.len(),
+            region.entries.len(),
+            code.bytes.len()
+        );
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn discover_for_test(
     pc: u64,
@@ -138,8 +170,11 @@ pub(crate) fn discover_for_test(
     discover(pc, read, &[]).map(|r| r.insns.keys().copied().collect())
 }
 
-fn place(code: &[u8]) -> u64 {
-    let at = crate::code_cache().alloc(code.len() as u64);
+fn place(code: &[u8], align: u64) -> u64 {
+    let pad = align.saturating_sub(CODE_ALIGN);
+    let at = crate::code_cache()
+        .alloc(code.len() as u64 + pad)
+        .next_multiple_of(align);
     // SAFETY: freshly allocated space in the RWX code cache.
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
     at
@@ -147,6 +182,7 @@ fn place(code: &[u8]) -> u64 {
 
 /// Forgets which pcs were tried in written guest code.
 pub fn invalidate(addr: u64, end: u64) {
+    INVALIDATIONS.fetch_add(1, Ordering::SeqCst);
     if let Some(t) = TRIED.lock().unwrap().as_mut() {
         t.retain(|&pc| pc < addr || pc >= end);
     }
@@ -603,7 +639,16 @@ fn isa() -> Option<&'static OwnedTargetIsa> {
     .as_ref()
 }
 
-fn compile(region: &RegionCode) -> Option<Vec<u8>> {
+/// Machine code and the alignment its start needs.
+pub(crate) struct Code {
+    pub bytes: Vec<u8>,
+    pub align: u64,
+}
+
+/// What `CodeCache::alloc` aligns to.
+const CODE_ALIGN: u64 = 16;
+
+fn lift(region: &RegionCode) -> Option<Function> {
     let isa = isa()?;
     let ptr = isa.pointer_type();
     let mut sig = Signature::new(CallConv::SystemV);
@@ -620,6 +665,28 @@ fn compile(region: &RegionCode) -> Option<Vec<u8>> {
     }
     b.seal_all_blocks();
     b.finalize(isa.frontend_config());
+    Some(func)
+}
+
+/// The LLVM build of a region, made after its Cranelift build is running.
+#[cfg(feature = "llvm")]
+fn compile_llvm(region: &RegionCode) -> Option<Code> {
+    crate::llvm::compile(&lift(region)?)
+}
+
+/// With LLVM, tests run the code that ends up installed.
+#[cfg(test)]
+fn compile_for_test(region: &RegionCode) -> Option<Code> {
+    #[cfg(feature = "llvm")]
+    if let Some(code) = compile_llvm(region) {
+        return Some(code);
+    }
+    compile(region)
+}
+
+fn compile(region: &RegionCode) -> Option<Code> {
+    let isa = isa()?;
+    let func = lift(region)?;
     let mut ctx = Context::for_function(func);
     let code = match ctx.compile(&**isa, &mut Default::default()) {
         Ok(code) => code,
@@ -630,7 +697,10 @@ fn compile(region: &RegionCode) -> Option<Vec<u8>> {
     if !code.buffer.relocs().is_empty() {
         return None;
     }
-    Some(code.code_buffer().to_vec())
+    Some(Code {
+        bytes: code.code_buffer().to_vec(),
+        align: CODE_ALIGN,
+    })
 }
 
 /// Vector FP operations lifted with one NaN check for the whole run, so they
@@ -2885,13 +2955,13 @@ mod tests {
             buf.copy_from_slice(&before);
 
             let read = |a: u64| Some(unsafe { (a as *const u32).read() });
-            let Some(code) = discover(start, &read, &[]).and_then(|r| compile(&r)) else {
+            let Some(code) = discover(start, &read, &[]).and_then(|r| compile_for_test(&r)) else {
                 continue;
             };
             lifted += 1;
             let host = {
                 let _g = crate::TRANSLATE.lock().unwrap();
-                place(&code)
+                place(&code.bytes, code.align)
             };
             let mut t = crate::cpu_clone(&init);
             t.budget = init.budget;
@@ -2953,10 +3023,10 @@ mod tests {
         let read = |a: u64| Some(unsafe { (a as *const u32).read() });
         let region = discover(start, &read, &[start]).expect("BR closes the loop");
         assert_eq!(region.indirect, vec![start]);
-        let code = compile(&region).expect("lifted");
+        let code = compile_for_test(&region).expect("lifted");
         let host = {
             let _g = crate::TRANSLATE.lock().unwrap();
-            place(&code)
+            place(&code.bytes, code.align)
         };
         let mut init = Cpu::new();
         init.x[COUNTER as usize] = 5;
@@ -2999,10 +3069,10 @@ mod tests {
         let read = |a: u64| Some(unsafe { (a as *const u32).read() });
         let region = discover(start, &read, &[]).expect("leaf call inlined");
         assert_eq!(region.links, vec![start + 4]);
-        let code = compile(&region).expect("lifted");
+        let code = compile_for_test(&region).expect("lifted");
         let host = {
             let _g = crate::TRANSLATE.lock().unwrap();
-            place(&code)
+            place(&code.bytes, code.align)
         };
         let mut init = Cpu::new();
         init.x[COUNTER as usize] = 5;
@@ -3057,10 +3127,10 @@ mod tests {
         let read = |a: u64| Some(unsafe { (a as *const u32).read() });
         let region = discover(start, &read, &[]).expect("call tree inlined");
         assert_eq!(region.links, vec![start + 4, start + 36, start + 48]);
-        let code = compile(&region).expect("lifted");
+        let code = compile_for_test(&region).expect("lifted");
         let host = {
             let _g = crate::TRANSLATE.lock().unwrap();
-            place(&code)
+            place(&code.bytes, code.align)
         };
         let stack = vec![0u64; 64];
         let mut init = Cpu::new();
@@ -3110,10 +3180,10 @@ mod tests {
         let guess = |pc: u64, _: u32| (pc == start).then_some(start + 16);
         let region = discover_calling(start, &read, &[], &guess).expect("loop with a BLR");
         assert_eq!(region.guesses, BTreeMap::from([(start, start + 16)]));
-        let code = compile(&region).expect("lifted");
+        let code = compile_for_test(&region).expect("lifted");
         let host = {
             let _g = crate::TRANSLATE.lock().unwrap();
-            place(&code)
+            place(&code.bytes, code.align)
         };
         let mut init = Cpu::new();
         init.x[COUNTER as usize] = 5;
@@ -3164,10 +3234,10 @@ mod tests {
         let read = |a: u64| Some(unsafe { (a as *const u32).read() });
         let region = discover(start, &read, &[]).expect("callee on the next page inlined");
         assert!(region.insns.contains_key(&far));
-        let code = compile(&region).expect("lifted");
+        let code = compile_for_test(&region).expect("lifted");
         let host = {
             let _g = crate::TRANSLATE.lock().unwrap();
-            place(&code)
+            place(&code.bytes, code.align)
         };
         let mut init = Cpu::new();
         init.x[COUNTER as usize] = 5;
@@ -3223,10 +3293,10 @@ mod tests {
         }
         let read = |a: u64| Some(unsafe { (a as *const u32).read() });
         let region = discover(start, &read, &[]).expect("loop");
-        let code = compile(&region).expect("lifted");
+        let code = compile_for_test(&region).expect("lifted");
         let host = {
             let _g = crate::TRANSLATE.lock().unwrap();
-            place(&code)
+            place(&code.bytes, code.align)
         };
         let mut init = Cpu::new();
         init.x[COUNTER as usize] = 5;

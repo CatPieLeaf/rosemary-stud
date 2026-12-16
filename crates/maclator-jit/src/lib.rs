@@ -6,6 +6,8 @@
 
 pub mod emit;
 mod tier2;
+#[cfg(feature = "llvm")]
+mod llvm;
 #[cfg(test)]
 mod budget_flags_selftest;
 #[cfg(test)]
@@ -675,6 +677,11 @@ pub(crate) fn translated_in(lo: u64, hi: u64) -> Vec<u64> {
 /// they find `host` next time; invalidation of `lo..hi` drops it.
 pub(crate) fn promote(pc: u64, host: u64, lo: u64, hi: u64, pages: &std::collections::BTreeSet<u64>) {
     let _g = TRANSLATE.lock().unwrap();
+    promote_held(pc, host, lo, hi, pages);
+}
+
+/// `promote` for a caller already holding `TRANSLATE`.
+pub(crate) fn promote_held(pc: u64, host: u64, lo: u64, hi: u64, pages: &std::collections::BTreeSet<u64>) {
     let mut ix_guard = INDEX.lock().unwrap();
     let ix = ix_guard.get_or_insert_with(JitIndex::default);
     let old = BLOCKS.write().unwrap().get_or_insert_with(FastMap::default).insert(pc, host);

@@ -11,5 +11,10 @@ cranelift-codegen = { git = "https://github.com/microlift/wasmtime", branch = "m
 cranelift-frontend = { git = "https://github.com/microlift/wasmtime", branch = "microlift_experimental" }
 cranelift-native = { git = "https://github.com/microlift/wasmtime", branch = "microlift_experimental" }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm", "encoder", "block_encoder"] }
+llvm-sys = { version = "221", optional = true }
+object = { version = "0.37", default-features = false, features = ["read_core", "elf", "std"], optional = true }
 
 [lints]
+
+[features]
+llvm = ["dep:llvm-sys", "llvm-sys/prefer-dynamic", "dep:object"]

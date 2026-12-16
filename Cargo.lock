@@ -2225,6 +2225,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "llvm-sys"
+version = "221.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01bad3bfea8bff68c8367ce431a269cc2463c0661de0c0e6157642992e7ba276"
+dependencies = [
+ "anyhow",
+ "cc",
+ "lazy_static",
+ "libc",
+ "regex-lite",
+ "semver",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2278,7 +2292,9 @@ dependencies = [
  "cranelift-native",
  "iced-x86",
  "libc",
+ "llvm-sys",
  "maclator-core",
+ "object 0.37.3",
 ]
 
 [[package]]
@@ -2948,6 +2964,12 @@ dependencies = [
  "memchr",
  "regex-syntax",
 ]
+
+[[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
 
 [[package]]
 name = "regex-syntax"
