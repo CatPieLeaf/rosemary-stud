@@ -32,6 +32,18 @@ pub fn split_syscall_number(rax: u64) -> (u32, u32) {
     )
 }
 
+/// Darwin arm64's `svc #0x80`: `x16` is a BSD system call number, or a Mach
+/// trap's number negated.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+pub fn arm64_syscall(x16: u64, args: [u64; 6]) -> Result<u64, i32> {
+    let number = x16 as i64;
+    let (class, number) = match number < 0 {
+        true => (numbers::SYSCALL_CLASS_MACH, number.unsigned_abs() as u32),
+        false => (numbers::SYSCALL_CLASS_UNIX, number as u32),
+    };
+    generic::generic_syscall_entry(class, number, args)
+}
+
 pub fn setup_syscall_handler() -> io::Result<()> {
     static SYSCALL_INTERPOSE: LazyLock<bool> = LazyLock::new(|| {
         if let Ok(val) = std::env::var("ROSEMARY_SYSCALL_INTERPOSE") {

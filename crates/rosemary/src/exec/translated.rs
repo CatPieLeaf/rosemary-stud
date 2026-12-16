@@ -24,6 +24,12 @@ use crate::vm::VmError;
 const IMPORT_SVC: u16 = 0x1;
 /// `svc` immediate the guest reaches when a call from the host returns.
 const RETURN_SVC: u16 = 0x2;
+
+/// Darwin arm64's system call instruction, `svc #0x80`.
+const SYSCALL_SVC: u16 = 0x80;
+
+/// `x16` for Darwin arm64's machine-dependent calls.
+const PLATFORM_SYSCALL: u64 = 0x8000_0000;
 /// Bytes per stub: `movz x16, #index; svc #IMPORT_SVC; ret`, padded.
 const STUB_BYTES: u64 = 16;
 /// Imports one stub page holds; `movz` alone reaches 16 bits of index.
@@ -171,7 +177,25 @@ impl Translated {
         let eager = eager_binding_shims();
         let runtime = crate::shims::runtime::provider();
         let platform = darwin::provider();
-        let inner: Vec<&dyn SymbolProvider> = vec![&eager, &runtime, &platform];
+        let objc = crate::objc::dispatch::provider();
+        let frameworks = crate::frameworks::provider();
+        let base_reexports = crate::frameworks::base_reexports();
+        let dyld = crate::dyld::provider();
+        let opengl = crate::gl::provider();
+        let openal = crate::openal::provider();
+        // The native backend's builtin providers; host libraries are x86-64 code and
+        // never bind into an arm64 guest directly.
+        let mut inner: Vec<&dyn SymbolProvider> = vec![
+            &eager,
+            &runtime,
+            &platform,
+            &objc,
+            &frameworks,
+            &dyld,
+            &opengl,
+            &openal,
+        ];
+        inner.extend(base_reexports.iter().map(|lib| lib as &dyn SymbolProvider));
         let stubbing = StubbingProvider {
             inner: &inner,
             stubs: &stubs,
@@ -191,6 +215,11 @@ impl Translated {
                 &providers,
             )
             .map_err(|e| load_error(&e))?;
+        crate::dyld::set_executable_path(path, report.root().map_or(0, |i| i.slide));
+        if let Some(root) = report.root() {
+            crate::dyld::set_executable_header(root.base);
+        }
+        crate::dyld::register_mapped_images(&report);
 
         let unbound = crate::program::announce_unbound_imports(&report, path);
         if !unbound.is_empty() && crate::program::strict_imports() {
@@ -220,6 +249,8 @@ impl Translated {
         cpu.x[30] = self.stubs.return_address();
         cpu.helpers[maclator_jit::emit::HELPER_SVC] = host_svc as *const () as usize as u64;
         cpu.x[31] = sp;
+        // Darwin arm64 code finds its thread's TSD block through TPIDRRO_EL0.
+        cpu.tpidrro_el0 = darwin::tls::tsd_base();
         cpu.pc = entry;
         let mut failure = None;
         let mut on_exit = |cpu: &mut Cpu, exit: Exit| match exit {
@@ -230,12 +261,18 @@ impl Translated {
                     false
                 }
             },
+            Exit::Svc(SYSCALL_SVC) => {
+                syscall(cpu);
+                true
+            }
             Exit::Svc(RETURN_SVC) => false,
             other => {
-                failure = Some(VmError::Interpret {
-                    pc: cpu.pc,
-                    what: format!("{other:?}"),
-                });
+                let at = |va: u64| crate::fault::image_of(va).unwrap_or_else(|| format!("{va:#x}"));
+                let mut what = format!("{other:?} in {}, return address {}", at(cpu.pc), at(cpu.x[30]));
+                for ret in self.frames(cpu.x[29]) {
+                    what += &format!("\n  from {}", at(ret));
+                }
+                failure = Some(VmError::Interpret { pc: cpu.pc, what });
                 false
             }
         };
@@ -245,6 +282,23 @@ impl Translated {
 
     // ponytail: integer and pointer arguments in x0-x5 only; floating point
     // arguments and results, and the seventh argument on, need the ABI table.
+    /// Return addresses along the frame-record chain from `fp`, while it stays on
+    /// the guest stack and moves toward its base.
+    fn frames(&self, mut fp: u64) -> Vec<u64> {
+        let stack = self.stack.range();
+        let mut frames = Vec::new();
+        while fp % 16 == 0 && stack.contains(&fp) && stack.contains(&(fp + 15)) {
+            let record = fp as *const u64;
+            let (next, ret) = unsafe { (record.read(), record.add(1).read()) };
+            frames.push(ret);
+            if next <= fp {
+                break;
+            }
+            fp = next;
+        }
+        frames
+    }
+
     fn call_host(cpu: &mut Cpu) -> Result<(), VmError> {
         let host = Stubs::host(cpu.x[16]).ok_or_else(|| VmError::Interpret {
             pc: cpu.pc,
@@ -284,6 +338,29 @@ impl Execution for Translated {
     }
 
     fn prepare(&self) -> Result<(), VmError> {
+        // The base's libSystem has no initializer, so this does the start of
+        // Apple's libSystem_initializer: the kernel, platform and pthread layers,
+        // in its order, each on the arguments it takes.
+        let guest = crate::dyld::global_symbol;
+        let (_, _, envp, apple) = self.main_args();
+        if let Some(init) = guest("__libkernel_init") {
+            // Version 1 of _libkernel_functions; a null dlsym is allowed.
+            let functions = [
+                1,
+                0,
+                guest("malloc").unwrap_or(0),
+                guest("free").unwrap_or(0),
+                guest("realloc").unwrap_or(0),
+                guest("_pthread_exit_if_canceled").unwrap_or(0),
+            ];
+            let functions = Box::leak(Box::new(functions)).as_ptr() as u64;
+            self.call(init, &[functions, envp, apple, 0])?;
+        }
+        for name in ["__libplatform_init", "__pthread_init"] {
+            if let Some(init) = guest(name) {
+                self.call(init, &[0, envp, apple, 0])?;
+            }
+        }
         Ok(())
     }
 
@@ -318,5 +395,38 @@ impl Execution for Translated {
 extern "C" fn host_svc(cpu: *mut Cpu, imm: u32, _next: u64) -> u64 {
     // SAFETY: the JIT passes the Cpu of the thread it is running.
     let cpu = unsafe { &mut *cpu };
-    (imm == IMPORT_SVC as u32 && Translated::call_host(cpu).is_ok()) as u64
+    match imm as u16 {
+        IMPORT_SVC => Translated::call_host(cpu).is_ok() as u64,
+        SYSCALL_SVC => {
+            syscall(cpu);
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// Darwin returns a failed system call's errno in x0 with the carry flag set.
+fn syscall(cpu: &mut Cpu) {
+    // XNU's arm64 platform_syscall: x3 picks the call, and the two that touch the
+    // thread's TSD base are this CPU's own register.
+    if cpu.x[16] == PLATFORM_SYSCALL {
+        match cpu.x[3] {
+            2 => cpu.tpidrro_el0 = cpu.x[0],
+            3 => cpu.x[0] = cpu.tpidrro_el0,
+            _ => {
+                cpu.x[0] = libc::ENOSYS as u64;
+                cpu.cf = 1;
+                return;
+            }
+        }
+        cpu.cf = 0;
+        return;
+    }
+    let args = [cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4], cpu.x[5]];
+    let (value, failed) = match darwin::syscall::arm64_syscall(cpu.x[16], args) {
+        Ok(value) => (value, false),
+        Err(errno) => (errno as u64, true),
+    };
+    cpu.x[0] = value;
+    cpu.cf = failed as u8;
 }

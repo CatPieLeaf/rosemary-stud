@@ -1080,6 +1080,14 @@ fn lookup(map: &[GuestCodeRange], offset: u32) -> Option<u64> {
 }
 
 /// Name the image a guest address is in, as `name+offset`. Whether it named one.
+/// `image+offset` for an address in a loaded guest image, outside signal handlers.
+pub fn image_of(addr: u64) -> Option<String> {
+    let images = IMAGES.lock().ok()?;
+    let image = images.iter().find(|i| (i.range.0..i.range.1).contains(&addr))?;
+    let name = String::from_utf8_lossy(&image.name[..image.used]);
+    Some(format!("{name}+{:#x}", addr - image.range.0))
+}
+
 fn say_image(out: &mut Buffer, addr: u64) -> bool {
     let Ok(images) = IMAGES.try_lock() else {
         return false;

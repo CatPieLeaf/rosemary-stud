@@ -1809,6 +1809,11 @@ const FIRST_ONLY: u64 = 1;
 
 /// The address `name` has in `handle`, as `dlsym` reports it to a caller in
 /// no image this runtime mapped.
+/// What `dlsym(RTLD_DEFAULT, name)` finds.
+pub fn global_symbol(name: &str) -> Option<u64> {
+    lookup(RTLD_DEFAULT, name)
+}
+
 fn lookup(handle: u64, name: &str) -> Option<u64> {
     lookup_from(handle, name, None)
 }

@@ -90,7 +90,7 @@ fn run(
     prefix_cli::check_guest_arch(match engine {
         Engine::Native => prefix::pinned::host_arch(),
         Engine::Emulated => "x86_64",
-        Engine::Translated => "arm64",
+        Engine::Translated => "aarch64",
     });
 
     let exec: &'static dyn Execution = match engine {
