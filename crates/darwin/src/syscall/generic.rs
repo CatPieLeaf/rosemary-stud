@@ -38,12 +38,120 @@ fn get_syscall_tracing_mode() -> SyscallTracingMode {
     *MODE
 }
 
+/// BSD calls whose kernel arguments are exactly their C function's, answered by
+/// the function of that name a native guest would bind; `wide` is a 64-bit result, else an
+/// `int`. A `_nocancel` twin is the same call.
+const BY_NAME: &[(u32, &str, bool)] = {
+    use numbers::bsd::*;
+    &[
+        (SYS_read, "read", true),
+        (SYS_read_nocancel, "read", true),
+        (SYS_write, "write", true),
+        (SYS_write_nocancel, "write", true),
+        (SYS_pread, "pread", true),
+        (SYS_pread_nocancel, "pread", true),
+        (SYS_pwrite, "pwrite", true),
+        (SYS_pwrite_nocancel, "pwrite", true),
+        (SYS_readv, "readv", true),
+        (SYS_readv_nocancel, "readv", true),
+        (SYS_writev, "writev", true),
+        (SYS_writev_nocancel, "writev", true),
+        (SYS_lseek, "lseek", true),
+        (SYS_mmap, "mmap", true),
+        (SYS_sysctl, "sysctl", false),
+        (SYS_gettimeofday, "gettimeofday", false),
+        (SYS_ioctl, "ioctl", false),
+        (SYS_csops, "csops", false),
+        (SYS_wait4, "wait4", false),
+        (SYS_wait4_nocancel, "wait4", false),
+        (SYS_poll, "poll", false),
+        (SYS_poll_nocancel, "poll", false),
+        (SYS_select, "select", false),
+        (SYS_select_nocancel, "select", false),
+        (SYS_fsync, "fsync", false),
+        (SYS_fsync_nocancel, "fsync", false),
+        (SYS_msync, "msync", false),
+        (SYS_msync_nocancel, "msync", false),
+        (SYS_recvmsg, "recvmsg", true),
+        (SYS_recvmsg_nocancel, "recvmsg", true),
+        (SYS_sendmsg, "sendmsg", true),
+        (SYS_sendmsg_nocancel, "sendmsg", true),
+        (SYS_recvfrom, "recvfrom", true),
+        (SYS_recvfrom_nocancel, "recvfrom", true),
+        (SYS_sendto, "sendto", true),
+        (SYS_sendto_nocancel, "sendto", true),
+        (SYS_accept, "accept", false),
+        (SYS_accept_nocancel, "accept", false),
+        (SYS_getrlimit, "getrlimit", false),
+        (SYS_setrlimit, "setrlimit", false),
+        (SYS_kill, "kill", false),
+        (SYS_sigprocmask, "sigprocmask", false),
+        (SYS_sigaltstack, "sigaltstack", false),
+        (SYS_getuid, "getuid", false),
+        (SYS_geteuid, "geteuid", false),
+        (SYS_getgid, "getgid", false),
+        (SYS_getegid, "getegid", false),
+        (SYS_issetugid, "issetugid", false),
+        (SYS_getrusage, "getrusage", false),
+        (SYS_readlink, "readlink", true),
+        (SYS_mkdir, "mkdir", false),
+        (SYS_rmdir, "rmdir", false),
+        (SYS_unlink, "unlink", false),
+        (SYS_rename, "rename", false),
+        (SYS_symlink, "symlink", false),
+        (SYS_chdir, "chdir", false),
+        (SYS_chmod, "chmod", false),
+        (SYS_fchown, "fchown", false),
+        (SYS_truncate, "truncate", false),
+        (SYS_lstat, "lstat", false),
+        (SYS_lstat64, "lstat64", false),
+        (SYS_fstatat, "fstatat", false),
+        (SYS_utimes, "utimes", false),
+        (SYS_futimes, "futimes", false),
+        (SYS_shm_open, "shm_open", false),
+        (SYS_shm_unlink, "shm_unlink", false),
+    ]
+};
+
+fn by_name(number: u32, args: [u64; 6]) -> Option<Result<u64, i32>> {
+    let &(_, name, wide) = BY_NAME.iter().find(|&&(n, _, _)| n == number)?;
+    // Rosemary's own function sets the guest's errno; the host's, where native
+    // mode passes the call through, sets the host's.
+    let (f, own) = match crate::own(name) {
+        Some(f) => (f, true),
+        None => (crate::host_symbol(name)?, false),
+    };
+    let f: unsafe extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(f as usize as *const ()) };
+    let value = unsafe { f(args[0], args[1], args[2], args[3], args[4], args[5]) };
+    let failed = match wide {
+        true => value as i64 == -1,
+        false => value as i32 == -1,
+    };
+    Some(match failed {
+        true if own => Err(errno::guest_errno()),
+        true => Err(errno::from_host(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))),
+        false if wide => Ok(value),
+        false => Ok(value as i32 as i64 as u64),
+    })
+}
+
 fn handle_unix_syscall(number: u32, args: [u64; 6]) -> Result<u64, i32> {
+    if let Some(result) = by_name(number, args) {
+        return result;
+    }
     match number {
+        numbers::bsd::SYS_getentropy => {
+            let (buf, len) = (args[0] as *mut libc::c_void, args[1] as usize);
+            match unsafe { libc::getentropy(buf, len) } {
+                0 => Ok(0),
+                _ => Err(errno::from_host(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))),
+            }
+        }
         numbers::bsd::SYS_openat => {
             unix_call!(unsafe crate::stat::openat(args[0], args[1], args[2], args[3]))
         }
-        numbers::bsd::SYS_open => {
+        numbers::bsd::SYS_open | numbers::bsd::SYS_open_nocancel => {
             unix_call!(unsafe crate::stat::open(args[0], args[1], args[2]))
         }
         numbers::bsd::SYS_close => {
@@ -61,10 +169,10 @@ fn handle_unix_syscall(number: u32, args: [u64; 6]) -> Result<u64, i32> {
             unix_call!(unsafe crate::vmmap::munmap(args[0], args[1]))
         }
         numbers::bsd::SYS_mprotect => {
-            unix_call!(unsafe crate::vmmap::mprotect(args[1], args[2], args[3]))
+            unix_call!(unsafe crate::vmmap::mprotect(args[0], args[1], args[2]))
         }
         numbers::bsd::SYS_madvise => {
-            unix_call!(unsafe crate::vmmap::madvise(args[1], args[2], args[3]))
+            unix_call!(unsafe crate::vmmap::madvise(args[0], args[1], args[2]))
         }
         numbers::bsd::SYS_fcntl => {
             unix_call!(unsafe crate::fcntl::entry::fcntl(args[0], args[1], args[2]))
@@ -173,4 +281,15 @@ pub(crate) fn generic_syscall_entry(class: u32, number: u32, args: [u64; 6]) -> 
         eprintln!("rosemary: UNRECOGNIZED SYSCALL {number:#x} CLASS {class:#x} ARGS {args:?}");
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_call_by_name_has_a_function() {
+        for &(number, name, _) in super::BY_NAME {
+            let found = crate::own(name).or_else(|| crate::host_symbol(name));
+            assert!(found.is_some(), "{name} ({number})");
+        }
+    }
 }
