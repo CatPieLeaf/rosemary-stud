@@ -164,6 +164,9 @@ fn allocate() -> u64 {
     let words = unsafe { core::slice::from_raw_parts_mut(base as usize as *mut u64, WORDS) };
     words.fill(0);
     words[slot::SELF] = thread;
+    // os_unfair_lock records its owner as this port; 0 would read as "unlocked" and exclude nothing.
+    words[slot::MACH_THREAD_SELF] =
+        crate::mach::space::borrow_thread(crate::process::host_self(), crate::process::thread_id()) as u64;
     words[slot::ERRNO] = crate::errno::guest_location() as usize as u64;
     words[slot::STACK_GUARD] = STACK_CHK_GUARD;
     words[slot::PTR_MUNGE] = base.rotate_left(17) | 1;
@@ -395,6 +398,17 @@ fn set_thread_pointer(_base: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// os_unfair_lock owners are these ports: zero or shared ones would make the lock exclude nothing.
+    #[test]
+    fn each_thread_s_tsd_names_its_own_mach_port() {
+        let port = || unsafe { *((tsd_base() as usize as *const u64).add(slot::MACH_THREAD_SELF)) };
+        let mine = port();
+        let theirs = std::thread::spawn(port).join().unwrap();
+        assert_ne!(mine, 0);
+        assert_ne!(theirs, 0);
+        assert_ne!(mine, theirs);
+    }
 
     #[test]
     fn a_thread_s_base_is_stable_and_its_own() {
