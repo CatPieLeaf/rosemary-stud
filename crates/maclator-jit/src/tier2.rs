@@ -2069,8 +2069,8 @@ impl<'a, 'b> Lifter<'a, 'b> {
     }
 
     /// One general-register load or store of `size` with `opc`'s meaning.
+    /// `addr` is already masked by `address`.
     fn access(&mut self, size: u32, opc: u32, rt: u32, addr: Value) -> bool {
-        let addr = self.address(addr);
         match (size, opc) {
             (_, 0) => self.store(size, rt, addr),
             (_, 1) => {
@@ -2092,6 +2092,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
 
     /// One load or store of a general or vector register; `size` and `opc`
     /// as the single-register encodings give them.
+    /// `addr` is already masked by `address`.
     fn transfer(&mut self, vector: bool, size: u32, opc: u32, rt: u32, addr: Value) -> bool {
         if !vector {
             return self.access(size, opc, rt, addr);
@@ -2101,7 +2102,6 @@ impl<'a, 'b> Lifter<'a, 'b> {
             (_, 0) => 16,
             _ => return false,
         };
-        let addr = self.address(addr);
         if opc & 1 != 0 {
             let v = if bytes == 16 {
                 self.b.ins().load(I8X16, guest(), addr, 0)
@@ -2166,6 +2166,10 @@ impl<'a, 'b> Lifter<'a, 'b> {
             } else {
                 self.b.ins().iadd_imm_s(base, imm)
             };
+            // The second element follows the masked first, so the pair reads as
+            // one contiguous access; a carry into the top byte needs an
+            // address no mapping has.
+            let at = self.address(at);
             let at2 = self.b.ins().iadd_imm_s(at, 1i64 << scale);
             self.transfer(vector, size, op, rt, at);
             self.transfer(vector, size, op, rt2, at2);
@@ -2197,6 +2201,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
             let imm = (bits(insn, 21, 10) as i64) << scale;
             let base = self.rsp(rn, I64);
             let at = self.b.ins().iadd_imm_s(base, imm);
+            let at = self.address(at);
             if !self.transfer(vector, size, opc, rt, at) {
                 return self.interpret(insn);
             }
@@ -2216,6 +2221,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
             } else {
                 self.b.ins().iadd_imm_s(base, imm)
             };
+            let at = self.address(at);
             if !self.transfer(vector, size, opc, rt, at) {
                 return self.interpret(insn);
             }
@@ -2235,6 +2241,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
             let base = self.rsp(rn, I64);
             let index = self.extend(bits(insn, 20, 16), option, shift, I64);
             let at = self.b.ins().iadd(base, index);
+            let at = self.address(at);
             if !self.transfer(vector, size, opc, rt, at) {
                 return self.interpret(insn);
             }
@@ -2252,6 +2259,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 2 => (2, 2),
                 _ => return self.fallthrough(),
             };
+            let at = self.address(at);
             self.access(size, opc, rt, at);
             return self.fallthrough();
         }
