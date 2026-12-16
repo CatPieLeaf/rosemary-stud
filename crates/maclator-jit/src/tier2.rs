@@ -512,6 +512,12 @@ fn discover_calling(
     };
     let outs = insns.keys().filter(|pc| out(pc)).count();
     if own.iter().filter(|pc| !out(pc)).count() <= outs {
+        // Every sample inside this loop would walk it again to the same answer.
+        TRIED
+            .lock()
+            .unwrap()
+            .get_or_insert_with(BTreeSet::new)
+            .extend(insns.keys());
         return None;
     }
     let links = insns
