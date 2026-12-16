@@ -23,7 +23,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use maclator_core::cpu::{Cpu, off};
 
-use crate::emit::{EXIT_CONTINUE, EXIT_PENDING, EXIT_SVC, HELPER_INTERP, native_fma};
+use crate::emit::{EXIT_CONTINUE, EXIT_PENDING, EXIT_SPENT, EXIT_SVC, HELPER_INTERP, native_fma};
 
 /// Regions stay inside their entry's guest page, the unit maclator tracks
 /// translations and invalidation by.
@@ -224,9 +224,6 @@ fn bridge(func: u64, entry: u64) -> Option<Vec<u8>> {
     a.jne(exit).ok()?;
     // A spent budget (wrapped past JIT_BUDGET) goes to the dispatcher, which
     // samples and checks signals; chaining on would leave tier 1 unbounded.
-    a.cmp(qword_ptr(r15 + off::BUDGET), crate::JIT_BUDGET as i32)
-        .ok()?;
-    a.ja(exit).ok()?;
     a.mov(rax, qword_ptr(r15 + off::PC)).ok()?;
     a.cmp(rax, qword_ptr(rsp + 8)).ok()?;
     a.jne(lookup).ok()?;
@@ -1072,7 +1069,8 @@ impl<'a, 'b> Lifter<'a, 'b> {
             let exit = self.cold_block();
             self.b.ins().brif(out, exit, &[], stay, &[]);
             self.b.switch_to_block(exit);
-            self.leave_to(target);
+            let pc = self.b.ins().iconst(I64, target as i64);
+            self.leave(pc, EXIT_SPENT, 0);
             self.b.switch_to_block(stay);
         }
         self.b.ins().jump(blk, &[]);

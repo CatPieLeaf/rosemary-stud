@@ -21,7 +21,7 @@ mod selftest;
 #[cfg(test)]
 mod signal_budget_selftest;
 
-use emit::{StubKind, Unit, EXIT_CONTINUE, EXIT_PENDING, EXIT_SVC, HELPER_COMMPAGE, HELPER_INTERP};
+use emit::{StubKind, Unit, EXIT_CONTINUE, EXIT_PENDING, EXIT_SPENT, EXIT_SVC, HELPER_COMMPAGE, HELPER_INTERP};
 use iced_x86::BlockEncoderOptions;
 use maclator_core::cpu::Cpu;
 use maclator_core::interp::{self, Exit};
@@ -966,7 +966,7 @@ pub fn run(cpu: &mut Cpu, mut on_exit: OnExit) {
             unsafe { maclator_jit_enter(cpu, host) };
         }
         match cpu.exit_reason {
-            EXIT_CONTINUE => {
+            EXIT_CONTINUE | EXIT_SPENT => {
                 if cpu.budget > JIT_BUDGET && !verify_mode() {
                     tier2::sample(cpu.pc, &cpu.x, cpu.x[29]);
                 }

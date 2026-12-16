@@ -33,6 +33,8 @@ pub const HELPER_SVC: usize = 2;
 pub const EXIT_CONTINUE: u64 = 0;
 pub const EXIT_SVC: u64 = 1;
 pub const EXIT_PENDING: u64 = 2;
+/// A tier-2 region spent the budget: return to the dispatcher, not to the tier-1 caller.
+pub const EXIT_SPENT: u64 = 3;
 
 pub const MAX_BLOCK_INSNS: usize = 96;
 
