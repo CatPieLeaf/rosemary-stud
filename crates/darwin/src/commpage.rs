@@ -104,49 +104,88 @@ pub fn reserve() {
     }
 }
 
-/// Map and fill the comm page for an x86-64 guest. Does nothing for an arm64
-/// guest, whose comm page lives elsewhere and is not provided.
+/// Map and fill the comm page where the guest architecture's code reads it.
 pub fn install() -> std::io::Result<()> {
-    if guest_arch() != GuestArch::X86_64 {
-        return Ok(());
-    }
-    let wanted = COMM_PAGE64_BASE_ADDRESS as usize as *mut libc::c_void;
+    let (addresses, length, fill): (&[u64], usize, fn(&mut [u8])) = match guest_arch() {
+        GuestArch::X86_64 => (&[COMM_PAGE64_BASE_ADDRESS], COMM_PAGE64_AREA_LENGTH, fill),
+        GuestArch::Arm64 => (ARM64_COMM_PAGE_ADDRESSES, ARM64_COMM_PAGE_LENGTH, fill_arm64),
+    };
     // Fixed only over this module's own reservation. Otherwise a hint, so
     // that a host which already has something there keeps it and this
     // reports the clash instead.
-    let fixed = match RESERVED.load(Ordering::Relaxed) {
+    let fixed = match RESERVED.load(Ordering::Relaxed) && guest_arch() == GuestArch::X86_64 {
         true => libc::MAP_FIXED,
         false => 0,
     };
-    // SAFETY: an anonymous private mapping that replaces at most the
-    // reservation, which nothing refers to.
-    let page = unsafe {
-        libc::mmap(
-            wanted,
-            COMM_PAGE64_AREA_LENGTH,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | fixed,
-            -1,
-            0,
-        )
-    };
-    if page == libc::MAP_FAILED {
-        return Err(std::io::Error::last_os_error());
-    }
-    if page != wanted {
-        // SAFETY: `page` is the mapping just made, and nothing refers to it.
-        unsafe { libc::munmap(page, COMM_PAGE64_AREA_LENGTH) };
-        return Err(std::io::Error::from(std::io::ErrorKind::AddrInUse));
-    }
-    // SAFETY: `page` is a fresh, writable, zeroed mapping of exactly this length.
-    let bytes =
-        unsafe { std::slice::from_raw_parts_mut(page.cast::<u8>(), COMM_PAGE64_AREA_LENGTH) };
-    fill(bytes);
-    // SAFETY: as above; the kernel's comm page is read-only to the process.
-    if unsafe { libc::mprotect(page, COMM_PAGE64_AREA_LENGTH, libc::PROT_READ) } != 0 {
-        return Err(std::io::Error::last_os_error());
+    for &address in addresses {
+        let wanted = address as usize as *mut libc::c_void;
+        // SAFETY: an anonymous private mapping that replaces at most the
+        // reservation, which nothing refers to.
+        let page = unsafe {
+            libc::mmap(
+                wanted,
+                length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | fixed,
+                -1,
+                0,
+            )
+        };
+        if page == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        if page != wanted {
+            unsafe { libc::munmap(page, length) };
+            return Err(std::io::Error::from(std::io::ErrorKind::AddrInUse));
+        }
+        fill(unsafe { std::slice::from_raw_parts_mut(page.cast::<u8>(), length) });
+        if unsafe { libc::mprotect(page, length, libc::PROT_READ) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
     Ok(())
+}
+
+/// Darwin arm64's comm page and its read-only alias, one 16K page each.
+pub const ARM64_COMM_PAGE_ADDRESSES: &[u64] = &[0x0000_000f_ffff_c000, 0x0000_000f_ffff_4000];
+const ARM64_COMM_PAGE_LENGTH: usize = 0x4000;
+
+/// xnu's arm64 layout. Everything past these fields stays zero, which xnu's
+/// readers take as "not available" and answer with the system call instead.
+fn fill_arm64(page: &mut [u8]) {
+    const NCPUS: usize = 0x022;
+    const USER_PAGE_SHIFT_32: usize = 0x024;
+    const USER_PAGE_SHIFT_64: usize = 0x025;
+    const CACHE_LINESIZE: usize = 0x026;
+    const ACTIVE_CPUS: usize = 0x034;
+    const PHYSICAL_CPUS: usize = 0x035;
+    const LOGICAL_CPUS: usize = 0x036;
+    const KERNEL_PAGE_SHIFT: usize = 0x037;
+    const MEMORY_SIZE: usize = 0x038;
+
+    let mut put = |offset: usize, value: &[u8]| {
+        page[offset..offset + value.len()].copy_from_slice(value);
+    };
+    let ncpus = crate::sysctl::ncpu().min(u8::MAX as u32) as u8;
+    let mut capabilities = (u64::from(ncpus) << K_NUM_CPUS_SHIFT) & K_NUM_CPUS;
+    if ncpus == 1 {
+        capabilities |= K_UP;
+    }
+    let page_shift = crate::sysctl::page_size().trailing_zeros() as u8;
+
+    put(COMM_PAGE_SIGNATURE, COMM_PAGE_SIGNATURE64);
+    put(COMM_PAGE_CPU_CAPABILITIES64, &capabilities.to_le_bytes());
+    put(COMM_PAGE_VERSION, &COMM_PAGE_THIS_VERSION.to_le_bytes());
+    put(COMM_PAGE_CPU_CAPABILITIES, &(capabilities as u32).to_le_bytes());
+    put(NCPUS, &[ncpus]);
+    put(USER_PAGE_SHIFT_32, &[page_shift]);
+    put(USER_PAGE_SHIFT_64, &[page_shift]);
+    put(CACHE_LINESIZE, &(crate::cpu::cache_line_size() as u16).to_le_bytes());
+    put(ACTIVE_CPUS, &[ncpus]);
+    put(PHYSICAL_CPUS, &[crate::sysctl::physical_cpus().min(u8::MAX as u32) as u8]);
+    put(LOGICAL_CPUS, &[ncpus]);
+    put(KERNEL_PAGE_SHIFT, &[page_shift]);
+    put(MEMORY_SIZE, &crate::sysctl::memsize().to_le_bytes());
 }
 
 fn fill(page: &mut [u8]) {
@@ -238,6 +277,15 @@ const FEATURE_CAPABILITIES: &[(Feature, u64)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arm64_page_has_the_fields_mach_init_reads() {
+        let mut page = vec![0u8; ARM64_COMM_PAGE_LENGTH];
+        fill_arm64(&mut page);
+        assert_eq!(&page[..COMM_PAGE_SIGNATURE64.len()], COMM_PAGE_SIGNATURE64);
+        assert_eq!(1u64 << page[0x037], crate::sysctl::page_size() as u64);
+        assert_eq!(page[0x022], page[0x036]);
+    }
 
     #[test]
     fn signs_and_versions_the_page() {
