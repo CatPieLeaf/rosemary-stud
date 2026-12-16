@@ -125,8 +125,15 @@ impl GuestStack {
             .iter()
             .filter_map(|a| CString::new(a.as_bytes()).ok())
             .collect();
-        let apple: Vec<CString> =
-            std::iter::once(CString::new(exe_path).unwrap_or_default()).collect();
+        // The kernel's pointer-munging key, which libpthread refuses to start
+        // without.
+        let mut munge = [0u8; 8];
+        unsafe { libc::getrandom(munge.as_mut_ptr().cast(), munge.len(), 0) };
+        let munge = u64::from_ne_bytes(munge).max(1);
+        let apple: Vec<CString> = [exe_path.to_string(), format!("ptr_munge={munge:#x}")]
+            .into_iter()
+            .map(|s| CString::new(s).unwrap_or_default())
+            .collect();
 
         // Strings first, growing downward from the top, then the arrays that
         // point at them.
