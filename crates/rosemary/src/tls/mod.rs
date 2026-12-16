@@ -28,7 +28,7 @@ use crate::exec::Engine;
 pub use block::tlv_allocate;
 pub use state::tlv_atexit;
 pub use thunk::guest::{contains, import_at, import_site, lift_region, locate};
-pub use thunk::tlv_bootstrap_thunk;
+pub use thunk::{set_translated_entry, tlv_bootstrap_thunk};
 
 /// Make every thread-local in `report` addressable to code running under `engine`,
 /// as dyld's `tlv_initialize_descriptors` does: a key per image, and every

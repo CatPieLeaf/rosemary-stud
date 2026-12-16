@@ -16,11 +16,18 @@ pub(super) fn entry(engine: Engine) -> u64 {
     match engine {
         Engine::Emulated => guest::entry(),
         Engine::Native => native_entry(),
-        Engine::Translated => unimplemented!("thread-local variables in arm64 guests"),
+        Engine::Translated => *TRANSLATED.get().expect("the translator sets its thunk before linking thread-locals"),
     }
 }
 
 /// The host's own fast path, where a native guest's thread pointer reaches the keys.
+/// The arm64 guest's thunk, guest code the translator provides.
+static TRANSLATED: OnceLock<u64> = OnceLock::new();
+
+pub fn set_translated_entry(thunk: u64) {
+    let _ = TRANSLATED.set(thunk);
+}
+
 fn native_entry() -> u64 {
     #[cfg(any(
         target_arch = "x86_64",
