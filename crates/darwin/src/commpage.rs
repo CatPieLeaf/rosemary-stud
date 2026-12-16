@@ -182,7 +182,9 @@ fn fill_arm64(page: &mut [u8]) {
     put(USER_PAGE_SHIFT_64, &[page_shift]);
     put(CACHE_LINESIZE, &(crate::cpu::cache_line_size() as u16).to_le_bytes());
     put(ACTIVE_CPUS, &[ncpus]);
-    put(PHYSICAL_CPUS, &[crate::sysctl::physical_cpus().min(u8::MAX as u32) as u8]);
+    // Apple silicon has no SMT: every logical CPU is a core, which libmalloc
+    // checks (logical must be a multiple of physical) before it starts.
+    put(PHYSICAL_CPUS, &[ncpus]);
     put(LOGICAL_CPUS, &[ncpus]);
     put(KERNEL_PAGE_SHIFT, &[page_shift]);
     put(MEMORY_SIZE, &crate::sysctl::memsize().to_le_bytes());
@@ -285,6 +287,7 @@ mod tests {
         assert_eq!(&page[..COMM_PAGE_SIGNATURE64.len()], COMM_PAGE_SIGNATURE64);
         assert_eq!(1u64 << page[0x037], crate::sysctl::page_size() as u64);
         assert_eq!(page[0x022], page[0x036]);
+        assert_eq!(page[0x036] % page[0x035], 0);
     }
 
     #[test]
