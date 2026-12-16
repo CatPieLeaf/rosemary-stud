@@ -537,6 +537,16 @@ fn discover_calling(
 }
 
 /// SIMD&FP data processing, or a load or store of a vector register.
+/// Vector FADD/FSUB/FMUL/FDIV/FMLA/FMLS: they write only their destination.
+fn vector_fp(insn: u32) -> bool {
+    let sz = bit(insn, 22) != 0;
+    let q = bit(insn, 30) != 0;
+    let kind = (bit(insn, 29), bit(insn, 23), bits(insn, 15, 11));
+    let known = matches!(kind, (0, _, 0b11010) | (1, 0, 0b11011) | (1, 0, 0b11111))
+        || (matches!(kind, (0, _, 0b11001)) && native_fma());
+    insn & 0x9F20_C400 == 0x0E20_C400 && known && !(sz && !q)
+}
+
 fn touches_v(insn: u32) -> bool {
     (insn >> 25) & 7 == 7 || (insn & 0x0A00_0000 == 0x0800_0000 && bit(insn, 26) != 0)
 }
@@ -623,6 +633,17 @@ fn compile(region: &RegionCode) -> Option<Vec<u8>> {
     Some(code.code_buffer().to_vec())
 }
 
+/// Vector FP operations lifted with one NaN check for the whole run, so they
+/// stay in one block: on a NaN the run is redone by the interpreter.
+struct FpRun {
+    pc: u64,
+    v: [Value; 32],
+    vlow: [Option<Value>; 32],
+    /// Nonzero when the FPCR asks for more than default NaNs.
+    other_mode: Value,
+    nan: Option<Value>,
+}
+
 struct Lifter<'a, 'b> {
     b: &'a mut FunctionBuilder<'b>,
     region: &'a RegionCode,
@@ -661,6 +682,9 @@ struct Lifter<'a, 'b> {
     vlow: [Option<Value>; 32],
     /// `vlow` on entry to a forward-branch target, joined over its edges.
     edge_vlow: BTreeMap<u64, [Option<Value>; 32]>,
+    /// pcs reached other than by falling through from the one before.
+    joins: BTreeSet<u64>,
+    run: Option<FpRun>,
     /// The scalar `lane0` last widened, for `fp` to shadow.
     last_scalar: Option<Value>,
     blocks: BTreeMap<u64, Block>,
@@ -753,6 +777,8 @@ impl<'a, 'b> Lifter<'a, 'b> {
             call_links: BTreeSet::new(),
             vlow: [None; 32],
             edge_vlow: BTreeMap::new(),
+            joins: BTreeSet::new(),
+            run: None,
             last_scalar: None,
             budget,
             blocks: BTreeMap::new(),
@@ -896,6 +922,16 @@ impl<'a, 'b> Lifter<'a, 'b> {
             if flow(pc, insn) == Flow::Call {
                 merges.insert(pc + 4);
                 merges.extend(self.region.guesses.get(&pc));
+            }
+        }
+        self.joins = merges.clone();
+        for (&pc, &insn) in &self.region.insns {
+            match flow(pc, insn) {
+                Flow::Jump(t) | Flow::Branch(t) => {
+                    self.joins.insert(t);
+                }
+                Flow::Indirect => self.joins.extend(&self.region.indirect),
+                _ => {}
             }
         }
         for &pc in &pcs {
@@ -2380,7 +2416,55 @@ impl<'a, 'b> Lifter<'a, 'b> {
     fn nan_vector(&mut self, r: Value, double: bool) -> Value {
         let r = self.cast(if double { F64X2 } else { F32X4 }, r);
         let m = self.b.ins().fcmp(FloatCC::Unordered, r, r);
-        self.b.ins().vany_true(m)
+        self.cast(I8X16, m)
+    }
+
+    fn fp_run(&mut self, op: impl FnOnce(&mut Self) -> (u32, Value, Value)) {
+        if self.run.is_none() {
+            let default = self.b.use_var(self.fp_default);
+            let other_mode = self.b.ins().icmp_imm_u(IntCC::Equal, default, 0);
+            let v = std::array::from_fn(|n| self.b.use_var(self.v[n]));
+            self.run = Some(FpRun {
+                pc: self.pc,
+                v,
+                vlow: self.vlow,
+                other_mode,
+                nan: None,
+            });
+        }
+        let (rd, res, nan) = op(self);
+        let run = self.run.as_mut().unwrap();
+        run.nan = Some(match run.nan {
+            Some(acc) => self.b.ins().bor(acc, nan),
+            None => nan,
+        });
+        self.wv(rd, res);
+        let next = self.pc + 4;
+        let more = !self.joins.contains(&next)
+            && !self.interp_next.contains(&next)
+            && self.region.insns.get(&next).is_some_and(|&i| vector_fp(i));
+        if !more {
+            self.end_run();
+        }
+        self.fallthrough();
+    }
+
+    fn end_run(&mut self) {
+        let Some(run) = self.run.take() else { return };
+        let Some(nan) = run.nan else { return };
+        let nan = self.b.ins().vany_true(nan);
+        let any = self.b.ins().bor(nan, run.other_mode);
+        let ok = self.b.create_block();
+        let slow = self.cold_block();
+        self.b.ins().brif(any, slow, &[], ok, &[]);
+        self.b.switch_to_block(slow);
+        for (n, v) in run.v.into_iter().enumerate() {
+            self.b.def_var(self.v[n], v);
+        }
+        let after = std::mem::replace(&mut self.vlow, run.vlow);
+        self.leave_to(run.pc);
+        self.vlow = after;
+        self.b.switch_to_block(ok);
     }
 
     /// Host FP is used when FPCR is the default and the result is not a NaN,
@@ -2619,14 +2703,12 @@ impl<'a, 'b> Lifter<'a, 'b> {
         }
         // FADD/FSUB/FMUL/FDIV/FMLA/FMLS (vector).
         if insn & 0x9F20_C400 == 0x0E20_C400 {
-            let sz = bit(insn, 22) != 0;
-            let kind = (bit(insn, 29), bit(insn, 23), bits(insn, 15, 11));
-            let known = matches!(kind, (0, _, 0b11010) | (1, 0, 0b11011) | (1, 0, 0b11111))
-                || (matches!(kind, (0, _, 0b11001)) && native_fma());
-            if !known || (sz && !q) {
+            if !vector_fp(insn) {
                 return self.interpret(insn);
             }
-            return self.fp(insn, |l| {
+            let sz = bit(insn, 22) != 0;
+            let kind = (bit(insn, 29), bit(insn, 23), bits(insn, 15, 11));
+            return self.fp_run(|l| {
                 let ty = if sz { F64X2 } else { F32X4 };
                 let n = l.vr(rn);
                 let n = l.cast(ty, n);
@@ -2646,7 +2728,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 };
                 let r = l.half(q, r);
                 let nan = l.nan_vector(r, sz);
-                Some((rd, r, nan))
+                (rd, r, nan)
             });
         }
         self.interpret(insn)
