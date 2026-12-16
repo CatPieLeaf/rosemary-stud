@@ -45,18 +45,22 @@ pub fn enabled() -> bool {
 /// often runs out in a function a loop calls, so when `pc` has no loop the
 /// return sites are tried outward: `ret` (x30), then the frame records the
 /// Apple arm64 ABI keeps at `fp` (x29: caller's x29, then its return address).
-pub fn sample(pc: u64, ret: u64, mut fp: u64) {
+pub fn sample(pc: u64, x: &[u64], mut fp: u64) {
+    let ret = x[30];
     // Only a pc's first sample looks outward; later ones were answered then.
-    if !enabled() || !first_try(pc) || build(pc) || sample_at(ret) {
+    if !enabled() || !first_try(pc) {
         return;
     }
     let read = crate::guest_reader();
+    if build(pc, x) || sample_at(ret, x) {
+        return;
+    }
     let word = |a: u64| Some(read(a)? as u64 | (read(a + 4)? as u64) << 32);
     while fp != 0 && fp & 7 == 0 {
         let (Some(next), Some(back)) = (word(fp), word(fp + 8)) else {
             return;
         };
-        if sample_at(back) || next <= fp {
+        if sample_at(back, x) || next <= fp {
             return;
         }
         fp = next;
@@ -71,15 +75,21 @@ fn first_try(pc: u64) -> bool {
         .insert(pc)
 }
 
-fn sample_at(pc: u64) -> bool {
-    first_try(pc) && build(pc)
+fn sample_at(pc: u64, x: &[u64]) -> bool {
+    first_try(pc) && build(pc, x)
 }
 
-fn build(pc: u64) -> bool {
+/// `x` is the guest registers when the budget ran out: a BLR's register then
+/// is the target guessed for it, if tier 1 has run code there.
+fn build(pc: u64, x: &[u64]) -> bool {
     let read = crate::guest_reader();
     let page = pc >> PAGE_SHIFT;
     let seen = crate::translated_in(page << PAGE_SHIFT, (page + 1) << PAGE_SHIFT);
-    let Some(region) = discover(pc, &read, &seen) else {
+    let guess = |_: u64, insn: u32| {
+        let t = *x.get(bits(insn, 9, 5) as usize)?;
+        crate::lookup(t).map(|_| t)
+    };
+    let Some(region) = discover_calling(pc, &read, &seen, &guess) else {
         return false;
     };
     let Some(code) = compile(&region) else {
@@ -279,6 +289,8 @@ struct RegionCode {
     /// that call that function (a RET reached through tail jumps counts for
     /// every function it is reached from).
     returns: BTreeMap<u64, Vec<u64>>,
+    /// BLRs whose seen target is inlined: pc to target.
+    guesses: BTreeMap<u64, u64>,
 }
 
 /// `ret`, through x30.
@@ -295,6 +307,22 @@ fn is_ldst(insn: u32) -> bool {
 /// the links). A BR may go to any pc in `seen`, the profile of where
 /// execution has been.
 fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Option<RegionCode> {
+    discover_calling(entry, read, seen, &|_, _| None)
+}
+
+/// `guess` gives a BLR (pc, word) a likely target, inlined like a BL's
+/// callee and guarded by a compare.
+fn discover_calling(
+    entry: u64,
+    read: &dyn Fn(u64) -> Option<u32>,
+    seen: &[u64],
+    guess: &dyn Fn(u64, u32) -> Option<u64>,
+) -> Option<RegionCode> {
+    let callee = |pc: u64, insn: u32| match flow(pc, insn) {
+        Flow::Link(t) => Some(t),
+        Flow::Call => guess(pc, insn),
+        _ => None,
+    };
     let page = entry >> PAGE_SHIFT;
     let mut insns = BTreeMap::new();
     let mut succ: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
@@ -404,7 +432,7 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Opti
     loop {
         let mut sites: BTreeMap<u64, usize> = BTreeMap::new();
         for (&pc, &insn) in &insns {
-            if let Flow::Link(t) = flow(pc, insn) {
+            if let Some(t) = callee(pc, insn) {
                 *sites.entry(t).or_default() += 1;
             }
         }
@@ -434,28 +462,39 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Opti
             }
         }
     }
+    // A call out costs more than tier 1's call, so the loop's own work has to
+    // outweigh its calls out; a loop that is mostly calls stays in tier 1.
+    // A BLR without a guessed target leaves the loop to tier 1.
     if insns
         .iter()
-        .any(|(&pc, &insn)| flow(pc, insn) == Flow::Call)
+        .any(|(&pc, &insn)| flow(pc, insn) == Flow::Call && callee(pc, insn).is_none())
     {
         return None;
     }
-    // A call out costs more than tier 1's call, so the loop's own work has to
-    // outweigh its calls out; a loop that is mostly calls stays in tier 1.
-    let out = |pc: &u64| matches!(flow(*pc, insns[pc]), Flow::Link(t) if !insns.contains_key(&t));
+    let out = |pc: &u64| match flow(*pc, insns[pc]) {
+        Flow::Link(_) | Flow::Call => {
+            !callee(*pc, insns[pc]).is_some_and(|t| insns.contains_key(&t))
+        }
+        _ => false,
+    };
     let outs = insns.keys().filter(|pc| out(pc)).count();
     if own.iter().filter(|pc| !out(pc)).count() <= outs {
         return None;
     }
     let links = insns
         .iter()
-        .filter(|&(&pc, &insn)| matches!(flow(pc, insn), Flow::Link(_)))
+        .filter(|&(&pc, &insn)| matches!(flow(pc, insn), Flow::Link(_) | Flow::Call))
         .map(|(&pc, _)| pc + 4)
+        .collect();
+    let guesses = insns
+        .iter()
+        .filter(|&(&pc, &insn)| flow(pc, insn) == Flow::Call)
+        .filter_map(|(&pc, &insn)| Some((pc, callee(pc, insn).filter(|t| insns.contains_key(t))?)))
         .collect();
     let indirect = indirect_in(&insns);
     let mut callers: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for (&pc, &insn) in &insns {
-        if let Flow::Link(t) = flow(pc, insn) {
+        if let Some(t) = callee(pc, insn) {
             callers.entry(t).or_default().push(pc + 4);
         }
     }
@@ -493,6 +532,7 @@ fn discover(entry: u64, read: &dyn Fn(u64) -> Option<u32>, seen: &[u64]) -> Opti
         entries,
         indirect,
         returns,
+        guesses,
     })
 }
 
@@ -852,6 +892,10 @@ impl<'a, 'b> Lifter<'a, 'b> {
             // Callee code is reached from every call site, links from every RET.
             if let Flow::Link(t) = flow(pc, insn) {
                 merges.extend([t, pc + 4]);
+            }
+            if flow(pc, insn) == Flow::Call {
+                merges.insert(pc + 4);
+                merges.extend(self.region.guesses.get(&pc));
             }
         }
         for &pc in &pcs {
@@ -1332,8 +1376,12 @@ impl<'a, 'b> Lifter<'a, 'b> {
     /// A BL to a function the region does not inline: the shared call-out
     /// block runs it and comes back to the return address.
     fn call_out(&mut self, target: u64) {
-        self.widen_shadows();
         let t = self.b.ins().iconst(I64, target as i64);
+        self.call_out_to(t);
+    }
+
+    fn call_out_to(&mut self, t: Value) {
+        self.widen_shadows();
         let l = self.b.ins().iconst(I64, (self.pc + 4) as i64);
         self.b.def_var(self.call[0], t);
         self.b.def_var(self.call[1], l);
@@ -1720,6 +1768,22 @@ impl<'a, 'b> Lifter<'a, 'b> {
             return self.leave(target, EXIT_CONTINUE, 0);
         }
         // BR, BLR, RET (no pointer authentication).
+        // BLR: the target it was seen calling runs inlined, any other is called.
+        if insn & 0xFFFF_FC1F == 0xD63F_0000 {
+            let target = self.r(bits(insn, 9, 5), I64);
+            let link = self.b.ins().iconst(I64, (self.pc + 4) as i64);
+            self.w(30, link);
+            if let Some(&t) = self.region.guesses.get(&self.pc) {
+                let hit = self.b.ins().icmp_imm_u(IntCC::Equal, target, t as i64);
+                let inline = self.b.create_block();
+                let other = self.b.create_block();
+                self.b.ins().brif(hit, inline, &[], other, &[]);
+                self.b.switch_to_block(inline);
+                self.goto_call(t);
+                self.b.switch_to_block(other);
+            }
+            return self.call_out_to(target);
+        }
         if insn & 0xFF9F_FC1F == 0xD61F_0000 || insn & 0xFFFF_FC1F == 0xD65F_0000 {
             let target = self.r(bits(insn, 9, 5), I64);
             if bits(insn, 24, 21) == 1 {
@@ -2931,6 +2995,54 @@ mod tests {
 
     /// Scalar results feed later scalar ops directly; a full-vector read
     /// after them still sees the upper lanes zeroed.
+    #[test]
+    fn blr_runs_the_target_it_was_seen_calling_inline() {
+        const BLR_X20: u32 = 0xD63F_0280;
+        const SUBS: u32 = 0xF100_079C;
+        const BNE_START: u32 = 0x54FF_FFC1;
+        const ADD_X0_1: u32 = 0x9100_0400;
+        let code = [BLR_X20, SUBS, BNE_START, SVC_OUT, ADD_X0_1, RET_X30];
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 << PAGE_SHIFT,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_ANON | libc::MAP_PRIVATE,
+                -1,
+                0,
+            ) as u64
+        };
+        let start = (page + (1 << PAGE_SHIFT) - 1) & !((1 << PAGE_SHIFT) - 1);
+        for (i, w) in code.iter().enumerate() {
+            unsafe { ((start + i as u64 * 4) as *mut u32).write(*w) };
+        }
+        let read = |a: u64| Some(unsafe { (a as *const u32).read() });
+        let guess = |pc: u64, _: u32| (pc == start).then_some(start + 16);
+        let region = discover_calling(start, &read, &[], &guess).expect("loop with a BLR");
+        assert_eq!(region.guesses, BTreeMap::from([(start, start + 16)]));
+        let code = compile(&region).expect("lifted");
+        let host = {
+            let _g = crate::TRANSLATE.lock().unwrap();
+            place(&code)
+        };
+        let mut init = Cpu::new();
+        init.x[COUNTER as usize] = 5;
+        init.x[20] = start + 16;
+        init.pc = start;
+        init.budget = crate::JIT_BUDGET;
+        let mut r = crate::cpu_clone(&init);
+        while r.pc != start + 12 {
+            interp::step(&mut r).unwrap();
+        }
+        let mut t = crate::cpu_clone(&init);
+        t.budget = init.budget;
+        let f: extern "sysv64" fn(*mut Cpu) = unsafe { std::mem::transmute(host as usize) };
+        f(&mut *t);
+        assert_eq!(state(&r), state(&t));
+        assert_eq!((t.pc, t.x[0]), (start + 12, 5));
+        unsafe { libc::munmap(page as *mut libc::c_void, 2 << PAGE_SHIFT) };
+    }
+
     #[test]
     fn loop_calling_a_function_on_another_page_stays_in_region() {
         const BL_NEXT_PAGE: u32 = 0x9400_0000 | (1 << (PAGE_SHIFT - 2));

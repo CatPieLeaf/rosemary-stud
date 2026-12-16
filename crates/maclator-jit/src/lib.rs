@@ -961,7 +961,7 @@ pub fn run(cpu: &mut Cpu, mut on_exit: OnExit) {
         match cpu.exit_reason {
             EXIT_CONTINUE => {
                 if cpu.budget > JIT_BUDGET && !verify_mode() {
-                    tier2::sample(cpu.pc, cpu.x[30], cpu.x[29]);
+                    tier2::sample(cpu.pc, &cpu.x, cpu.x[29]);
                 }
                 let slot = cpu.exit_data;
                 if slot != 0 && !verify_mode() {
@@ -1187,6 +1187,46 @@ mod tests {
         let read = super::guest_reader();
         let region = super::tier2::discover_for_test(start + 4, &read).expect("loop calling out has a region");
         assert!(!region.contains(&far), "a callee with two call sites is called, not inlined");
+    }
+
+    #[test]
+    fn tier2_blr_runs_the_seen_target_inline_and_calls_others() {
+        const OUTER: u64 = 1 << 20;
+        const PAGE: u64 = 16384;
+        let buf = vec![0u32; 3 * PAGE as usize / 4].leak();
+        let start = (buf.as_ptr() as u64 + PAGE - 1) & !(PAGE - 1);
+        let far = start + PAGE;
+        let code = [
+            (start, 0xD63F_0280),
+            (start + 4, 0x9100_0421),
+            (start + 8, 0xD63F_02A0),
+            (start + 12, 0xAA14_03E9),
+            (start + 16, 0xAA15_03F4),
+            (start + 20, 0xAA09_03F5),
+            (start + 24, 0xF100_0463),
+            (start + 28, 0x54FF_FF21),
+            (start + 32, SVC_STOP),
+            (far, 0x9100_0400),
+            (far + 4, RET),
+            (far + 8, 0x9100_0800),
+            (far + 12, RET),
+        ];
+        for (at, w) in code {
+            unsafe { (at as *mut u32).write(w) };
+        }
+        let mut cpu = Cpu::new();
+        cpu.pc = start;
+        cpu.x[3] = OUTER;
+        cpu.x[20] = far;
+        cpu.x[21] = far + 8;
+        super::run(&mut cpu, &mut |_: &mut Cpu, exit: Exit| match exit {
+            Exit::Svc(1) => false,
+            other => panic!("unexpected {other:?}"),
+        });
+        assert_eq!(cpu.x[0], 3 * OUTER);
+        assert_eq!(cpu.x[1], OUTER);
+        assert_eq!((cpu.x[20], cpu.x[21]), (far, far + 8));
+        assert_eq!(cpu.x[30], start + 12);
     }
 
     #[test]
