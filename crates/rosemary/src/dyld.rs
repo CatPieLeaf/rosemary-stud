@@ -795,6 +795,7 @@ pub fn set_executable_header(va: u64) {
     if let Some(version) = machish::image::sdk_version(header) {
         darwin::images::set_program_sdk(version);
     }
+    darwin::images::set_program_header(va);
 }
 
 /// Record where the guest executable came from, and where it landed.
@@ -1809,6 +1810,21 @@ const FIRST_ONLY: u64 = 1;
 
 /// The address `name` has in `handle`, as `dlsym` reports it to a caller in
 /// no image this runtime mapped.
+/// The functions and data a program image exports, by C name, at their addresses.
+pub fn program_exports(install_name: &str) -> Vec<(String, u64)> {
+    let images = PROGRAM_IMAGES.get().map(Vec::as_slice).unwrap_or_default();
+    images
+        .iter()
+        .filter(|image| image.name == install_name)
+        .filter_map(|image| Some((image.exports()?, image.slide)))
+        .flat_map(|(exports, slide)| {
+            exports.iter().filter_map(move |export| {
+                Some((export.name.strip_prefix('_')?.to_string(), export.address(slide)?))
+            })
+        })
+        .collect()
+}
+
 /// What `dlsym(RTLD_DEFAULT, name)` finds.
 pub fn global_symbol(name: &str) -> Option<u64> {
     lookup(RTLD_DEFAULT, name)
@@ -3110,6 +3126,49 @@ pub(crate) mod entry {
     }
 
     /// `const char *_dyld_get_image_name(uint32_t)`
+    /// `intptr_t _dyld_get_image_slide(const struct mach_header *)`.
+    pub extern "C" fn dyld_get_image_slide(mh: u64) -> u64 {
+        match super::guest_image_at(mh) {
+            Some((header, slide)) if header == mh => slide,
+            _ => 0,
+        }
+    }
+
+    /// `bool _dyld_get_image_uuid(const struct mach_header *, uuid_t)`.
+    pub unsafe extern "C" fn dyld_get_image_uuid(mh: u64, uuid: *mut u8) -> bool {
+        const LC_UUID: u32 = 0x1b;
+        let Some((header, _)) = super::guest_image_at(mh).filter(|&(header, _)| header == mh) else {
+            return false;
+        };
+        let read = |at: u64| unsafe { (at as *const u32).read_unaligned() };
+        let mut at = header + 32;
+        for _ in 0..read(header + 16) {
+            if read(at) == LC_UUID {
+                unsafe { std::ptr::copy_nonoverlapping((at + 8) as *const u8, uuid, 16) };
+                return true;
+            }
+            at += u64::from(read(at + 4));
+        }
+        false
+    }
+
+    /// `bool _dyld_get_shared_cache_uuid(uuid_t)`: there is no shared cache.
+    pub extern "C" fn dyld_get_shared_cache_uuid(_uuid: *mut u8) -> bool {
+        false
+    }
+
+    /// `bool _dyld_is_memory_immutable(const void *, size_t)`: nothing here
+    /// promises a mapping stays unchanged, so callers copy what they keep.
+    pub extern "C" fn dyld_is_memory_immutable(_addr: u64, _len: u64) -> bool {
+        false
+    }
+
+    /// `bool _dyld_stack_range(void **, void **)`: unknown, which callers
+    /// answer by asking the thread.
+    pub extern "C" fn dyld_stack_range(_begin: *mut u64, _end: *mut u64) -> bool {
+        false
+    }
+
     pub extern "C" fn dyld_get_image_name(index: u32) -> u64 {
         super::indexed_image(index).map_or(0, |(_, _, path)| super::path_cstr(&path))
     }
@@ -3531,12 +3590,17 @@ pub(crate) mod entry {
             Some(crate::exec::Engine::Emulated) => {
                 crate::thunk::current().and_then(|vm| vm.import_return_address())
             }
+            Some(crate::exec::Engine::Translated) => crate::exec::translated::guest_return_address(),
             _ => Some(return_address),
         };
         let caller = caller.and_then(super::Scope::containing);
         match super::lookup_from(handle as usize as u64, &name, caller) {
             Some(addr) => {
                 super::clear_error();
+                let addr = match crate::exec::active().map(|exec| exec.engine()) {
+                    Some(crate::exec::Engine::Translated) => crate::exec::translated::guest_callable(addr),
+                    _ => addr,
+                };
                 addr as usize as *mut c_void
             }
             None => {
@@ -3784,7 +3848,7 @@ pub(crate) mod entry {
 
 /// Every name [`provider`] defines, the library that really exports it, and
 /// the function it binds to.
-fn entries() -> [(&'static str, &'static str, *const ()); 34] {
+fn entries() -> [(&'static str, &'static str, *const ()); 39] {
     [
         (
             "_NSAddImage",
@@ -3841,6 +3905,19 @@ fn entries() -> [(&'static str, &'static str, *const ()); 34] {
             library::DYLD,
             entry::dyld_get_image_vmaddr_slide as *const (),
         ),
+        ("__dyld_get_image_slide", library::DYLD, entry::dyld_get_image_slide as *const ()),
+        ("__dyld_get_image_uuid", library::DYLD, entry::dyld_get_image_uuid as *const ()),
+        (
+            "__dyld_get_shared_cache_uuid",
+            library::DYLD,
+            entry::dyld_get_shared_cache_uuid as *const (),
+        ),
+        (
+            "__dyld_is_memory_immutable",
+            library::DYLD,
+            entry::dyld_is_memory_immutable as *const (),
+        ),
+        ("__dyld_stack_range", library::DYLD, entry::dyld_stack_range as *const ()),
         (
             "__dyld_get_image_name",
             library::DYLD,

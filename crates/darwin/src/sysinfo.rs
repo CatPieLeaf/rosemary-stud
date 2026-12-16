@@ -695,6 +695,55 @@ extern "C" fn program_sdk_at_least(version: u64) -> bool {
     }
 }
 
+/// `dyld_platform_t dyld_get_active_platform(void)`.
+extern "C" fn active_platform() -> u32 {
+    PLATFORM_MACOS
+}
+
+/// `dyld_build_version_t dyld_get_program_sdk_version_token(void)`, platform low.
+extern "C" fn program_sdk_version_token() -> u64 {
+    let sdk = crate::images::program_sdk().unwrap_or(0);
+    (u64::from(sdk) << 32) | u64::from(PLATFORM_MACOS)
+}
+
+/// The macOS (sdk, minos) an image at `mh` was built with.
+fn macos_versions(mh: u64) -> Option<(u32, u32)> {
+    if mh == 0 {
+        return None;
+    }
+    unsafe { image_versions(mh) }
+        .into_iter()
+        .find(|&(platform, _, _)| platform == PLATFORM_MACOS)
+        .map(|(_, sdk, minos)| (sdk, minos))
+}
+
+/// `uint32_t dyld_get_program_min_os_version(void)`.
+extern "C" fn program_min_os_version() -> u32 {
+    crate::images::program_header()
+        .and_then(macos_versions)
+        .map_or(0, |(_, minos)| minos)
+}
+
+/// `bool dyld_sdk_at_least(const struct mach_header *, dyld_build_version_t)`:
+/// [`program_sdk_at_least`] for any image.
+extern "C" fn sdk_at_least(mh: u64, version: u64) -> bool {
+    let (platform, version) = (version as u32, (version >> 32) as u32);
+    let Some((sdk, _)) = macos_versions(mh) else {
+        return false;
+    };
+    match platform {
+        PLATFORM_MACOS => sdk >= version,
+        VERSION_SET => sdk_at_least_set(sdk, version),
+        _ => false,
+    }
+}
+
+/// `bool dyld_process_is_restricted(void)`: nothing here runs setuid or with
+/// entitlements that would restrict it.
+extern "C" fn process_is_restricted() -> bool {
+    false
+}
+
 /// Whether a macOS SDK is at least a version set's release. A set not in
 /// [`MACOS_VERSION_SETS`] still lies between two that are, which settles it
 /// unless `sdk` lies between their releases too.
@@ -854,6 +903,11 @@ exports::exports! {
     functions in crate::library::DYLD {
         "dyld_program_sdk_at_least" => program_sdk_at_least,
         "dyld_get_image_versions" => dyld_get_image_versions,
+        "dyld_get_active_platform" => active_platform,
+        "dyld_get_program_sdk_version_token" => program_sdk_version_token,
+        "dyld_get_program_min_os_version" => program_min_os_version,
+        "dyld_sdk_at_least" => sdk_at_least,
+        "dyld_process_is_restricted" => process_is_restricted,
     }
     functions in crate::library::SYSTEM_KERNEL {
         "getrusage" => getrusage,

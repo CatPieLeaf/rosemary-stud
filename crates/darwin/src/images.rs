@@ -32,6 +32,20 @@ static PROGRAM_SDK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 
 /// Record the SDK the main program was linked against, as its load commands
 /// say.
+static PROGRAM_HEADER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Where the program's Mach-O header is mapped.
+pub fn set_program_header(va: u64) {
+    PROGRAM_HEADER.store(va, std::sync::atomic::Ordering::Release);
+}
+
+pub fn program_header() -> Option<u64> {
+    match PROGRAM_HEADER.load(std::sync::atomic::Ordering::Acquire) {
+        0 => None,
+        va => Some(va),
+    }
+}
+
 pub fn set_program_sdk(version: u32) {
     PROGRAM_SDK.store(version, std::sync::atomic::Ordering::Release);
 }
