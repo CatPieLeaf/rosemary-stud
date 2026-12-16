@@ -156,6 +156,15 @@ impl Stubs {
         self.base + 8
     }
 
+    /// A bare `ret`, the one after the return stub's `svc`.
+    fn ret(&self) -> u64 {
+        self.base + 4
+    }
+
+    fn contains(&self, addr: u64) -> bool {
+        (self.base..self.base + (MAX_IMPORTS as u64 + 1) * STUB_BYTES).contains(&addr)
+    }
+
     /// The stub for `host`, the function a guest knows as `name`.
     fn stub_for_named(&self, host: u64, name: &str) -> u64 {
         let stub = self.stub_for(host);
@@ -241,7 +250,7 @@ impl SymbolProvider for StubbingProvider<'_> {
     fn resolve(&self, sym: &SymbolRef<'_>) -> Option<Resolved> {
         let resolved = machish::resolve::resolve_in(self.inner, sym)?;
         Some(match resolved.kind {
-            SymbolKind::Function if resolved.addr != 0 => Resolved {
+            SymbolKind::Function if resolved.addr != 0 && !self.stubs.contains(resolved.addr) => Resolved {
                 addr: self.stubs.stub_for_named(resolved.addr, sym.name),
                 ..resolved
             },
@@ -293,7 +302,12 @@ impl Translated {
         let openal = crate::openal::provider();
         // The native backend's builtin providers; host libraries are x86-64 code and
         // never bind into an arm64 guest directly.
+        // Guest stacks are mapped whole, so probing one is a return; darwin's
+        // probe walks the stack of whatever thread runs it, the host's.
+        let mut guest = machish::resolve::SyntheticDylib::new("<translated guest>");
+        guest.flat(true).define_fn("___chkstk_darwin", stubs.ret() as *const ());
         let mut inner: Vec<&dyn SymbolProvider> = vec![
+            &guest,
             &eager,
             &runtime,
             &platform,
