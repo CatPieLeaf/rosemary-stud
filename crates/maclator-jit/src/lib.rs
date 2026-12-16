@@ -1072,6 +1072,17 @@ mod tests {
     /// Recursion deeper than the host-call stack allowance still returns to
     /// every caller.
     #[test]
+    fn casa_hands_back_the_old_word_and_stores_the_new() {
+        let word = Box::new(0u32);
+        let at = &*word as *const u32 as u64;
+        // mov w8, #0; mov w9, #1; casa w8, w9, [x20]
+        let code = [0x5280_0008, 0x5280_0029, 0x88E8_7E89, SVC_STOP];
+        let cpu = run_words(&code, |cpu| cpu.x[20] = at);
+        assert_eq!(cpu.x[8], 0, "the old value");
+        assert_eq!(*word, 1, "the stored value");
+    }
+
+    #[test]
     fn deep_recursion_returns_to_each_caller() {
         const DEPTH: u64 = 200_000;
         let code = [
