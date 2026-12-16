@@ -300,6 +300,9 @@ pub enum Emulation {
     X86_64,
     /// A child must have an x86-64 slice.
     X86_64Strict,
+    /// A translated arm64 process: its children run their arm64 slice when they have one, so
+    /// an updater it starts installs the arm64 build instead of the x86-64 one.
+    PreferArm64,
 }
 
 impl Emulation {
@@ -308,6 +311,7 @@ impl Emulation {
         match self {
             Emulation::X86_64 => c"--emulated=x86-64",
             Emulation::X86_64Strict => c"--emulated=x86-64-strict",
+            Emulation::PreferArm64 => c"--prefer-arm64",
         }
     }
 }
@@ -315,6 +319,7 @@ impl Emulation {
 const NOT_EMULATED: u8 = 0;
 const EMULATED_X86_64: u8 = 1;
 const EMULATED_X86_64_STRICT: u8 = 2;
+const PREFER_ARM64: u8 = 3;
 
 /// The emulation the driver explicitly requested for this process.
 static EMULATION: AtomicU8 = AtomicU8::new(NOT_EMULATED);
@@ -329,6 +334,7 @@ pub fn set_emulation(emulation: Option<Emulation>) {
         None => NOT_EMULATED,
         Some(Emulation::X86_64) => EMULATED_X86_64,
         Some(Emulation::X86_64Strict) => EMULATED_X86_64_STRICT,
+        Some(Emulation::PreferArm64) => PREFER_ARM64,
     };
     EMULATION.store(value, Ordering::Relaxed);
 }
@@ -337,6 +343,7 @@ fn emulation() -> Option<Emulation> {
     match EMULATION.load(Ordering::Relaxed) {
         EMULATED_X86_64 => Some(Emulation::X86_64),
         EMULATED_X86_64_STRICT => Some(Emulation::X86_64Strict),
+        PREFER_ARM64 => Some(Emulation::PreferArm64),
         _ => None,
     }
 }
@@ -1631,6 +1638,10 @@ mod tests {
                 c"argument"
             ]
             .map(CStr::to_owned)
+        );
+        assert_eq!(
+            runtime_argv(c"rosemary", c"/guest/helper", &argv, Some(Emulation::PreferArm64))[2],
+            c"--prefer-arm64".to_owned()
         );
         assert_eq!(
             runtime_argv(c"rosemary", c"/guest/helper", &argv, None),

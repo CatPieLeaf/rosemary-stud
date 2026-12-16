@@ -81,6 +81,7 @@ fn run(
     };
     darwin::spawn::set_emulation(match (backend, engine) {
         (Backend::Emulated(emulation), Engine::Emulated) => Some(emulation),
+        (_, Engine::Translated) => Some(Emulation::PreferArm64),
         _ => None,
     });
     if let Err(e) = prefix_cli::ensure_cxx_runtime(engine) {
@@ -164,6 +165,8 @@ fn choose(path: &str, backend: Backend) -> Result<Engine, String> {
         Backend::Native => forced(Engine::Native),
         Backend::Translated => forced(Engine::Translated),
         Backend::Emulated(Emulation::X86_64Strict) => forced(Engine::Emulated),
+        Backend::Emulated(Emulation::PreferArm64) => forced(Engine::Translated)
+            .or_else(|_| choose(path, Backend::Auto)),
         // A translated process on an Apple silicon Mac runs a child's x86-64
         // slice when it has one, and an arm64-only child natively.
         Backend::Emulated(Emulation::X86_64) => {
@@ -325,6 +328,10 @@ struct RunOptions {
 
     #[arg(long, conflicts_with_all = ["emulated", "native"])]
     translated: bool,
+
+    /// Set on the children of a translated process: translate when there is an arm64 slice.
+    #[arg(long, hide = true, conflicts_with_all = ["emulated", "native", "translated"])]
+    prefer_arm64: bool,
     /// Recompile the x86-64 slice through Microlift even when a native slice
     /// exists. `x86-64` (the default) lets a Mach-O with no x86-64 slice run
     /// natively, as Rosetta 2 does; `x86-64-strict` refuses it
@@ -497,6 +504,7 @@ fn launch(path: OsString, options: &RunOptions, args: Vec<OsString>) -> ExitCode
     };
     let backend = match (options.native, options.emulated) {
         _ if options.translated => Backend::Translated,
+        _ if options.prefer_arm64 => Backend::Emulated(Emulation::PreferArm64),
         (true, _) => Backend::Native,
         (_, Some(mode)) => Backend::Emulated(mode.into()),
         _ => Backend::Auto,
