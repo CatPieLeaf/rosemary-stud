@@ -351,6 +351,33 @@ fn exclude_from_fork(placed: u64, length: u64) -> Result<u64, i32> {
 }
 
 /// The placement half of [`place`]: `map(at, fixed)` makes the mapping.
+/// The lowest `align_mask`-aligned start at or above `floor` with `length`
+/// unmapped bytes after it.
+// ponytail: reads the whole map per call; keep a free-range cursor if mach
+// allocations get frequent enough to show.
+fn lowest_gap(floor: u64, length: u64, align_mask: u64) -> Option<u64> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let mut used: Vec<(u64, u64)> = maps
+        .lines()
+        .filter_map(|line| {
+            let (start, end) = line.split_whitespace().next()?.split_once('-')?;
+            Some((u64::from_str_radix(start, 16).ok()?, u64::from_str_radix(end, 16).ok()?))
+        })
+        .collect();
+    used.sort_unstable();
+    let mut at = (floor + align_mask) & !align_mask;
+    for (start, end) in used {
+        if end <= at {
+            continue;
+        }
+        if start >= at.checked_add(length)? {
+            return Some(at);
+        }
+        at = (end + align_mask) & !align_mask;
+    }
+    Some(at)
+}
+
 fn map_placed(
     address: u64,
     length: u64,
@@ -375,6 +402,16 @@ fn map_placed(
             return Err(KERN_NO_SPACE);
         }
         return Ok(mapped);
+    }
+    // XNU places an arm64 task's anywhere request first-fit from the bottom of
+    // its map, and code built for that packs those addresses (libmalloc's xzone
+    // metadata into 45 bits); Linux's top-down choice would not fit.
+    if crate::sysctl::guest_arch() == crate::sysctl::GuestArch::Arm64
+        && let Some(floor) = crate::images::program_header()
+        && let Some(at) = lowest_gap(floor, length, align_mask)
+        && let Ok(placed) = map(at, libc::MAP_FIXED_NOREPLACE)
+    {
+        return Ok(placed);
     }
     if align_mask == page() - 1 {
         return map(0, 0);
