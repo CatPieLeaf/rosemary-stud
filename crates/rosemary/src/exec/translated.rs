@@ -28,6 +28,10 @@ const RETURN_SVC: u16 = 0x2;
 /// Darwin arm64's system call instruction, `svc #0x80`.
 const SYSCALL_SVC: u16 = 0x80;
 
+/// A routed routine whose entry has no room for a stub: the call it stands for
+/// is found by the instruction's own address, and returns to x30.
+const ROUTED_SVC: u16 = 0x4;
+
 /// A thread-local variable's thunk: the address for the descriptor in x0,
 /// with every other register kept, as Darwin's tlv_get_addr does.
 const TLV_SVC: u16 = 0x3;
@@ -54,6 +58,15 @@ const fn svc(imm: u16) -> u32 {
 struct Stubs {
     base: u64,
 }
+
+/// Routed entries patched with [`ROUTED_SVC`], and their stubs' indices.
+static ROUTED: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The thread the program started on, which runs on the guest stack built for
+/// it. By kernel id, which a thread still has while its destructors run guest
+/// code.
+static MAIN_THREAD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// The process's stub page, for host addresses handed to the guest after link.
 static STUB_PAGE: std::sync::OnceLock<Stubs> = std::sync::OnceLock::new();
@@ -108,8 +121,27 @@ static HOSTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// `HOSTS` for lookups on every import call, which must not take a lock.
 static HOST_FNS: [AtomicU64; MAX_IMPORTS] = [const { AtomicU64::new(0) }; MAX_IMPORTS];
 
-/// The host functions that are `objc_msgSend`, whose arguments and result
-/// follow the method a message finds.
+/// Host functions whose signature carries an aggregate, by stub index, and
+/// their shapes from the ABI table.
+static HOST_AGGREGATE: [AtomicU8; MAX_IMPORTS] = [const { AtomicU8::new(0) }; MAX_IMPORTS];
+static AGGREGATES: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, std::sync::Arc<Vec<crate::abi::aggregate::Shape>>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// How a host function sends a message, if it does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Send {
+    None,
+    /// `objc_msgSend`: the receiver's class answers.
+    Receiver,
+    /// `objc_msgSendSuper2`: `objc_super`'s class is the sender's; its
+    /// superclass answers.
+    Super2,
+    /// `objc_msgSendSuper`: `objc_super`'s class answers.
+    Super,
+}
+
+/// The host functions that send messages, whose arguments and result follow
+/// the method a message finds.
 static HOST_SENDS: [AtomicU8; MAX_IMPORTS] = [const { AtomicU8::new(0) }; MAX_IMPORTS];
 
 /// Each host function's entry in [`STACK_ARGS`].
@@ -189,9 +221,17 @@ impl Stubs {
         if let Some(at) = STACK_ARGS.iter().position(|&(n, _)| n == name) {
             HOST_STACK_ARGS[index].store(at as u8, Ordering::Release);
         }
-        if name == "objc_msgSend" {
-            HOST_SENDS[index].store(1, Ordering::Release);
+        if let crate::abi::Lookup::Aggregate(abi) = crate::abi::table::lookup(0, name) {
+            AGGREGATES.lock().unwrap_or_else(|e| e.into_inner()).insert(index, std::sync::Arc::new(abi.shapes.clone()));
+            HOST_AGGREGATE[index].store(1, Ordering::Release);
         }
+        let send = match name {
+            "objc_msgSend" => Send::Receiver,
+            "objc_msgSendSuper2" => Send::Super2,
+            "objc_msgSendSuper" => Send::Super,
+            _ => Send::None,
+        };
+        HOST_SENDS[index].store(send as u8, Ordering::Release);
         stub
     }
 
@@ -334,6 +374,13 @@ impl Translated {
         // image binds to, so the guest's own copy cannot stand in.
         let mut dispatch = machish::resolve::SyntheticDylib::new(darwin::library::DISPATCH);
         (darwin::dispatch::MODULE.provide)(&mut exports::NonNull(&mut dispatch));
+        // Blocks too: the Objective-C runtime copies and releases them, and the
+        // block classes are its objects.
+        let mut blocks = machish::resolve::SyntheticDylib::new(darwin::library::SYSTEM_BLOCKS);
+        objc::block::provide(&mut exports::NonNull(&mut blocks));
+        for (name, class) in objc::block::data_symbols() {
+            blocks.define(&name, Resolved { addr: class, kind: SymbolKind::Data, tag: 0 });
+        }
         let runtime = crate::shims::runtime::provider();
         let platform = darwin::provider();
         let objc = crate::objc::dispatch::provider();
@@ -362,11 +409,12 @@ impl Translated {
         inner.extend(base_reexports.iter().map(|lib| lib as &dyn SymbolProvider));
         inner.push(&corecrypto);
         inner.push(&dispatch);
+        inner.push(&blocks);
         inner.push(&HostFunctions);
         let stubbing = StubbingProvider {
             inner: &inner,
             stubs: &stubs,
-            claims: &[(darwin::library::DISPATCH, &dispatch)],
+            claims: &[(darwin::library::DISPATCH, &dispatch), (darwin::library::SYSTEM_BLOCKS, &blocks)],
         };
         let providers: Vec<&dyn SymbolProvider> = vec![&stubbing];
 
@@ -426,7 +474,7 @@ impl Translated {
     }
 
     /// Run guest code at `entry` until it returns; its x0 and v0.
-    fn run(&self, entry: u64, args: &[u64], vectors: &[u64], sp: u64) -> Result<(u64, u64), VmError> {
+    fn run(&self, entry: u64, args: &[u64], vectors: &[u64], sp: u64) -> Result<super::aapcs::GuestResult, VmError> {
         let mut cpu = Cpu::new();
         for (slot, &arg) in cpu.x.iter_mut().zip(args) {
             *slot = arg;
@@ -443,6 +491,11 @@ impl Translated {
         let outer = crate::fault::set_translated_cpu(&*cpu);
         let mut failure = None;
         let mut on_exit = |cpu: &mut Cpu, exit: Exit| match exit {
+            Exit::Svc(IMPORT_SVC) if let Some((imp, receiver)) = guest_send_target(cpu) => {
+                cpu.x[0] = receiver;
+                cpu.pc = imp;
+                true
+            }
             Exit::Svc(IMPORT_SVC) => match Self::call_host(cpu) {
                 Ok(()) => true,
                 Err(e) => {
@@ -458,6 +511,29 @@ impl Translated {
                 thread_local(cpu);
                 true
             }
+            Exit::Svc(ROUTED_SVC) => {
+                let entry = cpu.pc - 4;
+                let index = ROUTED.lock().unwrap_or_else(|e| e.into_inner()).get(&entry).copied();
+                match index {
+                    Some(index) => {
+                        cpu.x[16] = index;
+                        match Translated::call_host(cpu) {
+                            Ok(()) => {
+                                cpu.pc = cpu.x[30];
+                                true
+                            }
+                            Err(e) => {
+                                failure = Some(e);
+                                false
+                            }
+                        }
+                    }
+                    None => {
+                        failure = Some(VmError::Interpret { pc: entry, what: "an unrouted svc #4".into() });
+                        false
+                    }
+                }
+            }
             Exit::Svc(RETURN_SVC) => false,
             other => {
                 let at = |va: u64| crate::fault::image_of(va).unwrap_or_else(|| format!("{va:#x}"));
@@ -471,7 +547,11 @@ impl Translated {
         };
         maclator_jit::run(&mut cpu, &mut on_exit);
         crate::fault::set_translated_cpu(outer);
-        failure.map_or(Ok((cpu.x[0], cpu.v[0][0])), Err)
+        let returned = super::aapcs::GuestResult {
+            x: [cpu.x[0], cpu.x[1]],
+            v: [cpu.v[0][0], cpu.v[1][0], cpu.v[2][0], cpu.v[3][0]],
+        };
+        failure.map_or(Ok(returned), Err)
     }
 
     // ponytail: integer and pointer arguments in x0-x5 only; floating point
@@ -503,23 +583,21 @@ impl Translated {
     fn route_to_host(&self) {
         let mach = (darwin::mach::MODULE.names)();
         self.route(darwin::library::SYSTEM_KERNEL, &mach);
-        // ponytail: guest key destructors then run as host calls into guest
-        // code at thread exit, which needs host-to-guest calls (bring-up step 3).
-        // One allocator owns the keys, so every routine that checks them is its.
-        let keys = [
-            "pthread_key_create",
-            "pthread_key_delete",
-            "pthread_key_init_np",
-            "pthread_getspecific",
-            "pthread_setspecific",
-        ];
-        self.route(darwin::library::SYSTEM_PTHREAD, &keys);
+        // Threads, their keys and their locks are darwin's: host threads that
+        // enter guest code through the translator, over the TSD both share.
+        self.route(darwin::library::SYSTEM_PTHREAD, &darwin_names_in(darwin::library::SYSTEM_PTHREAD));
         // One heap: Rosemary's functions hand the guest memory from darwin's
         // allocator, which the guest then frees.
         // ponytail: a malloc_zone_t's function pointers stay host addresses; a
         // guest calling one directly would need them as stubs.
-        let malloc = (darwin::malloc::MODULE.names)();
-        self.route(darwin::library::SYSTEM_MALLOC, &malloc);
+        self.route(darwin::library::SYSTEM_MALLOC, &darwin_names_in(darwin::library::SYSTEM_MALLOC));
+        // The kernel's spawn takes descriptors built from the guest library's
+        // own attribute objects; darwin's spawn builds and reads its own.
+        let spawn: Vec<&str> = (darwin::spawn::MODULE.names)()
+            .into_iter()
+            .filter(|name| name.starts_with("posix_spawn"))
+            .collect();
+        self.route(darwin::library::SYSTEM_KERNEL, &spawn);
     }
 
     fn route(&self, library: &str, names: &[&str]) {
@@ -559,11 +637,11 @@ impl Translated {
             if !code(entry) || !names.contains(&name) {
                 continue;
             }
-            let entry = match fits(entry) {
-                true => entry,
+            let (entry, roomy) = match fits(entry) {
+                true => (entry, true),
                 false => match branch_target(entry).filter(|&target| code(target)) {
-                    Some(target) => target,
-                    None => continue,
+                    Some(target) => (target, fits(target)),
+                    None => (entry, false),
                 },
             };
             if !patched.insert(entry) {
@@ -573,6 +651,19 @@ impl Translated {
                 continue;
             };
             let stub = self.stubs.stub_for_named(host, name);
+            if !roomy {
+                let index = (stub - self.stubs.base) / STUB_BYTES - 1;
+                ROUTED.lock().unwrap_or_else(|e| e.into_inner()).insert(entry, index);
+                let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+                let start = entry & !(page - 1);
+                let len = (entry + 4 - start) as usize;
+                unsafe {
+                    libc::mprotect(start as *mut _, len, libc::PROT_READ | libc::PROT_WRITE);
+                    (entry as *mut u32).write(svc(ROUTED_SVC));
+                    libc::mprotect(start as *mut _, len, libc::PROT_READ);
+                }
+                continue;
+            }
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
             let start = entry & !(page - 1);
             let len = (entry + STUB_BYTES - start) as usize;
@@ -605,15 +696,45 @@ impl Translated {
 
     /// A call into guest code from this thread, below whatever guest frame it
     /// is already running.
-    // ponytail: every thread shares the main guest stack; per-thread stacks come
-    // with guest threads (bring-up step 5).
     fn call_with(&self, entry: u64, args: &[u64], vectors: &[u64]) -> Result<(u64, u64), VmError> {
-        let sp = match GUEST_SP.get() {
-            0 => (self.stack.initial_rsp() + 8) & !0xf,
+        self.call_full(entry, args, vectors, &[]).map(|r| (r.x[0], r.v[0]))
+    }
+
+    /// [`call_with`], with `stack` as the bytes the callee finds at its sp.
+    fn call_full(
+        &self,
+        entry: u64,
+        args: &[u64],
+        vectors: &[u64],
+        stack: &[u8],
+    ) -> Result<super::aapcs::GuestResult, VmError> {
+        let mut sp = match GUEST_SP.get() {
+            0 if unsafe { libc::gettid() } == MAIN_THREAD.load(Ordering::Acquire) => {
+                (self.stack.initial_rsp() + 8) & !0xf
+            }
+            0 => self.thread_stack()?,
             caller => (caller - RED_ZONE) & !0xf,
         };
+        if !stack.is_empty() {
+            sp = (sp - stack.len() as u64) & !0xf;
+            unsafe { std::ptr::copy_nonoverlapping(stack.as_ptr(), sp as *mut u8, stack.len()) };
+        }
         let _darwin = darwin::tls::DarwinThread::enter();
         self.run(entry, args, vectors, sp)
+    }
+
+    /// The top of this thread's own guest stack, as large as the main thread's.
+    // ponytail: a thread's stack outlives it; reuse them if threads churn.
+    fn thread_stack(&self) -> Result<u64, VmError> {
+        thread_local! {
+            static TOP: Cell<u64> = const { Cell::new(0) };
+        }
+        if TOP.get() == 0 {
+            let range = self.stack.range();
+            let stack = Box::leak(Box::new(GuestStack::bare((range.end - range.start) as usize)?));
+            TOP.set((stack.initial_rsp() + 8) & !0xf);
+        }
+        Ok(TOP.get())
     }
 
     fn call_host(cpu: &mut Cpu) -> Result<(), VmError> {
@@ -621,12 +742,33 @@ impl Translated {
             pc: cpu.pc,
             what: format!("import stub {} has no host function", cpu.x[16]),
         })?;
-        if HOST_SENDS[cpu.x[16] as usize].load(Ordering::Acquire) != 0
-            && let Some(shapes) = aggregate_send(cpu.x[0], cpu.x[1])
+        if HOST_AGGREGATE[cpu.x[16] as usize].load(Ordering::Acquire) != 0 {
+            let shapes = AGGREGATES.lock().unwrap_or_else(|e| e.into_inner()).get(&(cpu.x[16] as usize)).cloned();
+            if let Some(shapes) = shapes {
+                let caller_sp = GUEST_SP.replace(cpu.x[31]);
+                let caller_lr = GUEST_LR.replace(cpu.x[30]);
+                let done = super::aapcs::call(cpu, host, &shapes);
+                GUEST_SP.set(caller_sp);
+                GUEST_LR.set(caller_lr);
+                return done.map_err(|what| VmError::Interpret { pc: cpu.pc, what: what.to_string() });
+            }
+        }
+        let send = HOST_SENDS[cpu.x[16] as usize].load(Ordering::Acquire);
+        if let Some(class) = sender_class(send, cpu.x[0])
+            && let Some((method, shapes)) = aggregate_send(class, cpu.x[1])
         {
+            // A super send names `struct objc_super { receiver, class }`; the
+            // implementation itself takes the receiver.
+            if send != Send::Receiver as u8 {
+                cpu.x[0] = unsafe { (cpu.x[0] as *const u64).read() };
+            }
+            // The method's own implementation, which takes an indirect result's
+            // address first as SysV wants; objc_msgSend would read it as the
+            // receiver.
+            let imp = unsafe { crate::objc::host::method_getImplementation(method as crate::objc::host::Method) };
             let caller_sp = GUEST_SP.replace(cpu.x[31]);
             let caller_lr = GUEST_LR.replace(cpu.x[30]);
-            let done = super::aapcs::call(cpu, host, &shapes);
+            let done = super::aapcs::call(cpu, imp as usize as u64, &shapes);
             GUEST_SP.set(caller_sp);
             GUEST_LR.set(caller_lr);
             return done.map_err(|what| VmError::Interpret { pc: cpu.pc, what: what.to_string() });
@@ -691,6 +833,7 @@ impl Execution for Translated {
     }
 
     fn prepare(&self) -> Result<(), VmError> {
+        MAIN_THREAD.store(unsafe { libc::gettid() }, Ordering::Release);
         ACTIVE.store(self as *const Translated as *mut Translated, Ordering::Release);
         // The base's libSystem has no initializer, so this does the start of
         // Apple's libSystem_initializer: the kernel, platform and pthread layers,
@@ -711,15 +854,26 @@ impl Execution for Translated {
             let functions = Box::leak(Box::new(functions)).as_ptr() as u64;
             self.call(init, &[functions, envp, apple, 0])?;
         }
+        // libxpc's start, which libSystem's initializer runs on a Mac and the
+        // base has no library for: the task's bootstrap port.
+        if let Some(at) = guest("bootstrap_port") {
+            use darwin::mach::{space::TASK_SELF, task};
+            let mut port = 0;
+            if unsafe { task::task_get_special_port(TASK_SELF, task::TASK_BOOTSTRAP_PORT, &mut port) } == 0 {
+                unsafe { (at as *mut u32).write(port) };
+            }
+        }
         for name in ["__libplatform_init", "__pthread_init"] {
             if let Some(init) = guest(name) {
                 self.call(init, &[0, envp, apple, 0])?;
             }
         }
         if let Some(init) = guest("_libc_initializer") {
-            // Version 1 of _libc_functions, no fork handlers; and the
+            // Version 1 of _libc_functions, with libSystem's fork hooks; and the
             // ProgramVars dyld would keep for the program.
-            let functions = Box::leak(Box::new([1u64, 0, 0, 0, 0])).as_ptr() as u64;
+            let hook = |f: extern "C" fn()| self.stubs.stub_for(f as *const () as u64);
+            let functions = [1, hook(fork_prepare), hook(fork_parent), hook(fork_child), 0];
+            let functions = Box::leak(Box::new(functions)).as_ptr() as u64;
             let vars = self.program_vars();
             self.call(init, &[functions, envp, apple, vars])?;
         }
@@ -769,6 +923,9 @@ extern "C" fn host_svc(cpu: *mut Cpu, imm: u32, _next: u64) -> u64 {
     // SAFETY: the JIT passes the Cpu of the thread it is running.
     let cpu = unsafe { &mut *cpu };
     match imm as u16 {
+        // A send to a guest method continues at the method itself, which only
+        // the exit path can do.
+        IMPORT_SVC if guest_send_target(cpu).is_some() => 0,
         IMPORT_SVC => Translated::call_host(cpu).is_ok() as u64,
         SYSCALL_SVC => {
             syscall(cpu);
@@ -810,6 +967,12 @@ impl crate::objc::Realizer for Translated {
         &self,
         m: &machish::extensions::objc::ObjcMethod,
     ) -> Result<(u64, Option<&'static str>), &'static str> {
+        if let Ok(signature) = crate::objc::encoding::signature(&m.types)
+            && signature.shapes.iter().any(|s| matches!(s, crate::abi::aggregate::Shape::Struct(_)))
+        {
+            let shapes = std::sync::Arc::new(signature.shapes);
+            GUEST_METHODS.lock().unwrap_or_else(|e| e.into_inner()).insert(m.imp, shapes);
+        }
         Ok((m.imp, None))
     }
 
@@ -820,19 +983,52 @@ impl crate::objc::Realizer for Translated {
     }
 }
 
-/// The argument and result shapes of the method `receiver` answers `sel` with,
-/// when any of them is an aggregate the register map cannot carry.
-// ponytail: one lock per send; per-thread caches if sends show up in profiles.
-fn aggregate_send(receiver: u64, sel: u64) -> Option<std::sync::Arc<Vec<crate::abi::aggregate::Shape>>> {
-    use crate::abi::aggregate::Shape;
-    use crate::objc::host;
-    type Shapes = Option<std::sync::Arc<Vec<Shape>>>;
-    static KNOWN: std::sync::LazyLock<Mutex<std::collections::HashMap<(u64, u64), Shapes>>> =
-        std::sync::LazyLock::new(Default::default);
-    if receiver == 0 {
+/// Where a guest's message send goes when the method it finds is guest code,
+/// and the receiver it takes: a jump there with every register as the caller
+/// set it, as objc_msgSend's own tail call is, so no calling convention is
+/// crossed and nothing (such as a C++ result's x8) is lost on the way.
+fn guest_send_target(cpu: &Cpu) -> Option<(u64, u64)> {
+    let send = HOST_SENDS.get(cpu.x[16] as usize)?.load(Ordering::Acquire);
+    let class = sender_class(send, cpu.x[0])?;
+    let imp = unsafe {
+        crate::objc::host::class_getMethodImplementation(class as crate::objc::host::Class, cpu.x[1] as crate::objc::host::Sel)
+    } as usize as u64;
+    let images = GUEST_CODE.get()?.get(1..)?;
+    if !images.iter().any(|&(start, end)| (start..end).contains(&imp)) {
         return None;
     }
-    let class = unsafe { host::object_getClass(receiver as host::Class) } as u64;
+    let receiver = match send == Send::Receiver as u8 {
+        true => cpu.x[0],
+        false => unsafe { (cpu.x[0] as *const u64).read() },
+    };
+    Some((imp, receiver))
+}
+
+/// The class whose method a send by `send` with first argument `x0` runs.
+fn sender_class(send: u8, x0: u64) -> Option<u64> {
+    use crate::objc::host;
+    if x0 == 0 {
+        return None;
+    }
+    let read = |at: u64| unsafe { (at as *const u64).read() };
+    let class = match send {
+        s if s == Send::Receiver as u8 => (unsafe { host::object_getClass(x0 as host::Class) }) as u64,
+        s if s == Send::Super2 as u8 => (unsafe { host::class_getSuperclass(read(x0 + 8) as host::Class) }) as u64,
+        s if s == Send::Super as u8 => read(x0 + 8),
+        _ => return None,
+    };
+    (class != 0).then_some(class)
+}
+
+/// The method `class` answers `sel` with, and its argument and result shapes,
+/// when any of them is an aggregate the register map cannot carry.
+// ponytail: one lock per send; per-thread caches if sends show up in profiles.
+fn aggregate_send(class: u64, sel: u64) -> Option<(u64, std::sync::Arc<Vec<crate::abi::aggregate::Shape>>)> {
+    use crate::abi::aggregate::Shape;
+    use crate::objc::host;
+    type Shapes = Option<(u64, std::sync::Arc<Vec<Shape>>)>;
+    static KNOWN: std::sync::LazyLock<Mutex<std::collections::HashMap<(u64, u64), Shapes>>> =
+        std::sync::LazyLock::new(Default::default);
     if let Some(known) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get(&(class, sel)) {
         return known.clone();
     }
@@ -851,11 +1047,17 @@ fn aggregate_send(receiver: u64, sel: u64) -> Option<std::sync::Arc<Vec<crate::a
             .shapes
             .iter()
             .any(|s| matches!(s, Shape::Struct(_)))
-            .then(|| std::sync::Arc::new(signature.shapes))
+            .then(|| (method as u64, std::sync::Arc::new(signature.shapes)))
     })();
     KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert((class, sel), shapes.clone());
     shapes
 }
+
+/// Guest methods whose signature carries an aggregate, by implementation: a
+/// host call into one needs its arguments laid out for AAPCS64.
+static GUEST_METHODS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<u64, std::sync::Arc<Vec<crate::abi::aggregate::Shape>>>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// The running translated program, for host calls into its code.
 static ACTIVE: std::sync::atomic::AtomicPtr<Translated> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
@@ -891,7 +1093,7 @@ unsafe extern "C" fn host_entry() {
     core::arch::naked_asm!(
         "push rbp",
         "mov rbp, rsp",
-        "sub rsp, 0x80",
+        "sub rsp, 0x90",
         "mov [rsp], rdi",
         "mov [rsp + 0x08], rsi",
         "mov [rsp + 0x10], rdx",
@@ -912,6 +1114,8 @@ unsafe extern "C" fn host_entry() {
         "call {enter}",
         "mov rax, [rsp + 0x70]",
         "movsd xmm0, [rsp + 0x78]",
+        "mov rdx, [rsp + 0x80]",
+        "movsd xmm1, [rsp + 0x88]",
         "leave",
         "ret",
         enter = sym enter,
@@ -919,19 +1123,41 @@ unsafe extern "C" fn host_entry() {
 }
 
 /// [`host_entry`]'s frame: six integer arguments, eight vector ones, then the
-/// two results. `stack` is the caller's stack arguments, the 7th integer on.
+/// results: rax, xmm0, rdx, xmm1. `stack` is the caller's stack arguments, the 7th integer on.
 // ponytail: past eight integer arguments the guest would want them on its own
 // stack; no callback has needed that yet.
-extern "C" fn enter(target: u64, frame: *mut [u64; 16], stack: *const u64) {
+extern "C" fn enter(target: u64, frame: *mut [u64; 18], stack: *const u64) {
     let frame = unsafe { &mut *frame };
-    let stack = unsafe { std::slice::from_raw_parts(stack, 2) };
-    let args = [frame[0], frame[1], frame[2], frame[3], frame[4], frame[5], stack[0], stack[1]];
     let translated = ACTIVE.load(Ordering::Acquire);
     if translated.is_null() {
         eprintln!("rosemary: the host called guest code at {target:#x} before the program started");
         std::process::abort();
     }
-    match unsafe { &*translated }.call_with(target, &args, &frame[6..14]) {
+    let translated = unsafe { &*translated };
+    let method = GUEST_METHODS.lock().unwrap_or_else(|e| e.into_inner()).get(&target).cloned();
+    if let Some(shapes) = method {
+        let ints: [u64; 6] = frame[0..6].try_into().unwrap();
+        let sse: [u64; 8] = frame[6..14].try_into().unwrap();
+        let run = |call: &super::aapcs::GuestCall| {
+            translated.call_full(target, &call.x, &call.v, &call.stack).map_err(|e| e.to_string())
+        };
+        match super::aapcs::from_host(&shapes, &ints, &sse, stack, run) {
+            Ok(out) => {
+                frame[14] = out.rax;
+                frame[15] = out.xmm0;
+                frame[16] = out.rdx;
+                frame[17] = out.xmm1;
+            }
+            Err(e) => {
+                eprintln!("rosemary: guest method {target:#x}, called by the host: {e}");
+                std::process::abort();
+            }
+        }
+        return;
+    }
+    let stack = unsafe { std::slice::from_raw_parts(stack, 2) };
+    let args = [frame[0], frame[1], frame[2], frame[3], frame[4], frame[5], stack[0], stack[1]];
+    match translated.call_with(target, &args, &frame[6..14]) {
         Ok((x0, v0)) => {
             frame[14] = x0;
             frame[15] = v0;
@@ -943,8 +1169,98 @@ extern "C" fn enter(target: u64, frame: *mut [u64; 16], stack: *const u64) {
     }
 }
 
+/// Every routine darwin implements for `library`, whichever module defines it.
+fn darwin_names_in(library: &str) -> Vec<&'static str> {
+    darwin::implemented_names()
+        .into_iter()
+        .filter(|name| darwin::library_of(name) == Some(library))
+        .collect()
+}
+
+/// libSystem's fork hooks, which a Mac's libSystem.B carries and the base's
+/// does not: each library's handlers, in libSystem's order. libmalloc is
+/// darwin's here; libpthread and Mach are the guest's.
+extern "C" fn fork_prepare() {
+    run_guest_hooks(&["__pthread_atfork_prepare_handlers"]);
+    host_hook("_malloc_fork_prepare");
+    run_guest_hooks(&["__pthread_atfork_prepare"]);
+}
+
+extern "C" fn fork_parent() {
+    run_guest_hooks(&["__pthread_atfork_parent"]);
+    host_hook("_malloc_fork_parent");
+    run_guest_hooks(&["__pthread_atfork_parent_handlers"]);
+}
+
+extern "C" fn fork_child() {
+    run_guest_hooks(&["__pthread_atfork_child", "__mach_fork_child"]);
+    host_hook("_malloc_fork_child");
+    run_guest_hooks(&["__pthread_atfork_child_handlers"]);
+}
+
+fn run_guest_hooks(names: &[&str]) {
+    let translated = ACTIVE.load(Ordering::Acquire);
+    if translated.is_null() {
+        return;
+    }
+    for name in names {
+        if let Some(hook) = crate::dyld::global_symbol(name) {
+            let _ = unsafe { &*translated }.call_with(hook, &[], &[]);
+        }
+    }
+}
+
+fn host_hook(name: &str) {
+    if let Some(f) = darwin::own_symbol(name) {
+        let f: unsafe extern "C" fn() = unsafe { std::mem::transmute(f as usize as *const ()) };
+        unsafe { f() };
+    }
+}
+
+/// XNU's pipe: both descriptors come back in registers, x0 and x1.
+fn pipe(cpu: &mut Cpu) {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        cpu.x[0] = darwin::errno::from_host(error) as u64;
+        cpu.cf = 1;
+        return;
+    }
+    cpu.x[0] = fds[0] as u32 as u64;
+    cpu.x[1] = fds[1] as u32 as u64;
+    cpu.cf = 0;
+}
+
+/// XNU's fork: the pid in x0 and, in x1, whether this is the child, which
+/// libsystem_kernel's wrapper branches on.
+fn fork(cpu: &mut Cpu) {
+    let Some(f) = darwin::own_symbol("fork") else {
+        cpu.x[0] = libc::ENOSYS as u64;
+        cpu.cf = 1;
+        return;
+    };
+    let f: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(f as usize as *const ()) };
+    match unsafe { f() } {
+        -1 => {
+            cpu.x[0] = darwin::errno::guest_errno() as u64;
+            cpu.cf = 1;
+        }
+        pid => {
+            cpu.x[0] = pid as u32 as u64;
+            cpu.x[1] = (pid == 0) as u64;
+            cpu.cf = 0;
+        }
+    }
+}
+
 /// Darwin returns a failed system call's errno in x0 with the carry flag set.
 fn syscall(cpu: &mut Cpu) {
+    if cpu.x[16] == u64::from(darwin::syscall::numbers::bsd::SYS_fork) {
+        return fork(cpu);
+    }
+    if cpu.x[16] == u64::from(darwin::syscall::numbers::bsd::SYS_pipe) {
+        return pipe(cpu);
+    }
     // XNU's arm64 platform_syscall: x3 picks the call, and the two that touch the
     // thread's TSD base are this CPU's own register.
     if cpu.x[16] == PLATFORM_SYSCALL {

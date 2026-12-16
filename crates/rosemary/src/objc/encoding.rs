@@ -1,5 +1,5 @@
 use crate::abi::ArgType as T;
-use crate::abi::aggregate::{Aggregate, Leaf, Shape, width_of};
+use crate::abi::aggregate::{Aggregate, Leaf, Shape, is_fp, width_of};
 
 /// A method signature, as [`crate::abi::marshal::call_shapes`] wants it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,7 +245,7 @@ fn group(b: &[u8], at: &mut usize, depth: usize) -> Result<Aggregate, &'static s
     let close = match open {
         b'{' => b'}',
         b'[' => b']',
-        b'(' => return Err("a union's members overlap, so its eightbytes are undecidable"),
+        b'(' => b')',
         _ => return Err("an aggregate encoding does not begin with a delimiter"),
     };
     *at += 1;
@@ -296,9 +296,18 @@ fn group(b: &[u8], at: &mut usize, depth: usize) -> Result<Aggregate, &'static s
         }
     }
 
+    let mut members = Vec::new();
+    let mut bits = 0usize;
     while let Some(&c) = b.get(*at) {
         if c == close {
             *at += 1;
+            members.extend(bitfield_storage(bits));
+            if open == b'(' {
+                return union_of(&members);
+            }
+            for member in &members {
+                place(&mut agg, member)?;
+            }
             agg.size = agg.size.next_multiple_of(agg.align);
             return Ok(agg);
         }
@@ -307,10 +316,56 @@ fn group(b: &[u8], at: &mut usize, depth: usize) -> Result<Aggregate, &'static s
             skip_quoted(b, at);
             continue;
         }
-        let member = one_member(b, at, depth)?;
-        place(&mut agg, &member)?;
+        if c == b'b' {
+            *at += 1;
+            let start = *at;
+            while b.get(*at).is_some_and(u8::is_ascii_digit) {
+                *at += 1;
+            }
+            let width: usize = std::str::from_utf8(&b[start..*at])
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .ok_or("a bitfield in the type encoding has no width")?;
+            bits += width;
+            continue;
+        }
+        members.extend(bitfield_storage(std::mem::take(&mut bits)));
+        members.push(one_member(b, at, depth)?);
     }
     Err("an unterminated aggregate in the type encoding")
+}
+
+/// The bytes a run of `bits` bitfields occupies.
+// FIXME (ACCURACY): an encoding drops a bitfield's declared type, so the run is
+// packed into bytes right after the member before it, which is where clang puts
+// runs that fill their own storage, as libc++'s string's do.
+fn bitfield_storage(bits: usize) -> Option<Aggregate> {
+    (bits != 0).then(|| {
+        let size = bits.div_ceil(8);
+        Aggregate {
+            size,
+            align: 1,
+            leaves: (0..size).map(|offset| Leaf { ty: T::UnsignedByte, offset }).collect(),
+        }
+    })
+}
+
+/// A union with no floating-point member: integer data the size of its largest
+/// member. One with floating-point members has no single class to give it.
+fn union_of(members: &[Aggregate]) -> Result<Aggregate, &'static str> {
+    if members.iter().flat_map(|m| &m.leaves).any(|l| is_fp(l.ty)) {
+        return Err("a union with floating-point members has no single register class");
+    }
+    let align = members.iter().map(|m| m.align).max().unwrap_or(1);
+    let size = members.iter().map(|m| m.size).max().unwrap_or(0).next_multiple_of(align);
+    let leaves = (0..size)
+        .step_by(8)
+        .map(|offset| match size - offset {
+            8.. => Leaf { ty: T::UnsignedDoubleword, offset },
+            _ => Leaf { ty: T::UnsignedByte, offset },
+        })
+        .collect();
+    Ok(Aggregate { size, align, leaves })
 }
 
 /// One member of a struct or one element of an array, as an aggregate of its
@@ -357,6 +412,16 @@ fn expect(b: &[u8], at: &mut usize, c: u8) -> Result<(), &'static str> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_libcxx_string_is_twenty_four_bytes_of_integers() {
+        let encoding = "{basic_string<char, std::char_traits<char>, std::allocator<char>>={?=(__rep={__short=[23c]b7b1}{__long=*Qb63b1})}}16@0:8";
+        let sig = signature(encoding).expect("parses");
+        let Shape::Struct(string) = &sig.shapes[0] else { panic!("a struct return") };
+        assert_eq!(string.size, 24);
+        assert!(string.leaves.iter().all(|l| !is_fp(l.ty)));
+    }
+
     use super::*;
 
     fn types(encoding: &str) -> Vec<T> {

@@ -904,7 +904,9 @@ fn interp_block(cpu: &mut Cpu, on_exit: &mut OnExit) -> bool {
 }
 
 pub fn run(cpu: &mut Cpu, mut on_exit: OnExit) {
-    if !JIT_ENABLED.load(Ordering::Relaxed) {
+    // A thread's last destructors can run guest code after its JIT state is
+    // gone; the interpreter needs none.
+    if !JIT_ENABLED.load(Ordering::Relaxed) || HOT.try_with(|_| ()).is_err() {
         while interp_block(cpu, &mut on_exit) {}
         return;
     }

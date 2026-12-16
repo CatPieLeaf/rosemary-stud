@@ -264,6 +264,229 @@ pub fn call(cpu: &mut Cpu, host: u64, shapes: &[Shape]) -> Result<(), &'static s
     Ok(())
 }
 
+/// An arm64 call to make for a SysV caller: registers, the bytes its stack
+/// arguments start with, and the indirect-result address.
+pub struct GuestCall {
+    pub x: [u64; 9],
+    pub v: [u64; 8],
+    pub stack: Vec<u8>,
+    /// Copies of aggregates the guest receives by reference, alive for the call.
+    _kept: Vec<Vec<u8>>,
+}
+
+/// What the arm64 callee left: x0, x1 and v0..v3.
+pub struct GuestResult {
+    pub x: [u64; 2],
+    pub v: [u64; 4],
+}
+
+/// SysV's result registers.
+#[derive(Default)]
+pub struct HostResult {
+    pub rax: u64,
+    pub rdx: u64,
+    pub xmm0: u64,
+    pub xmm1: u64,
+}
+
+/// Reads arguments where a SysV caller put them.
+struct HostArgs<'a> {
+    ints: &'a [u64],
+    sse: &'a [u64],
+    stack: *const u64,
+    ngrn: usize,
+    nsrn: usize,
+    words: usize,
+}
+
+impl HostArgs<'_> {
+    fn stack_word(&mut self) -> u64 {
+        self.words += 1;
+        unsafe { self.stack.add(self.words - 1).read() }
+    }
+
+    fn int(&mut self) -> u64 {
+        match self.ints.get(self.ngrn) {
+            Some(&value) => {
+                self.ngrn += 1;
+                value
+            }
+            None => self.stack_word(),
+        }
+    }
+
+    fn fp(&mut self) -> u64 {
+        match self.sse.get(self.nsrn) {
+            Some(&value) => {
+                self.nsrn += 1;
+                value
+            }
+            None => self.stack_word(),
+        }
+    }
+
+    fn take(&mut self, shape: &Shape) -> Result<Vec<u8>, &'static str> {
+        let a = match shape {
+            Shape::Scalar(t) if is_fp(*t) => return Ok(self.fp().to_le_bytes().to_vec()),
+            Shape::Scalar(_) => return Ok(self.int().to_le_bytes().to_vec()),
+            Shape::Struct(a) => a,
+        };
+        let count = a.size.next_multiple_of(8) / 8;
+        let mut image: Vec<u8> = match a.host_class()? {
+            HostClass::Eightbytes { first, second } => {
+                let classes: Vec<Eightbyte> = std::iter::once(first).chain(second).collect();
+                let ints = classes.iter().filter(|&&c| c == Eightbyte::Integer).count();
+                let fits = self.ngrn + ints <= self.ints.len()
+                    && self.nsrn + (classes.len() - ints) <= self.sse.len();
+                match fits {
+                    true => classes
+                        .iter()
+                        .flat_map(|class| match class {
+                            Eightbyte::Integer => self.int(),
+                            Eightbyte::Sse => self.fp(),
+                        }.to_le_bytes())
+                        .collect(),
+                    false => (0..count).flat_map(|_| self.stack_word().to_le_bytes()).collect(),
+                }
+            }
+            _ => (0..count).flat_map(|_| self.stack_word().to_le_bytes()).collect(),
+        };
+        image.truncate(a.size);
+        Ok(image)
+    }
+}
+
+/// Lays arguments out the way Darwin's AAPCS64 wants them.
+#[derive(Default)]
+struct GuestArgs {
+    x: [u64; 9],
+    v: [u64; 8],
+    ngrn: usize,
+    nsrn: usize,
+    stack: Vec<u8>,
+    kept: Vec<Vec<u8>>,
+}
+
+impl GuestArgs {
+    fn push_stack(&mut self, image: &[u8], size: usize, align: usize) {
+        let at = self.stack.len().next_multiple_of(align.max(1));
+        self.stack.resize(at, 0);
+        let mut value = image.to_vec();
+        value.resize(size, 0);
+        self.stack.extend(value);
+    }
+
+    fn place(&mut self, shape: &Shape, image: &[u8]) {
+        let word = |at: usize| words(&image[at.min(image.len())..]).next().unwrap_or(0);
+        let a = match shape {
+            Shape::Scalar(t) if is_fp(*t) && self.nsrn < 8 => {
+                self.v[self.nsrn] = word(0);
+                self.nsrn += 1;
+                return;
+            }
+            Shape::Scalar(t) if !is_fp(*t) && self.ngrn < 8 => {
+                self.x[self.ngrn] = word(0);
+                self.ngrn += 1;
+                return;
+            }
+            Shape::Scalar(t) => return self.push_stack(image, width_of(*t), width_of(*t)),
+            Shape::Struct(a) => a,
+        };
+        let size = a.size.next_multiple_of(8);
+        if let Some((leaf, count)) = hfa(a) {
+            if self.nsrn + count <= 8 {
+                for l in &a.leaves {
+                    let mut bits = [0u8; 8];
+                    bits[..width_of(leaf)].copy_from_slice(&image[l.offset..l.offset + width_of(leaf)]);
+                    self.v[self.nsrn] = u64::from_le_bytes(bits);
+                    self.nsrn += 1;
+                }
+                return;
+            }
+            self.nsrn = 8;
+            return self.push_stack(image, size, 8);
+        }
+        if a.size <= 16 {
+            let count = size / 8;
+            if self.ngrn + count <= 8 {
+                for w in words(image) {
+                    self.x[self.ngrn] = w;
+                    self.ngrn += 1;
+                }
+                return;
+            }
+            self.ngrn = 8;
+            return self.push_stack(image, size, 8);
+        }
+        let copy = image.to_vec();
+        let at = copy.as_ptr() as u64;
+        self.kept.push(copy);
+        self.place(&Shape::Scalar(T::Pointer), &at.to_le_bytes());
+    }
+}
+
+/// A SysV call into arm64 code whose signature is `shapes`: the guest's
+/// arguments, then, from what `run` returns, the SysV result.
+pub fn from_host(
+    shapes: &[Shape],
+    ints: &[u64; 6],
+    sse: &[u64; 8],
+    stack: *const u64,
+    run: impl FnOnce(&GuestCall) -> Result<GuestResult, String>,
+) -> Result<HostResult, String> {
+    let (ret, args) = shapes.split_first().ok_or("a signature with no return type")?;
+    let indirect = matches!(ret, Shape::Struct(a) if matches!(a.host_class(), Ok(HostClass::Indirect)));
+    let mut host = HostArgs { ints, sse, stack, ngrn: indirect as usize, nsrn: 0, words: 0 };
+    let mut guest = GuestArgs::default();
+    for shape in args {
+        let image = host.take(shape)?;
+        guest.place(shape, &image);
+    }
+    if indirect {
+        guest.x[8] = ints[0];
+    }
+    let call = GuestCall { x: guest.x, v: guest.v, stack: guest.stack, _kept: guest.kept };
+    let back = run(&call)?;
+    let mut out = HostResult::default();
+    match ret {
+        Shape::Scalar(T::None) => {}
+        Shape::Scalar(t) if is_fp(*t) => out.xmm0 = back.v[0],
+        Shape::Scalar(_) => out.rax = back.x[0],
+        Shape::Struct(_) if indirect => out.rax = ints[0],
+        Shape::Struct(a) => {
+            let mut image: Vec<u8> = match hfa(a) {
+                Some((leaf, _)) => {
+                    let mut image = vec![0u8; a.size];
+                    for (i, l) in a.leaves.iter().enumerate() {
+                        let bits = back.v[i].to_le_bytes();
+                        image[l.offset..l.offset + width_of(leaf)].copy_from_slice(&bits[..width_of(leaf)]);
+                    }
+                    image
+                }
+                None => back.x.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            image.resize(16, 0);
+            let HostClass::Eightbytes { first, second } = a.host_class()? else {
+                return Err("a register-returned aggregate with no eightbytes".into());
+            };
+            let (mut ints, mut sse) = (0, 0);
+            for (class, word) in std::iter::once(first).chain(second).zip(words(&image)) {
+                match class {
+                    Eightbyte::Integer => {
+                        *[&mut out.rax, &mut out.rdx][ints] = word;
+                        ints += 1;
+                    }
+                    Eightbyte::Sse => {
+                        *[&mut out.xmm0, &mut out.xmm1][sse] = word;
+                        sse += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +519,21 @@ mod tests {
         call(&mut cpu, grow as *const () as u64, &sig.shapes).unwrap();
         let got: Vec<f64> = (0..4).map(|i| f64::from_bits(cpu.v[i][0])).collect();
         assert_eq!(got, [0.5, 1.5, 31.0, 41.0]);
+    }
+
+    #[test]
+    fn a_sysv_rect_argument_reaches_the_guest_in_four_vector_registers() {
+        let sig = signature("{CGSize=dd}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16").unwrap();
+        // SysV passes the 32-byte rect on the stack, by value.
+        let stack = [1.0f64, 2.0, 3.0, 4.0].map(f64::to_bits);
+        let ints = [7, 9, 0, 0, 0, 0];
+        let out = from_host(&sig.shapes, &ints, &[0; 8], stack.as_ptr(), |call| {
+            assert_eq!(&call.x[..2], &[7, 9]);
+            assert_eq!(call.v[..4], stack);
+            Ok(GuestResult { x: [0; 2], v: [call.v[2], call.v[3], 0, 0] })
+        })
+        .unwrap();
+        assert_eq!([f64::from_bits(out.xmm0), f64::from_bits(out.xmm1)], [3.0, 4.0]);
     }
 
     #[test]

@@ -37,7 +37,7 @@ pub extern "C" fn mach_thread_self() -> Name {
 }
 
 /// `TASK_BOOTSTRAP_PORT`, the only special port anything here answers for.
-const TASK_BOOTSTRAP_PORT: i32 = 4;
+pub const TASK_BOOTSTRAP_PORT: i32 = 4;
 
 /// `kern_return_t task_get_special_port(task_t, int which, mach_port_t *)`
 ///

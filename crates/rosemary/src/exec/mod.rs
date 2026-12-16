@@ -110,7 +110,11 @@ impl Engine {
         if slices.iter().any(native::runnable) {
             return Some(Engine::Native);
         }
-        slices.iter().any(emulatable).then_some(Engine::Emulated)
+        if slices.iter().any(emulatable) {
+            return Some(Engine::Emulated);
+        }
+        // An arm64-only program, such as one an arm64 guest spawns.
+        slices.iter().any(translatable).then_some(Engine::Translated)
     }
 
     /// Why this backend cannot run `bytes`, as a sentence naming what was found.
