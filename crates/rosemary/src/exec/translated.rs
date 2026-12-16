@@ -84,6 +84,18 @@ fn host_code(addr: u64) -> bool {
     })
 }
 
+/// Whether an arm64 program is running under the translator.
+pub fn running() -> bool {
+    !ACTIVE.load(Ordering::Acquire).is_null()
+}
+
+/// The guest's stack pointer for the host call this thread is making: where an
+/// arm64 caller left its variadic arguments, one 8-byte slot each.
+pub fn guest_stack_args() -> Option<u64> {
+    let sp = GUEST_SP.get();
+    (sp != 0).then_some(sp)
+}
+
 /// The guest's return address for the host call this thread is making.
 pub fn guest_return_address() -> Option<u64> {
     let lr = GUEST_LR.get();
@@ -95,6 +107,10 @@ static HOSTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// `HOSTS` for lookups on every import call, which must not take a lock.
 static HOST_FNS: [AtomicU64; MAX_IMPORTS] = [const { AtomicU64::new(0) }; MAX_IMPORTS];
+
+/// The host functions that are `objc_msgSend`, whose arguments and result
+/// follow the method a message finds.
+static HOST_SENDS: [AtomicU8; MAX_IMPORTS] = [const { AtomicU8::new(0) }; MAX_IMPORTS];
 
 /// Each host function's entry in [`STACK_ARGS`].
 static HOST_STACK_ARGS: [AtomicU8; MAX_IMPORTS] = [const { AtomicU8::new(0) }; MAX_IMPORTS];
@@ -169,9 +185,12 @@ impl Stubs {
     fn stub_for_named(&self, host: u64, name: &str) -> u64 {
         let stub = self.stub_for(host);
         let name = name.strip_prefix('_').unwrap_or(name);
+        let index = ((stub - self.base) / STUB_BYTES - 1) as usize;
         if let Some(at) = STACK_ARGS.iter().position(|&(n, _)| n == name) {
-            let index = (stub - self.base) / STUB_BYTES - 1;
-            HOST_STACK_ARGS[index as usize].store(at as u8, Ordering::Release);
+            HOST_STACK_ARGS[index].store(at as u8, Ordering::Release);
+        }
+        if name == "objc_msgSend" {
+            HOST_SENDS[index].store(1, Ordering::Release);
         }
         stub
     }
@@ -602,6 +621,16 @@ impl Translated {
             pc: cpu.pc,
             what: format!("import stub {} has no host function", cpu.x[16]),
         })?;
+        if HOST_SENDS[cpu.x[16] as usize].load(Ordering::Acquire) != 0
+            && let Some(shapes) = aggregate_send(cpu.x[0], cpu.x[1])
+        {
+            let caller_sp = GUEST_SP.replace(cpu.x[31]);
+            let caller_lr = GUEST_LR.replace(cpu.x[30]);
+            let done = super::aapcs::call(cpu, host, &shapes);
+            GUEST_SP.set(caller_sp);
+            GUEST_LR.set(caller_lr);
+            return done.map_err(|what| VmError::Interpret { pc: cpu.pc, what: what.to_string() });
+        }
         // SAFETY: the address a provider resolved for a function import.
         let mut stack = [0u64; 8];
         let mut at = cpu.x[31];
@@ -699,6 +728,7 @@ impl Execution for Translated {
         }
         // libobjc's own start, which libSystem's initializer runs next on a Mac.
         if crate::frameworks::using_builtin() {
+            crate::shims::variadic::install();
             crate::objc::realize_program(self)?;
         }
         Ok(())
@@ -788,6 +818,43 @@ impl crate::objc::Realizer for Translated {
     fn class_value(&self, rt: &crate::objc::ObjcRuntime, guest_va: u64) -> u64 {
         rt.host_or(guest_va)
     }
+}
+
+/// The argument and result shapes of the method `receiver` answers `sel` with,
+/// when any of them is an aggregate the register map cannot carry.
+// ponytail: one lock per send; per-thread caches if sends show up in profiles.
+fn aggregate_send(receiver: u64, sel: u64) -> Option<std::sync::Arc<Vec<crate::abi::aggregate::Shape>>> {
+    use crate::abi::aggregate::Shape;
+    use crate::objc::host;
+    type Shapes = Option<std::sync::Arc<Vec<Shape>>>;
+    static KNOWN: std::sync::LazyLock<Mutex<std::collections::HashMap<(u64, u64), Shapes>>> =
+        std::sync::LazyLock::new(Default::default);
+    if receiver == 0 {
+        return None;
+    }
+    let class = unsafe { host::object_getClass(receiver as host::Class) } as u64;
+    if let Some(known) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get(&(class, sel)) {
+        return known.clone();
+    }
+    let shapes = (|| {
+        let method = unsafe { host::class_getInstanceMethod(class as host::Class, sel as host::Sel) };
+        if method.is_null() {
+            return None;
+        }
+        let encoding = unsafe { host::method_getTypeEncoding(method) };
+        if encoding.is_null() {
+            return None;
+        }
+        let encoding = unsafe { std::ffi::CStr::from_ptr(encoding) }.to_str().ok()?;
+        let signature = crate::objc::encoding::signature(encoding).ok()?;
+        signature
+            .shapes
+            .iter()
+            .any(|s| matches!(s, Shape::Struct(_)))
+            .then(|| std::sync::Arc::new(signature.shapes))
+    })();
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert((class, sel), shapes.clone());
+    shapes
 }
 
 /// The running translated program, for host calls into its code.
