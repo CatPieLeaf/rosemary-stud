@@ -94,6 +94,7 @@ pub mod printf_l;
 pub mod process;
 pub mod progname;
 pub mod pthread;
+pub mod notify;
 pub mod random;
 pub mod regex;
 pub mod rlimit;
@@ -397,6 +398,7 @@ static SHARED_MODULES: &[exports::Module] = &[
     libgen::MODULE,
     libmacho::MODULE,
     xattr::MODULE,
+    notify::MODULE,
     passwd::MODULE,
     audit::MODULE,
     dirent::MODULE,
