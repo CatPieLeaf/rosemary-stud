@@ -7,12 +7,10 @@ pub fn run_initializers(exec: &dyn Execution) -> Result<usize, VmError> {
     let (argc, argv, envp, apple) = exec.main_args();
     let mut ran = 0;
     // Reverse load order: see the module note.
-    let initializers: Vec<u64> = exec
-        .report()
-        .images
-        .iter()
-        .rev()
-        .flat_map(|image| image.initializers.iter().copied())
+    let images = &exec.report().images;
+    let initializers: Vec<u64> = init_order(images)
+        .into_iter()
+        .flat_map(|at| images[at].initializers.iter().copied())
         .collect();
     exec.expect_calls(&initializers);
     for init in initializers {
@@ -25,6 +23,29 @@ pub fn run_initializers(exec: &dyn Execution) -> Result<usize, VmError> {
 /// Store dyld's two entry points into each image's `__DATA,__dyld` section, as
 /// the loader did before the program's first instruction; `crt1` of that era
 /// calls through them.
+/// dyld's order: every image after the images it depends on, starting from the
+/// program; images nothing reaches follow in reverse load order.
+fn init_order(images: &[machish::report::ImageReport]) -> Vec<usize> {
+    fn visit(at: usize, images: &[machish::report::ImageReport], seen: &mut [bool], out: &mut Vec<usize>) {
+        if std::mem::replace(&mut seen[at], true) {
+            return;
+        }
+        for dependency in &images[at].dependencies {
+            if let Some(next) = images.iter().position(|image| &image.name == dependency) {
+                visit(next, images, seen, out);
+            }
+        }
+        out.push(at);
+    }
+    let mut seen = vec![false; images.len()];
+    let mut out = Vec::with_capacity(images.len());
+    if !images.is_empty() {
+        visit(0, images, &mut seen, &mut out);
+    }
+    out.extend((0..images.len()).rev().filter(|&at| !seen[at]));
+    out
+}
+
 fn fill_dyld_sections(exec: &dyn Execution) {
     use darwin::bsd::{dyld_func_lookup, dyld_lazy_bind_helper};
     for addr in exec.report().images.iter().filter_map(|i| i.dyld_data) {
@@ -109,5 +130,32 @@ fn tighten_timer_slack() {
         const ONE_NANOSECOND: libc::c_ulong = 1;
         // SAFETY: changes only this thread's slack, which its threads inherit.
         unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, ONE_NANOSECOND) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use machish::report::ImageReport;
+
+    fn image(name: &str, dependencies: &[&str]) -> ImageReport {
+        ImageReport {
+            name: name.into(),
+            dependencies: dependencies.iter().map(|d| d.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dependencies_initialize_before_their_dependents() {
+        // Loaded breadth-first: libc++abi after libSystem, which both need.
+        let images = [
+            image("main", &["libc++", "libSystem"]),
+            image("libc++", &["libc++abi", "libSystem"]),
+            image("libSystem", &["libpthread"]),
+            image("libc++abi", &["libSystem"]),
+            image("libpthread", &["libSystem"]),
+            image("stray", &[]),
+        ];
+        assert_eq!(super::init_order(&images), [4, 2, 3, 1, 0, 5]);
     }
 }
