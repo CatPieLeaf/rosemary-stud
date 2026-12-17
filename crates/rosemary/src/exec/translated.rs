@@ -214,14 +214,15 @@ impl Stubs {
     }
 
     /// The stub for `host`, the function a guest knows as `name`.
-    fn stub_for_named(&self, host: u64, name: &str) -> u64 {
+    /// `symbol` is the Mach-O name (`_` + C name), which the ABI table expects.
+    fn stub_for_named(&self, host: u64, symbol: &str) -> u64 {
         let stub = self.stub_for(host);
-        let name = name.strip_prefix('_').unwrap_or(name);
+        let name = symbol.strip_prefix('_').unwrap_or(symbol);
         let index = ((stub - self.base) / STUB_BYTES - 1) as usize;
         if let Some(at) = STACK_ARGS.iter().position(|&(n, _)| n == name) {
             HOST_STACK_ARGS[index].store(at as u8, Ordering::Release);
         }
-        if let crate::abi::Lookup::Aggregate(abi) = crate::abi::table::lookup(0, name) {
+        if let crate::abi::Lookup::Aggregate(abi) = crate::abi::table::lookup(0, symbol) {
             AGGREGATES.lock().unwrap_or_else(|e| e.into_inner()).insert(index, std::sync::Arc::new(abi.shapes.clone()));
             HOST_AGGREGATE[index].store(1, Ordering::Release);
         }
@@ -650,7 +651,7 @@ impl Translated {
             let Some(host) = darwin::own_symbol(name) else {
                 continue;
             };
-            let stub = self.stubs.stub_for_named(host, name);
+            let stub = self.stubs.stub_for_named(host, &format!("_{name}"));
             if !roomy {
                 let index = (stub - self.stubs.base) / STUB_BYTES - 1;
                 ROUTED.lock().unwrap_or_else(|e| e.into_inner()).insert(entry, index);
@@ -1283,4 +1284,18 @@ fn syscall(cpu: &mut Cpu) {
     };
     cpu.x[0] = value;
     cpu.cf = failed as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn struct_returning_imports_take_the_aggregate_path() {
+        let stubs = Stubs::new().expect("stub page");
+        let host = struct_returning_imports_take_the_aggregate_path as usize as u64;
+        let stub = stubs.stub_for_named(host, "___sincos_stret");
+        let index = ((stub - stubs.base) / STUB_BYTES - 1) as usize;
+        assert_eq!(HOST_AGGREGATE[index].load(Ordering::Acquire), 1);
+    }
 }
