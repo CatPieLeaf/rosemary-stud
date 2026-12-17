@@ -82,6 +82,12 @@ pub fn exit() {
 
 /// Darwin's `void exit(int)`: the calling thread's thread-local terminators first,
 /// then the host's `exit` and with it every `atexit` handler.
+/// dyld's `_tlv_exit`: runs the calling thread's thread-local destructors.
+/// libSystem's `exit` calls it before the process's own atexit handlers.
+pub extern "C" fn tlv_exit() {
+    exit();
+}
+
 pub extern "C" fn darwin_exit(status: i32) -> ! {
     exit();
     // SAFETY: ends the process; nothing here is borrowed across it.
@@ -275,6 +281,24 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(*ORDER.lock().unwrap(), [3, 2, 1, 9]);
+    }
+
+    /// `_tlv_exit` runs the thread's terminators now, once, as `exit` needs.
+    #[test]
+    fn tlv_exit_runs_the_thread_s_terminators_once() {
+        static RAN: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "C" fn count(_: *mut core::ffi::c_void) {
+            RAN.fetch_add(1, Ordering::SeqCst);
+        }
+        std::thread::spawn(|| {
+            unsafe { tlv_atexit(Some(count), std::ptr::null_mut()) };
+            tlv_exit();
+            assert_eq!(RAN.load(Ordering::SeqCst), 1);
+            tlv_exit();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(RAN.load(Ordering::SeqCst), 1);
     }
 
     #[test]
