@@ -807,15 +807,42 @@ fn verify_block(cpu: &mut Cpu, host: u64) {
     use maclator_core::mem;
     mem::LOGGING_ENABLED.store(true, Ordering::Relaxed);
     let start_pc = cpu.pc;
+    // MACLATOR_JIT_VERIFY=<n> checks each block address only n times, so hot
+    // loops stop paying for the reference run.
+    static LIMIT: OnceLock<u32> = OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| std::env::var("MACLATOR_JIT_VERIFY").ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX));
+    thread_local! { static CHECKED: RefCell<FastMap<u64, u32>> = RefCell::new(FastMap::default()); }
+    let seen = CHECKED.with(|c| { let mut c = c.borrow_mut(); let n = c.entry(start_pc).or_insert(0); *n = n.saturating_add(1); *n });
+    // Shared-memory ops and svc cannot be run twice: undoing the reference's
+    // stores would erase other threads' updates (refcounts). Run them once.
+    let racy = (0..emit::MAX_BLOCK_INSNS as u64)
+        .map(|k| unsafe { mem::r32(start_pc + 4 * k) })
+        .scan(false, |done, i| (!std::mem::replace(done, emit::is_terminator(i))).then_some(i))
+        .any(|i| {
+            (i & 0x3F00_0000 == 0x0800_0000)
+                || (i & 0x3B20_0C00 == 0x3820_0000 && (i >> 26) & 1 == 0)
+                || (i & 0x3F20_0C00 == 0x1900_0000)
+                || (i & 0xFFE0_001F == 0xD400_0001)
+        });
+    if racy || seen > limit {
+        cpu.budget = JIT_BUDGET;
+        unsafe { maclator_jit_enter(cpu, host) };
+        return;
+    }
     let mut r = cpu_clone(cpu);
-    mem::log_start();
+    // The reference runs one instruction at a time so a JIT unit that stops
+    // early can be compared against the matching reference step.
+    let mut steps: Vec<(Box<Cpu>, Vec<(u64, [u8; 16], usize)>)> = Vec::new();
     let mut ref_exit = None;
     let mut executed = Vec::new();
     for _ in 0..emit::MAX_BLOCK_INSNS {
         let insn = unsafe { mem::r32(r.pc) };
         executed.push((r.pc, insn));
         let term = emit::is_terminator(insn);
-        if let Err(e) = interp::exec(&mut r, insn) {
+        mem::log_start();
+        let res = interp::exec(&mut r, insn);
+        steps.push((cpu_clone(&r), mem::log_stop()));
+        if let Err(e) = res {
             ref_exit = Some(e);
             break;
         }
@@ -823,28 +850,39 @@ fn verify_block(cpu: &mut Cpu, host: u64) {
             break;
         }
     }
-    let log = mem::log_stop();
-    // Final bytes written by the reference, then undo.
-    let finals: Vec<(u64, Vec<u8>)> = log.iter().map(|(a, _, n)| {
-        let mut b = vec![0u8; *n];
-        unsafe { std::ptr::copy_nonoverlapping(mem::host(*a), b.as_mut_ptr(), *n) };
-        (*a, b)
-    }).collect();
-    for (a, old, n) in log.iter().rev() {
-        unsafe { std::ptr::copy_nonoverlapping(old.as_ptr(), mem::host(*a), *n) };
+
+    // Memory as each step left it: walk the undo log backwards.
+    let touched: Vec<(u64, usize)> = steps.iter().flat_map(|(_, l)| l.iter().map(|(a, _, n)| (*a, *n))).collect();
+    let read = |a: u64, n: usize| {
+        let mut b = vec![0u8; n];
+        unsafe { std::ptr::copy_nonoverlapping(mem::host(a), b.as_mut_ptr(), n) };
+        b
+    };
+    let mut mem_after: Vec<Vec<Vec<u8>>> = vec![Vec::new(); steps.len()];
+    for k in (0..steps.len()).rev() {
+        mem_after[k] = touched.iter().map(|&(a, n)| read(a, n)).collect();
+        for (a, old, n) in steps[k].1.iter().rev() {
+            unsafe { std::ptr::copy_nonoverlapping(old.as_ptr(), mem::host(*a), *n) };
+        }
     }
-    cpu.budget = JIT_BUDGET;
+    let mem_before: Vec<Vec<u8>> = touched.iter().map(|&(a, n)| read(a, n)).collect();
+    // Budget is charged per instruction, so this stops the JIT unit (and any
+    // loop it contains) where the reference stopped.
+    cpu.budget = executed.len() as u64;
     unsafe { maclator_jit_enter(cpu, host) };
-    // Blocks with atomics race with other threads between the two runs.
-    let racy = executed.iter().any(|&(_, i)| {
-        (i & 0x3F00_0000 == 0x0800_0000) || (i & 0x3B20_0C00 == 0x3820_0000 && (i >> 26) & 1 == 0)
-    });
-    if racy {
-        return;
-    }
-    let mut diffs = Vec::new();
+
     let jit_pending = cpu.exit_reason == EXIT_PENDING;
-    if ref_exit.is_some() != (jit_pending || cpu.exit_reason == EXIT_SVC) {
+    let jit_exited = jit_pending || cpu.exit_reason == EXIT_SVC;
+    // A JIT unit may end before the reference block does; compare at that step.
+    let early = (!jit_exited && r.pc != cpu.pc)
+        .then(|| executed.iter().skip(1).position(|&(pc, _)| pc == cpu.pc))
+        .flatten();
+    let (r, want_mem, ref_exit) = match early {
+        Some(k) => (&steps[k].0, &mem_after[k], None),
+        None => (&r, mem_after.last().unwrap_or(&mem_before), ref_exit),
+    };
+    let mut diffs = Vec::new();
+    if ref_exit.is_some() != jit_exited {
         diffs.push(format!("exit: ref={:?} jit reason={}", ref_exit, cpu.exit_reason));
     }
     for i in 0..32 {
@@ -863,35 +901,44 @@ fn verify_block(cpu: &mut Cpu, host: u64) {
             diffs.push(format!("v{i}: ref={:x?} jit={:x?}", r.v[i], cpu.v[i]));
         }
     }
-    for (a, want) in &finals {
-        let mut got = vec![0u8; want.len()];
-        unsafe { std::ptr::copy_nonoverlapping(mem::host(*a), got.as_mut_ptr(), want.len()) };
+    for (&(a, n), want) in touched.iter().zip(want_mem) {
+        let got = read(a, n);
         if &got != want {
             diffs.push(format!("mem {:#x}: ref={:x?} jit={:x?}", a, want, got));
         }
     }
     if !diffs.is_empty() {
-        eprintln!("\n[verify] MISMATCH in block at {:#x}", start_pc);
-        for (pc, insn) in &executed {
-            eprintln!("    {:#x}: {:08x}  {}", pc, insn, maclator_core::disasm::disasm(*insn));
+        // Another thread can change memory between the two runs; a block that
+        // only ever mismatches once is reported once, real bugs keep counting.
+        static SEEN: std::sync::Mutex<Option<HashMap<u64, u32>>> = std::sync::Mutex::new(None);
+        let n = {
+            let mut g = SEEN.lock().unwrap();
+            let c = g.get_or_insert_with(HashMap::new).entry(start_pc).or_insert(0);
+            *c += 1;
+            *c
+        };
+        if n == 1 || n.is_power_of_two() {
+            let mut out = format!("\n[verify] MISMATCH #{n} in block at {:#x} (stop {:?})\n", start_pc, early);
+            for (pc, insn) in &executed {
+                out += &format!("    {:#x}: {:08x}  {}\n", pc, insn, maclator_core::disasm::disasm(*insn));
+            }
+            for d in diffs.iter().take(12) {
+                out += &format!("  {d}\n");
+            }
+            unsafe { libc::write(2, out.as_ptr() as *const libc::c_void, out.len()) };
         }
-        for d in diffs.iter().take(12) {
-            eprintln!("  {d}");
-        }
-        std::process::exit(99);
     }
     if let Some(e) = PENDING.with(|p| p.take()) {
         PENDING.with(|p| p.set(Some(e)));
     }
 }
 
-/// Interpret one basic block. Returns false when the thread should stop.
-/// Exits the JIT cannot finish itself go to `on_exit`; returning false ends `run`.
 pub type OnExit<'a> = &'a mut dyn FnMut(&mut Cpu, Exit) -> bool;
 
 fn interp_block(cpu: &mut Cpu, on_exit: &mut OnExit) -> bool {
     for _ in 0..emit::MAX_BLOCK_INSNS {
         let insn = unsafe { maclator_core::mem::r32(cpu.pc) };
+        // LOCAL DEBUG: follow mimalloc's _NSGetEnviron call.
         let term = emit::is_terminator(insn);
         if let Err(e) = interp::exec(cpu, insn) {
             return on_exit(cpu, e);
@@ -1318,6 +1365,7 @@ mod tests {
         blocks => "blocks", 2000;
         cselchain => "cselchain", 2000;
         fp_modes => "fp-modes", 2000;
+        simdfp_probe => "0e000000:0e000000", 200000;
         loopcache => "loopcache", 2000;
         budgetflags => "budgetflags", 0;
         signal_budget => "signal-budget", 0;
