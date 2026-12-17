@@ -481,6 +481,7 @@ impl Translated {
         let stack = GuestStack::new(crate::stack::DEFAULT_STACK, path, args)?;
         let (argc, argv, _, _) = stack.main_args();
         crate::shims::runtime::set_process_args(argc, argv);
+        foundation::processinfo::set_arguments(args);
         Ok(Translated {
             report,
             memory,
