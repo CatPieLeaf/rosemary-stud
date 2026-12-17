@@ -2407,6 +2407,61 @@ fn replaced_texels_reach_the_next_command_buffer() {
 
 /// `-getBytes:` reads back what `-replaceRegion:` wrote, without a command
 /// buffer in between, and lays the rows out at the guest's stride.
+/// The slice-range copy moves whole levels, sized from the source.
+#[test]
+fn whole_levels_copy_between_textures() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const SIZE: u64 = 8;
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    let descriptor = || resource::TextureDescriptor {
+        texture_type: 2,
+        pixel_format: 70,
+        width: SIZE,
+        height: SIZE,
+        depth: 1,
+        mipmap_level_count: 1,
+        sample_count: 1,
+        array_length: 1,
+        storage_mode: 0,
+        usage: gpu::USAGE_SHADER_READ,
+        swizzle: Default::default(),
+    };
+    let (source, destination) = (resource::new_texture(gpu, descriptor()), resource::new_texture(gpu, descriptor()));
+    let texels: Vec<u8> = (0..SIZE * SIZE * 4).map(|byte| (byte * 7) as u8).collect();
+    unsafe { replace_region(source, [0, 0, SIZE, SIZE], &texels, SIZE * 4) };
+
+    let (readback, queue) = unsafe {
+        (
+            new_buffer(device, std::ptr::null(), (SIZE * SIZE * 4) as usize, 0),
+            new_command_queue(device, std::ptr::null()),
+        )
+    };
+    unsafe {
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        let sel = objc::sel::get(
+            "copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:",
+        );
+        let method = objc::object::class_of(blit)
+            .and_then(|class| class.method(sel))
+            .expect("the selector is registered");
+        #[allow(clippy::type_complexity)]
+        let copy: unsafe extern "C" fn(Id, Sel, Id, u64, u64, Id, u64, u64, u64, u64) =
+            std::mem::transmute(method.implementation());
+        copy(blit, sel, source, 0, 0, destination, 0, 0, 1, 1);
+        copy_texture_to_buffer(blit, destination, readback, SIZE);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+
+        let contents = object::body::<resource::Buffer>(readback).inner.contents;
+        assert_eq!(std::slice::from_raw_parts(contents, texels.len()), texels.as_slice());
+    }
+}
+
 #[test]
 fn get_bytes_reads_back_replaced_texels() {
     isolate_metal_fixture!();

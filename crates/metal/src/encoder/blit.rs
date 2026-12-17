@@ -446,6 +446,48 @@ pub(super) unsafe extern "C" fn copy_texture_to_buffer_options(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `-copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:`:
+/// whole levels of a run of slices, each the size of the source's level.
+pub(super) unsafe extern "C" fn copy_texture_slices(
+    receiver: Id,
+    sel: Sel,
+    source: Id,
+    source_slice: u64,
+    source_level: u64,
+    destination: Id,
+    destination_slice: u64,
+    destination_level: u64,
+    slice_count: u64,
+    level_count: u64,
+) {
+    if source.is_null() || destination.is_null() {
+        return;
+    }
+    let from = unsafe { object::body_ref::<Texture>(source) };
+    let origin = MtlOrigin { x: 0, y: 0, z: 0 };
+    for level in 0..level_count {
+        let [width, height, depth] = from.image.level_extent((source_level + level) as u32);
+        let size = MtlSize { width: width.into(), height: height.into(), depth: depth.into() };
+        for slice in 0..slice_count {
+            unsafe {
+                copy_texture_to_texture(
+                    receiver,
+                    sel,
+                    source,
+                    source_slice + slice,
+                    source_level + level,
+                    origin,
+                    size,
+                    destination,
+                    destination_slice + slice,
+                    destination_level + level,
+                    origin,
+                )
+            };
+        }
+    }
+}
+
 pub(super) unsafe extern "C" fn copy_texture_to_texture(
     receiver: Id,
     _sel: Sel,

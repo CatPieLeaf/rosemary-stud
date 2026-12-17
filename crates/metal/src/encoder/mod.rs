@@ -965,6 +965,8 @@ pub(crate) fn install() {
             c"v24@0:8I16I20";
         "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"
             => copy_texture_to_texture, c"v144@0:8@16Q24Q32{MTLOrigin=QQQ}40{MTLSize=QQQ}64@88Q96Q104{MTLOrigin=QQQ}112";
+        "copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:"
+            => copy_texture_slices, c"v80@0:8@16Q24Q32@40Q48Q56Q64Q72";
         "generateMipmapsForTexture:" => generate_mipmaps, c"v24@0:8@16";
         "synchronizeResource:" => synchronize_resource, c"v24@0:8@16";
         "synchronizeTexture:slice:level:" => crate::no_op, c"v40@0:8@16Q24Q32";
