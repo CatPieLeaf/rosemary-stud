@@ -99,8 +99,8 @@ fn two_misc(cpu: &mut Cpu, insn: u32, scalar: bool, u: bool, a: bool) -> Option<
         (false, true, 0x0c) => Box::new(|x| mask(h(x) > 0.0)),
         (false, true, 0x0d) => Box::new(|x| mask(h(x) == 0.0)),
         (false, true, 0x0e) => Box::new(|x| mask(h(x) < 0.0)),
-        (true, false, 0x0c) => Box::new(|x| mask(h(x) >= 0.0)),
-        (true, false, 0x0d) => Box::new(|x| mask(h(x) <= 0.0)),
+        (true, true, 0x0c) => Box::new(|x| mask(h(x) >= 0.0)),
+        (true, true, 0x0d) => Box::new(|x| mask(h(x) <= 0.0)),
         (false, true, 0x0f) => Box::new(|x| x & 0x7FFF),
         (true, true, 0x0f) => Box::new(|x| (x & 0xFFFF) ^ 0x8000),
         (false, true, 0x1d) => Box::new(|x| hh(sf::frecpe(h(x)))),
@@ -216,4 +216,27 @@ fn by_element(cpu: &mut Cpu, insn: u32, scalar: bool, u: bool) -> Option<R> {
     }
     finish(cpu, rd, r, scalar, q);
     Some(Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FCMGE and FCMLE against zero set the `a` bit like the other compares.
+    #[test]
+    fn half_compares_against_zero() {
+        // -1, 0, -0, 1, NaN, -2, 2, 0.5
+        let lanes: [u16; 8] = [0xBC00, 0x0000, 0x8000, 0x3C00, 0x7E00, 0xC000, 0x4000, 0x3800];
+        let input = lanes.iter().rev().fold(0u128, |acc, &l| (acc << 16) | l as u128);
+        let expect = |hits: [bool; 8]| hits.iter().rev().fold(0u128, |acc, &h| (acc << 16) | if h { 0xFFFF } else { 0 });
+        for (insn, hits) in [
+            (0x6EF8_D820u32, [true, true, true, false, false, true, false, false]), // fcmle v0.8h, v1.8h, #0.0
+            (0x6EF8_C820, [false, true, true, true, false, false, true, true]),     // fcmge v0.8h, v1.8h, #0.0
+        ] {
+            let mut cpu = Cpu::new();
+            cpu.set_vq(1, input);
+            assert!(try_exec(&mut cpu, insn).is_some(), "{insn:08x} unimplemented");
+            assert_eq!(cpu.vq(0), expect(hits), "{insn:08x}");
+        }
+    }
 }
