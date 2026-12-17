@@ -98,6 +98,7 @@ pub fn library_of(name: &str) -> Option<&'static str> {
         }
         "_tlv_bootstrap"
         | "_tlv_atexit"
+        | "_tlv_exit"
         | "_NSGetExecutablePath"
         | "_dyld_find_unwind_sections"
         | "environ" => Some(DYLD),
@@ -163,6 +164,8 @@ pub fn provider() -> SyntheticDylib {
     // Darwin's order. See [`crate::tls`].
     lib.define_fn("__tlv_atexit", crate::tls::tlv_atexit as *const ());
     lib.define_fn("_tlv_atexit", crate::tls::tlv_atexit as *const ());
+    lib.define_fn("__tlv_exit", crate::tls::tlv_exit as *const ());
+    lib.define_fn("_tlv_exit", crate::tls::tlv_exit as *const ());
     // libSystem's `exit` runs those terminators before any `atexit` handler.
     lib.define_fn("_exit", crate::tls::darwin_exit as *const ());
     super::openat::provide(&mut lib);

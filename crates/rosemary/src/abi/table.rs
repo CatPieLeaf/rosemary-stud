@@ -2262,6 +2262,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `void _tlv_atexit(void (*termfunc)(void *), void *objAddr)` - the
     // destructor half of the thread-local family.
     cbsig!([0], "_tlv_atexit", V, P, P),
+    // `void _tlv_exit(void)`: runs the calling thread's destructors.
+    sig!("_tlv_exit", V),
     // Both spellings of the thread-local bootstrap.
     sig!("_tlv_bootstrap", P, P),
     // `void *tlv_allocate(tlv_descriptor *)`: the slow path of this runtime's
@@ -4142,6 +4144,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("timegm", I64, P),
     // The other spellings; see `_tlv_bootstrap` and `_tlv_atexit` above.
     cbsig!([0], "tlv_atexit", V, P, P),
+    sig!("tlv_exit", V),
     sig!("tlv_bootstrap", P, P),
     sig!("tmpfile", P),
     sig!("tolower", I32, I32),
