@@ -74,12 +74,25 @@ static STUB_PAGE: std::sync::OnceLock<Stubs> = std::sync::OnceLock::new();
 /// What a guest can call for `addr`: guest code and host data stay as they
 /// are, host code becomes its stub.
 pub fn guest_callable(addr: u64) -> u64 {
-    if addr == 0 || crate::fault::image_of(addr).is_some() || !host_code(addr) {
+    if addr == 0 || STUB_PAGE.get().is_some_and(|stubs| stubs.contains(addr)) {
+        return addr;
+    }
+    if crate::fault::image_of(addr).is_some() || !host_code(addr) {
         return addr;
     }
     STUB_PAGE.get().map_or(addr, |stubs| stubs.stub_for(addr))
 }
 
+/// A guest branch into host code (a host block's invoke, a host callback)
+/// runs through that function's stub, like an import.
+fn host_branch_target(pc: u64) -> Option<u64> {
+    let stub = guest_callable(pc);
+    (stub != pc).then_some(stub)
+}
+
+/// Host functions live in executable host files (this binary, host
+/// libraries); guest code a guest generates sits in anonymous mappings,
+/// which can be host-executable too.
 fn host_code(addr: u64) -> bool {
     let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
         return false;
@@ -92,8 +105,9 @@ fn host_code(addr: u64) -> bool {
         let Some((start, end)) = range.split_once('-') else {
             return false;
         };
+        let file_backed = fields.nth(3).is_some_and(|path| path.starts_with('/'));
         let parse = |s| u64::from_str_radix(s, 16).unwrap_or(0);
-        (parse(start)..parse(end)).contains(&addr) && perms.contains('x')
+        (parse(start)..parse(end)).contains(&addr) && perms.contains('x') && file_backed
     })
 }
 
@@ -367,6 +381,7 @@ impl Translated {
         let bytes = machish::Bytes::map(path).map_err(|e| load_error(&e))?;
         let mut memory = MmapSpace::new().file_backed(true);
         let stubs = Stubs::new()?;
+        maclator_jit::set_foreign_code(host_branch_target);
 
         let eager = eager_binding_shims();
         let corecrypto = super::corecrypto::provider(|host| stubs.stub_for(host));
