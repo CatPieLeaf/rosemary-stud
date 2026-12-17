@@ -935,6 +935,22 @@ fn verify_block(cpu: &mut Cpu, host: u64) {
 
 pub type OnExit<'a> = &'a mut dyn FnMut(&mut Cpu, Exit) -> bool;
 
+static FOREIGN_CODE: OnceLock<fn(u64) -> Option<u64>> = OnceLock::new();
+
+/// Installs the check for branch targets that are not guest code: host
+/// functions the runtime handed to the guest (block invokes, callbacks). It
+/// returns the guest-callable stand-in to run instead.
+pub fn set_foreign_code(stand_in: fn(u64) -> Option<u64>) {
+    let _ = FOREIGN_CODE.set(stand_in);
+}
+
+/// The stand-in for `pc` if it is not guest code, asked once per thread and pc.
+fn foreign(pc: u64) -> Option<u64> {
+    thread_local! { static SEEN: RefCell<FastMap<u64, Option<u64>>> = RefCell::new(FastMap::default()); }
+    let stand_in = FOREIGN_CODE.get()?;
+    SEEN.with(|s| *s.borrow_mut().entry(pc).or_insert_with(|| stand_in(pc)))
+}
+
 fn interp_block(cpu: &mut Cpu, on_exit: &mut OnExit) -> bool {
     for _ in 0..emit::MAX_BLOCK_INSNS {
         let insn = unsafe { maclator_core::mem::r32(cpu.pc) };
@@ -987,6 +1003,10 @@ pub fn run(cpu: &mut Cpu, mut on_exit: OnExit) {
         let host = match lookup(pc) {
             Some(h) => h,
             None => {
+                if let Some(to) = foreign(pc) {
+                    cpu.pc = to;
+                    continue;
+                }
                 // Tiering: interpret cold blocks, compile hot ones.
                 let n = HOT.with(|h| {
                     let mut h = h.borrow_mut();
@@ -1188,6 +1208,31 @@ mod tests {
         }
         let u = super::emit_unit(start, 0);
         assert!(u.returns.is_empty());
+    }
+
+    /// A branch to host code runs the stand-in the runtime names for it,
+    /// never the host bytes as guest instructions.
+    #[test]
+    fn branch_into_host_code_runs_its_stand_in() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static HOST: AtomicU64 = AtomicU64::new(0);
+        static STAND_IN: AtomicU64 = AtomicU64::new(0);
+        fn host_function() -> u64 {
+            0
+        }
+        let page = vec![0u32; 64].leak();
+        let start = (page.as_ptr() as u64 + 63) & !63;
+        for (i, w) in [0xD280_0540u32 /* mov x0, #42 */, RET].iter().enumerate() {
+            unsafe { ((start + i as u64 * 4) as *mut u32).write(*w) };
+        }
+        HOST.store(host_function as usize as u64, Ordering::Relaxed);
+        STAND_IN.store(start, Ordering::Relaxed);
+        super::set_foreign_code(|pc| {
+            (pc == HOST.load(Ordering::Relaxed)).then(|| STAND_IN.load(Ordering::Relaxed))
+        });
+        let code = [0xD63F_0020, SVC_STOP]; // blr x1
+        let cpu = run_words(&code, |cpu| cpu.x[1] = HOST.load(Ordering::Relaxed));
+        assert_eq!(cpu.x[0], 42);
     }
 
     thread_local! {
