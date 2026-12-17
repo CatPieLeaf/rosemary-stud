@@ -19008,3 +19008,14 @@ surface_tests! {
     reduced_surface_contents_composite_like_the_cpu(true) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Reduced); }
     fractional_scaled_surface_contents_composite_like_the_cpu(true) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Fractional); }
 }
+
+/// Apple-silicon Roblox paces frames with `-presentDrawable:afterMinimumDuration:`;
+/// an unanswered selector raises and aborts the client.
+#[test]
+fn command_buffers_present_after_a_minimum_duration() {
+    crate::bootstrap();
+    let class = objc::class::lookup(c"RosemaryMTLCommandBuffer").expect("registered");
+    for selector in ["presentDrawable:", "presentDrawable:atTime:", "presentDrawable:afterMinimumDuration:"] {
+        assert!(class.method(objc::sel::get(selector)).is_some(), "{selector}");
+    }
+}
