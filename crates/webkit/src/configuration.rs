@@ -15,7 +15,13 @@ pub struct Configuration {
     data_store: usize,
     preferences: usize,
     pub application_name: Option<String>,
+    /// `mediaTypesRequiringUserActionForPlayback`, when the app set it.
+    media_requiring_user_action: Option<u64>,
 }
+
+/// `WKAudiovisualMediaTypes`.
+pub const MEDIA_TYPE_NONE: u64 = 0;
+pub const MEDIA_TYPE_ALL: u64 = u64::MAX;
 
 #[derive(Clone)]
 pub struct Script {
@@ -291,6 +297,24 @@ unsafe extern "C" fn set_application_name(receiver: Id, _sel: Sel, value: Id) {
     if let Some(c) = unsafe { configuration(receiver) } {
         c.application_name = (!value.is_null()).then(|| engine::text_of(value));
     }
+}
+
+unsafe extern "C" fn set_media_requiring_user_action(receiver: Id, _sel: Sel, types: u64) {
+    if let Some(c) = unsafe { configuration(receiver) } {
+        c.media_requiring_user_action = Some(types);
+    }
+}
+
+unsafe extern "C" fn media_requiring_user_action(receiver: Id, _sel: Sel) -> u64 {
+    unsafe { media_requiring_user_action_of(receiver) }
+}
+
+/// The media types that wait for a user gesture; all of them unless the app
+/// chose otherwise, as on macOS.
+pub unsafe fn media_requiring_user_action_of(object: Id) -> u64 {
+    unsafe { configuration(object) }
+        .and_then(|c| c.media_requiring_user_action)
+        .unwrap_or(MEDIA_TYPE_ALL)
 }
 
 unsafe extern "C" fn application_name(receiver: Id, _sel: Sel) -> Id {
@@ -652,6 +676,8 @@ pub fn install() {
         "setPreferences:" => set_preferences, c"v24@0:8@16";
         "applicationNameForUserAgent" => application_name, c"@16@0:8";
         "setApplicationNameForUserAgent:" => set_application_name, c"v24@0:8@16";
+        "mediaTypesRequiringUserActionForPlayback" => media_requiring_user_action, c"Q16@0:8";
+        "setMediaTypesRequiringUserActionForPlayback:" => set_media_requiring_user_action, c"v24@0:8Q16";
     });
 
     let controller = controller_class();

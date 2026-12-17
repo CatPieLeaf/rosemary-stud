@@ -213,6 +213,29 @@ mod tests {
         assert_ne!(unsafe { *(*cookie_cell as *const u64) }, 0);
     }
 
+    /// Media waits for a gesture by default, as on macOS, until the app says otherwise.
+    #[test]
+    fn configuration_keeps_the_media_types_that_wait_for_a_gesture() {
+        unsafe { std::env::set_var("ROSEMARY_WEBKIT", "0") };
+        bootstrap();
+        unsafe {
+            let configuration = send!(
+                objc::class::ptr(objc::class::lookup(c"WKWebViewConfiguration").unwrap()) as Id,
+                "new"; Id
+            );
+            assert_eq!(
+                send!(configuration, "mediaTypesRequiringUserActionForPlayback"; u64),
+                configuration::MEDIA_TYPE_ALL
+            );
+            send!(configuration, "setMediaTypesRequiringUserActionForPlayback:",
+                configuration::MEDIA_TYPE_NONE => u64; ());
+            assert_eq!(
+                send!(configuration, "mediaTypesRequiringUserActionForPlayback"; u64),
+                configuration::MEDIA_TYPE_NONE
+            );
+        }
+    }
+
     #[test]
     fn web_view_is_a_view_that_keeps_its_configuration() {
         // SAFETY: no other test reads the environment; a unit test must not
