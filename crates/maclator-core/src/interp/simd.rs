@@ -966,6 +966,37 @@ fn three_same_extra(cpu: &mut Cpu, insn: u32) -> R {
             set_vec(cpu, rd, r, q);
             Ok(())
         }
+        // FCADD: Vn plus Vm rotated by 90 or 270 degrees, as complex pairs.
+        (0b1100 | 0b1110, 2 | 3) if u && bit(insn, 21) == 0 && (q || size == 2) => {
+            let rot270 = opcode == 0b1110;
+            let esz = 8u32 << size;
+            let count = if q { 128 / esz } else { 64 / esz };
+            let sign = 1u64 << (esz - 1);
+            let fpcr = cpu.fpcr;
+            let mut fpsr = cpu.fpsr;
+            // FPAdd of an already negated operand, as the pseudocode has it.
+            let mut add = |x: u64, y: u64| match esz {
+                32 => sf::binary_controlled(f32::from_bits(x as u32), f32::from_bits(y as u32), 2, fpcr, &mut fpsr)
+                    .map(|v| v.to_bits() as u64),
+                _ => sf::binary_controlled(f64::from_bits(x), f64::from_bits(y), 2, fpcr, &mut fpsr).map(f64::to_bits),
+            };
+            let mut r = 0u128;
+            for e in (0..count).step_by(2) {
+                let (real, imaginary) = (get(b, esz, e), get(b, esz, e + 1));
+                let (to_real, to_imaginary) = match rot270 {
+                    false => (imaginary ^ sign, real),
+                    true => (imaginary, real ^ sign),
+                };
+                let (Some(x), Some(y)) = (add(get(a, esz, e), to_real), add(get(a, esz, e + 1), to_imaginary)) else {
+                    return Err(unimpl(insn));
+                };
+                put(&mut r, esz, e, x);
+                put(&mut r, esz, e + 1, y);
+            }
+            cpu.fpsr = fpsr;
+            set_vec(cpu, rd, r, q);
+            Ok(())
+        }
         _ => Err(unimpl(insn)),
     }
 }
@@ -2438,6 +2469,20 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// FCADD adds Vm turned by 90 or 270 degrees to each complex pair of Vn.
+    #[test]
+    fn fcadd_rotates_the_second_operand() {
+        let pack = |v: [f32; 4]| v.iter().rev().fold(0u128, |acc, x| (acc << 32) | x.to_bits() as u128);
+        for (rot, expected) in [(0u32, [-19f32, 12., -37., 34.]), (1, [21., -8., 43., -26.])] {
+            let mut cpu = Cpu::new();
+            cpu.set_vq(1, pack([1., 2., 3., 4.]));
+            cpu.set_vq(2, pack([10., 20., 30., 40.]));
+            // fcadd v0.4s, v1.4s, v2.4s, #90 or #270
+            three_same_extra(&mut cpu, 0x6E80_E400 | (rot << 12) | (2 << 16) | (1 << 5)).unwrap();
+            assert_eq!(cpu.vq(0), pack(expected), "rot {rot}");
         }
     }
 
