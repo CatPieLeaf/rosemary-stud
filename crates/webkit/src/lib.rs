@@ -268,6 +268,9 @@ mod tests {
             let object = send!(object, "initWithFrame:configuration:",
                 frame => foundation::geometry::NSRect, configuration => Id; Id);
             assert_eq!(send!(object, "configuration"; Id), configuration);
+            assert_eq!(send!(object, "allowsLinkPreview"; u8), 1);
+            send!(object, "setAllowsLinkPreview:", 0u8 => u8; ());
+            assert_eq!(send!(object, "allowsLinkPreview"; u8), 0);
             // A structure this large is returned through memory, so the
             // method is called directly rather than through `objc_msgSend`.
             let get = class.method(objc::sel::get("frame")).expect("-frame");
