@@ -549,6 +549,17 @@ pub(super) unsafe extern "C" fn present_drawable_at_time(
     unsafe { present_drawable(receiver, sel, drawable) }
 }
 
+/// FIXME (ACCURACY): the minimum time since the previous present is not
+/// enforced; the drawable presents at the swapchain's own pacing.
+pub(super) unsafe extern "C" fn present_drawable_after_minimum_duration(
+    receiver: Id,
+    sel: Sel,
+    drawable: Id,
+    _duration: f64,
+) {
+    unsafe { present_drawable(receiver, sel, drawable) }
+}
+
 /// `-encodeSignalEvent:value:`: the event reaches `value` once everything
 /// encoded before it has completed.
 pub(super) unsafe extern "C" fn encode_signal_event(
