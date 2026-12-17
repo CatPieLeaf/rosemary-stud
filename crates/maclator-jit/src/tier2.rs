@@ -23,7 +23,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use maclator_core::cpu::{Cpu, off};
 
-use crate::emit::{EXIT_CONTINUE, EXIT_PENDING, EXIT_SPENT, EXIT_SVC, HELPER_INTERP, native_fma};
+use crate::emit::{EXIT_CONTINUE, EXIT_PENDING, EXIT_SPENT, EXIT_SVC, FPCR_FZ, HELPER_INTERP, native_fma};
 
 /// Regions stay inside their entry's guest page, the unit maclator tracks
 /// translations and invalidation by.
@@ -715,6 +715,8 @@ struct FpRun {
     /// Nonzero when the FPCR asks for more than default NaNs.
     other_mode: Value,
     nan: Option<Value>,
+    /// Lanes that would differ under FPCR.FZ.
+    flushed: Option<Value>,
 }
 
 struct Lifter<'a, 'b> {
@@ -725,6 +727,10 @@ struct Lifter<'a, 'b> {
     v: [Variable; 32],
     /// FPCR is the default, so host FP gives the guest's rounding.
     fp_default: Variable,
+    /// FPCR is exactly FZ: host FP is right unless a denormal is involved.
+    fp_fz: Variable,
+    /// Scalar FP operands read by the instruction being lifted.
+    fp_operands: Vec<Value>,
     nzcv: [Variable; 4],
     /// Operands of the last flag-setting operation and its `Kind::tag`.
     fa: Variable,
@@ -815,6 +821,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
         let x = std::array::from_fn(|_| b.declare_var(I64));
         let v = std::array::from_fn(|_| b.declare_var(I8X16));
         let fp_default = b.declare_var(I8);
+        let fp_fz = b.declare_var(I8);
         let nzcv = std::array::from_fn(|_| b.declare_var(I8));
         let fa = b.declare_var(I64);
         let fb = b.declare_var(I64);
@@ -834,6 +841,8 @@ impl<'a, 'b> Lifter<'a, 'b> {
             x,
             v,
             fp_default,
+            fp_fz,
+            fp_operands: Vec::new(),
             nzcv,
             fa,
             fb,
@@ -873,8 +882,11 @@ impl<'a, 'b> Lifter<'a, 'b> {
             self.b.def_var(self.v[i], v);
         }
         let fpcr = self.b.ins().load(I64, mem(), self.cpu, off::FPCR as i32);
-        let default = self.b.ins().icmp_imm_s(IntCC::Equal, fpcr, 0);
+        let controls = self.b.ins().band_imm_s(fpcr, !(FPCR_FZ as i64));
+        let default = self.b.ins().icmp_imm_s(IntCC::Equal, controls, 0);
         self.b.def_var(self.fp_default, default);
+        let fz = self.b.ins().icmp_imm_s(IntCC::Equal, fpcr, FPCR_FZ as i64);
+        self.b.def_var(self.fp_fz, fz);
         for f in 0..4 {
             let v = self
                 .b
@@ -2493,14 +2505,39 @@ impl<'a, 'b> Lifter<'a, 'b> {
 
     fn fscalar(&mut self, n: u32, double: bool) -> Value {
         let want = if double { F64 } else { F32 };
-        if let Some(x) = self.vlow[n as usize] {
-            if self.b.func.dfg.value_type(x) == want {
-                return x;
+        let x = match self.vlow[n as usize] {
+            Some(x) if self.b.func.dfg.value_type(x) == want => x,
+            _ => {
+                let v = self.vr(n);
+                let v = self.cast(if double { F64X2 } else { F32X4 }, v);
+                self.b.ins().extractlane(v, 0)
             }
-        }
-        let v = self.vr(n);
-        let v = self.cast(if double { F64X2 } else { F32X4 }, v);
-        self.b.ins().extractlane(v, 0)
+        };
+        self.fp_operands.push(x);
+        x
+    }
+
+    /// Lanes (or the scalar) whose magnitude is nonzero and below the smallest
+    /// normal, or up to it when `result` (a result FZ would have flushed).
+    fn denormal(&mut self, x: Value, result: bool) -> Value {
+        let ty = self.b.func.dfg.value_type(x);
+        let lane = ty.lane_type();
+        let min = if lane == F64 {
+            self.b.ins().f64const(f64::MIN_POSITIVE)
+        } else {
+            self.b.ins().f32const(f32::MIN_POSITIVE)
+        };
+        let zero = if lane == F64 { self.b.ins().f64const(0.0) } else { self.b.ins().f32const(0.0) };
+        let (min, zero) = if ty.is_vector() {
+            (self.b.ins().splat(ty, min), self.b.ins().splat(ty, zero))
+        } else {
+            (min, zero)
+        };
+        let abs = self.b.ins().fabs(x);
+        let cc = if result { FloatCC::LessThanOrEqual } else { FloatCC::LessThan };
+        let small = self.b.ins().fcmp(cc, abs, min);
+        let nonzero = self.b.ins().fcmp(FloatCC::NotEqual, abs, zero);
+        self.b.ins().band(small, nonzero)
     }
 
     fn nan_scalar(&mut self, r: Value) -> Value {
@@ -2513,7 +2550,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
         self.cast(I8X16, m)
     }
 
-    fn fp_run(&mut self, op: impl FnOnce(&mut Self) -> (u32, Value, Value)) {
+    fn fp_run(&mut self, op: impl FnOnce(&mut Self) -> (u32, Value, Value, Value)) {
         if self.run.is_none() {
             let default = self.b.use_var(self.fp_default);
             let other_mode = self.b.ins().icmp_imm_u(IntCC::Equal, default, 0);
@@ -2524,13 +2561,18 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 vlow: self.vlow,
                 other_mode,
                 nan: None,
+                flushed: None,
             });
         }
-        let (rd, res, nan) = op(self);
+        let (rd, res, nan, flushed) = op(self);
         let run = self.run.as_mut().unwrap();
         run.nan = Some(match run.nan {
             Some(acc) => self.b.ins().bor(acc, nan),
             None => nan,
+        });
+        run.flushed = Some(match run.flushed {
+            Some(acc) => self.b.ins().bor(acc, flushed),
+            None => flushed,
         });
         self.wv(rd, res);
         let next = self.pc + 4;
@@ -2547,7 +2589,13 @@ impl<'a, 'b> Lifter<'a, 'b> {
         let Some(run) = self.run.take() else { return };
         let Some(nan) = run.nan else { return };
         let nan = self.b.ins().vany_true(nan);
-        let any = self.b.ins().bor(nan, run.other_mode);
+        let mut any = self.b.ins().bor(nan, run.other_mode);
+        if let Some(flushed) = run.flushed {
+            let flushed = self.b.ins().vany_true(flushed);
+            let fz = self.b.use_var(self.fp_fz);
+            let flushed = self.b.ins().band(flushed, fz);
+            any = self.b.ins().bor(any, flushed);
+        }
         let ok = self.b.create_block();
         let slow = self.cold_block();
         self.b.ins().brif(any, slow, &[], ok, &[]);
@@ -2574,16 +2622,42 @@ impl<'a, 'b> Lifter<'a, 'b> {
         self.b.ins().brif(default, fast, &[], slow, &[]);
         self.b.switch_to_block(fast);
         self.last_scalar = None;
-        if let Some((rd, res, nan)) = op(self) {
-            let scalar = self.last_scalar.filter(|&x| {
-                let ty = self.b.func.dfg.value_type(x);
-                ty == F32 || ty == F64
+        self.fp_operands.clear();
+        let done = op(self);
+        let scalar = self.last_scalar.filter(|&x| {
+            let ty = self.b.func.dfg.value_type(x);
+            ty == F32 || ty == F64
+        });
+        // FZ only changes the outcome when an operand or the result is denormal.
+        let mut flushed = None;
+        for x in std::mem::take(&mut self.fp_operands).into_iter().map(|x| (x, false)).chain(scalar.map(|x| (x, true))) {
+            let d = self.denormal(x.0, x.1);
+            flushed = Some(match flushed {
+                Some(acc) => self.b.ins().bor(acc, d),
+                None => d,
             });
+        }
+        let guard = match flushed {
+            Some(f) => {
+                let fz = self.b.use_var(self.fp_fz);
+                Some(self.b.ins().band(f, fz))
+            }
+            None => None,
+        };
+        if let Some((rd, res, nan)) = done {
+            let nan = match guard {
+                Some(g) => self.b.ins().bor(nan, g),
+                None => nan,
+            };
             let ok = self.b.create_block();
             self.b.ins().brif(nan, slow, &[], ok, &[]);
             self.b.switch_to_block(ok);
             self.wv(rd, res);
             self.vlow[rd as usize] = scalar;
+        } else if let Some(g) = guard {
+            let ok = self.b.create_block();
+            self.b.ins().brif(g, slow, &[], ok, &[]);
+            self.b.switch_to_block(ok);
         }
         self.fallthrough();
         let after = self.vlow;
@@ -2808,6 +2882,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 let n = l.cast(ty, n);
                 let m = l.vr(rm);
                 let m = l.cast(ty, m);
+                let mut operands = vec![n, m];
                 let r = match kind {
                     (0, 0, 0b11010) => l.b.ins().fadd(n, m),
                     (0, _, 0b11010) => l.b.ins().fsub(n, m),
@@ -2816,13 +2891,21 @@ impl<'a, 'b> Lifter<'a, 'b> {
                     (_, a, _) => {
                         let d = l.vr(rd);
                         let d = l.cast(ty, d);
+                        operands.push(d);
                         let n = if a != 0 { l.b.ins().fneg(n) } else { n };
                         l.b.ins().fma(n, m, d)
                     }
                 };
+                let mut flushed = l.denormal(r, true);
+                for x in operands {
+                    let d = l.denormal(x, false);
+                    flushed = l.b.ins().bor(flushed, d);
+                }
+                let flushed = l.cast(I8X16, flushed);
+                let flushed = l.half(q, flushed);
                 let r = l.half(q, r);
                 let nan = l.nan_vector(r, sz);
-                (rd, r, nan)
+                (rd, r, nan, flushed)
             });
         }
         self.interpret(insn)
@@ -2955,8 +3038,12 @@ mod tests {
             for i in 0..32 {
                 init.v[i] = [rng.val(), rng.val()];
             }
-            // Mostly the default FPCR, sometimes another rounding mode.
-            init.fpcr = if rng.next() % 4 == 0 { 0x0040_0000 } else { 0 };
+            // Mostly the default FPCR, sometimes another rounding mode or FZ.
+            init.fpcr = match rng.next() % 4 {
+                0 => 0x0040_0000,
+                1 => FPCR_FZ,
+                _ => 0,
+            };
             init.set_nzcv((rng.next() % 16) as u32);
             init.pc = start;
             init.budget = crate::JIT_BUDGET;

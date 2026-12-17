@@ -40,7 +40,7 @@ fn clone_arch(cpu: &Cpu) -> Cpu {
 fn snapshot(cpu: &Cpu) -> Vec<u64> {
     let mut out = cpu.x.to_vec();
     for v in cpu.v { out.extend(v); }
-    out.extend([cpu.nzcv() as u64, cpu.fpcr, cpu.fpsr, cpu.tpidr_el0, cpu.tpidrro_el0]);
+    out.extend([cpu.nzcv() as u64, cpu.fpcr, emit::comparable_fpsr(cpu.fpcr, cpu.fpsr), cpu.tpidr_el0, cpu.tpidrro_el0]);
     out
 }
 

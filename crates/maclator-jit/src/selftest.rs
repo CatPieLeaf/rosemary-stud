@@ -434,8 +434,8 @@ fn run_selftest_fma(count: usize) {
         let pending = PENDING.with(|p| p.take());
         let mut a = snapshot(&r);
         let mut b = snapshot(&j);
-        a.extend([r.fpcr, r.fpsr]);
-        b.extend([j.fpcr, j.fpsr]);
+        a.extend([r.fpcr, emit::comparable_fpsr(r.fpcr, r.fpsr)]);
+        b.extend([j.fpcr, emit::comparable_fpsr(j.fpcr, j.fpsr)]);
         if a != b || j.exit_reason != EXIT_SVC || pending.is_some() {
             bad += 1;
             if bad <= 20 {

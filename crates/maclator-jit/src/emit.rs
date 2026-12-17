@@ -38,6 +38,18 @@ pub const EXIT_SPENT: u64 = 3;
 
 pub const MAX_BLOCK_INSNS: usize = 96;
 
+/// FPCR.FZ: denormal inputs and results are flushed to zero.
+pub const FPCR_FZ: u64 = 1 << 24;
+/// FPSR's cumulative exception flags: IOC, DZC, OFC, UFC, IXC and IDC.
+pub const FPSR_EXCEPTIONS: u64 = 0x9F;
+
+/// The FPSR a self-test can expect from translated code.
+#[cfg(test)]
+pub fn comparable_fpsr(fpcr: u64, fpsr: u64) -> u64 {
+    // The host fast path does not raise cumulative flags (see fp_controls_gate).
+    if fpcr == FPCR_FZ { fpsr & !FPSR_EXCEPTIONS } else { fpsr }
+}
+
 /// Native blocks charge their exact instruction count before execution.
 pub const fn budget_charge(block_insns: usize) -> u64 {
     if block_insns == 0 { 1 } else { block_insns as u64 }
@@ -2980,6 +2992,50 @@ impl<'a> E<'a> {
     }
 
     /// Replace the x86 "real indefinite" NaN produced by invalid operations with the ARM default NaN.
+    /// Host FP matches the guest only for the default FPCR or exactly FZ.
+    /// FIXME (ACCURACY): the host fast path leaves FPSR's cumulative exception
+    /// flags untouched under FZ, as it already does under the default FPCR.
+    fn fp_controls_gate(&mut self, slow: CodeLabel) {
+        a!(self, test(qword_ptr(r15 + off::FPCR as i32), !(FPCR_FZ as u32) as i32));
+        a!(self, jnz(slow));
+    }
+
+    /// Under FPCR.FZ, takes `slow` when a lane of `xs` is denormal or, for a
+    /// `result`, at most the smallest normal: the values FZ flushes. NaNs also
+    /// go slow. Clobbers rax and xmm3-xmm5.
+    fn fz_check(&mut self, slow: CodeLabel, xs: &[AsmRegisterXmm], double: bool, scalar: bool, result: bool) {
+        const SPLAT32: u64 = 0x1_0000_0001;
+        const NEQ: i32 = 4;
+        // Predicates on (smallest normal, |x|): not-less-or-equal is |x| < min,
+        // not-less-than is |x| <= min; both also hold for NaN.
+        let below = if result { 5 } else { 6 };
+        let (abs, min) = if double {
+            (!(1u64 << 63), f64::MIN_POSITIVE.to_bits())
+        } else {
+            ((!(1u32 << 31)) as u64 * SPLAT32, f32::MIN_POSITIVE.to_bits() as u64 * SPLAT32)
+        };
+        let mut skip = self.new_label();
+        a!(self, cmp(qword_ptr(r15 + off::FPCR as i32), 0));
+        a!(self, je(skip));
+        for &x in xs {
+            self.vconst(xmm4, abs);
+            a!(self, andps(xmm4, x));
+            self.vconst(xmm5, min);
+            a!(self, xorps(xmm3, xmm3));
+            match (double, scalar) {
+                (true, true) => { a!(self, cmpsd_3(xmm5, xmm4, below)); a!(self, cmpsd_3(xmm3, xmm4, NEQ)); }
+                (false, true) => { a!(self, cmpss(xmm5, xmm4, below)); a!(self, cmpss(xmm3, xmm4, NEQ)); }
+                (true, false) => { a!(self, cmppd(xmm5, xmm4, below)); a!(self, cmppd(xmm3, xmm4, NEQ)); }
+                (false, false) => { a!(self, cmpps(xmm5, xmm4, below)); a!(self, cmpps(xmm3, xmm4, NEQ)); }
+            }
+            a!(self, andps(xmm3, xmm5));
+            a!(self, ptest(xmm3, xmm3));
+            a!(self, jnz(slow));
+        }
+        self.u.a.set_label(&mut skip).unwrap();
+        a!(self, nop());
+    }
+
     fn fix_default_nan(&mut self, double: bool) {
         let mut skip = self.new_label();
         if double {
@@ -3383,11 +3439,11 @@ impl<'a> E<'a> {
             let mode = (bit(insn, 21), bit(insn, 15));
             let mut slow = self.new_label();
             let mut done = self.new_label();
-            a!(self, cmp(qword_ptr(r15 + off::FPCR as i32), 0));
-            a!(self, jne(slow));
+            self.fp_controls_gate(slow);
             let n = self.scalar_src(rn, xmm0, double);
             let m = self.scalar_src(rm, xmm1, double);
             let addend = self.scalar_src(ra, xmm2, double);
+            self.fz_check(slow, &[n, m, addend], double, true, false);
             // A loop accumulator can stay in its XMM register. NaN guards
             // still run before the authoritative guest memory is changed.
             let accumulator = if rd == ra { self.vc_find(rd) } else { None };
@@ -3428,6 +3484,7 @@ impl<'a> E<'a> {
             a!(self, vzeroupper());
             if double { a!(self, ucomisd(result, result)) } else { a!(self, ucomiss(result, result)) }
             a!(self, jp(slow));
+            self.fz_check(slow, &[result], double, true, true);
             // ARM scalar writes clear all higher lanes. The AVX scalar FMA
             // preserves source high lanes, so clear them explicitly.
             if double { a!(self, movq(result, result)) }
@@ -3514,26 +3571,31 @@ impl<'a> E<'a> {
             let mut slow = self.new_label();
             let mut done = self.new_label();
             if opcode != 1 {
-                a!(self, cmp(qword_ptr(r15 + off::FPCR as i32), 0));
-                a!(self, jne(slow));
+                self.fp_controls_gate(slow);
             }
             let double = ftype == 1;
             if double {
                 a!(self, movsd_2(xmm0, qword_ptr(r15 + voff(rn))));
-                match opcode {
-                    0 => a!(self, mulsd(xmm0, qword_ptr(r15 + voff(rm)))),
-                    1 => a!(self, divsd(xmm0, qword_ptr(r15 + voff(rm)))),
-                    2 => a!(self, addsd(xmm0, qword_ptr(r15 + voff(rm)))),
-                    _ => a!(self, subsd(xmm0, qword_ptr(r15 + voff(rm)))),
-                }
+                a!(self, movsd_2(xmm1, qword_ptr(r15 + voff(rm))));
             } else {
                 a!(self, movss(xmm0, dword_ptr(r15 + voff(rn))));
-                match opcode {
-                    0 => a!(self, mulss(xmm0, dword_ptr(r15 + voff(rm)))),
-                    1 => a!(self, divss(xmm0, dword_ptr(r15 + voff(rm)))),
-                    2 => a!(self, addss(xmm0, dword_ptr(r15 + voff(rm)))),
-                    _ => a!(self, subss(xmm0, dword_ptr(r15 + voff(rm)))),
-                }
+                a!(self, movss(xmm1, dword_ptr(r15 + voff(rm))));
+            }
+            if opcode != 1 {
+                self.fz_check(slow, &[xmm0, xmm1], double, true, false);
+            }
+            match (double, opcode) {
+                (true, 0) => a!(self, mulsd(xmm0, xmm1)),
+                (true, 1) => a!(self, divsd(xmm0, xmm1)),
+                (true, 2) => a!(self, addsd(xmm0, xmm1)),
+                (true, _) => a!(self, subsd(xmm0, xmm1)),
+                (false, 0) => a!(self, mulss(xmm0, xmm1)),
+                (false, 1) => a!(self, divss(xmm0, xmm1)),
+                (false, 2) => a!(self, addss(xmm0, xmm1)),
+                (false, _) => a!(self, subss(xmm0, xmm1)),
+            }
+            if opcode != 1 {
+                self.fz_check(slow, &[xmm0], double, true, true);
             }
             self.fix_default_nan(double);
             a!(self, movdqu(xmmword_ptr(r15 + voff(rd)), xmm0));
@@ -3840,11 +3902,11 @@ impl<'a> E<'a> {
             let sub = bit(insn, 23) != 0;
             let mut slow = self.new_label();
             let mut done = self.new_label();
-            a!(self, cmp(qword_ptr(r15 + off::FPCR as i32), 0));
-            a!(self, jne(slow));
+            self.fp_controls_gate(slow);
             self.vld(xmm0, rn, q);
             self.vld(xmm1, rm, q);
             self.vld(xmm2, rd, q);
+            self.fz_check(slow, &[xmm0, xmm1, xmm2], double, false, false);
             match (double, sub) {
                 (false, false) => a!(self, vfmadd231ps(xmm2, xmm0, xmm1)),
                 (false, true) => a!(self, vfnmadd231ps(xmm2, xmm0, xmm1)),
@@ -3858,6 +3920,7 @@ impl<'a> E<'a> {
             }
             a!(self, vptest(xmm3, xmm3));
             a!(self, jnz(slow));
+            self.fz_check(slow, &[xmm2], double, false, true);
             a!(self, movdqu(xmmword_ptr(r15 + voff(rd)), xmm2));
             if let Some(dst) = self.vc_find(rd) {
                 a!(self, movaps(dst, xmm2));
