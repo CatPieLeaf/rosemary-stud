@@ -1310,6 +1310,10 @@ mod tests {
 
     fn class(name: &std::ffi::CStr, methods: &[(&str, *const c_void, &std::ffi::CStr)]) -> Id {
         crate::bootstrap();
+        // A class is visible before its methods are added; tests on other
+        // threads must not message it in between.
+        static REGISTERING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _registering = REGISTERING.lock().unwrap_or_else(|e| e.into_inner());
         let class = objc::class::lookup(name).unwrap_or_else(|| {
             let class = corefoundation::base::register(
                 name,
