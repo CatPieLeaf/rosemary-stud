@@ -5,7 +5,7 @@
 //! in the interpreter through `helper_interp`; control leaving the loop
 //! returns to the dispatcher, which carries on in tier 1.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 
@@ -35,6 +35,14 @@ const TBI_MASK: i64 = 0x00FF_FFFF_FFFF_FFFF;
 static TRIED: Mutex<Option<BTreeSet<u64>>> = Mutex::new(None);
 /// Counts guest code invalidations, so a region compiled meanwhile is dropped.
 static INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Tier-2 entry stubs, for the JIT checker: whether the region touches
+/// shared memory, and how many instructions it holds.
+static BRIDGES: Mutex<Option<HashMap<u64, (bool, usize)>>> = Mutex::new(None);
+
+pub(crate) fn checked_region(host: u64) -> Option<(bool, usize)> {
+    BRIDGES.lock().unwrap().as_ref()?.get(&host).copied()
+}
 
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -147,6 +155,13 @@ fn install(pc: u64, region: &RegionCode, code: &Code, generation: u64, backend: 
         .map(|&e| Some((e, place(&bridge(func, e)?, 1))))
         .collect();
     let Some(stubs) = stubs else { return };
+    if crate::verify_tier2() {
+        let shared = region.insns.values().any(|&i| crate::shares_memory(i));
+        let mut bridges = BRIDGES.lock().unwrap();
+        for &(_, at) in &stubs {
+            bridges.get_or_insert_with(HashMap::new).insert(at, (shared, region.insns.len()));
+        }
+    }
     let pages: BTreeSet<u64> = region.insns.keys().map(|pc| pc >> PAGE_SHIFT).collect();
     for (entry, at) in stubs {
         crate::promote_held(entry, at, lo, hi, &pages);
@@ -731,6 +746,8 @@ struct Lifter<'a, 'b> {
     fp_fz: Variable,
     /// Scalar FP operands read by the instruction being lifted.
     fp_operands: Vec<Value>,
+    /// Guest instructions executed, kept only for the JIT checker.
+    counted: Option<Variable>,
     nzcv: [Variable; 4],
     /// Operands of the last flag-setting operation and its `Kind::tag`.
     fa: Variable,
@@ -822,6 +839,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
         let v = std::array::from_fn(|_| b.declare_var(I8X16));
         let fp_default = b.declare_var(I8);
         let fp_fz = b.declare_var(I8);
+        let counted = crate::verify_tier2().then(|| b.declare_var(I64));
         let nzcv = std::array::from_fn(|_| b.declare_var(I8));
         let fa = b.declare_var(I64);
         let fb = b.declare_var(I64);
@@ -843,6 +861,7 @@ impl<'a, 'b> Lifter<'a, 'b> {
             fp_default,
             fp_fz,
             fp_operands: Vec::new(),
+            counted,
             nzcv,
             fa,
             fb,
@@ -918,6 +937,10 @@ impl<'a, 'b> Lifter<'a, 'b> {
         }
         let v = self.b.use_var(self.budget);
         self.b.ins().store(mem(), v, self.cpu, off::BUDGET as i32);
+        if let Some(counted) = self.counted {
+            let n = self.b.use_var(counted);
+            self.b.ins().store(mem(), n, self.cpu, off::TIER2_INSNS as i32);
+        }
     }
 
     /// Leaves for the dispatcher through the region's one exit block, so
@@ -992,6 +1015,9 @@ impl<'a, 'b> Lifter<'a, 'b> {
         let zero = self.b.ins().iconst(I64, 0);
         self.b.def_var(self.fa, zero);
         self.b.def_var(self.fb, zero);
+        if let Some(counted) = self.counted {
+            self.b.def_var(counted, zero);
+        }
         self.load_state();
         let pcs: Vec<u64> = self.region.insns.keys().copied().collect();
         for &pc in &pcs {
@@ -1053,6 +1079,11 @@ impl<'a, 'b> Lifter<'a, 'b> {
                 _ => [None; 32],
             };
             let insn = self.region.insns[&pc];
+            if let Some(counted) = self.counted {
+                let n = self.b.use_var(counted);
+                let n = self.b.ins().iadd_imm_s(n, 1);
+                self.b.def_var(counted, n);
+            }
             self.insn(insn);
         }
         self.finish_call();
@@ -1565,6 +1596,10 @@ impl<'a, 'b> Lifter<'a, 'b> {
         self.leave(target, EXIT_CONTINUE, 0);
         self.b.switch_to_block(back);
         self.load_state();
+        if let Some(counted) = self.counted {
+            let called_out = self.b.ins().iconst(I64, i64::MIN);
+            self.b.def_var(counted, called_out);
+        }
         let lo = *self.call_links.iter().next().unwrap();
         let mut switch = Switch::new();
         let mut arms = Vec::new();

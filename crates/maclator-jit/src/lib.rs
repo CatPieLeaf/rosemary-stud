@@ -803,39 +803,66 @@ fn cpu_clone(c: &Cpu) -> Box<Cpu> {
 
 /// Run one block in the interpreter (reference), undo its memory writes,
 /// then run the translated block and compare.
+/// Instructions the JIT checker cannot run twice: memory other threads use
+/// (exclusive and ordered accesses, atomics) and svc. Undoing the reference
+/// run's stores would erase other threads' updates.
+pub(crate) fn shares_memory(i: u32) -> bool {
+    (i & 0x3F00_0000 == 0x0800_0000)
+        || (i & 0x3B20_0C00 == 0x3820_0000 && (i >> 26) & 1 == 0)
+        || (i & 0x3F20_0C00 == 0x1900_0000)
+        || (i & 0xFFE0_001F == 0xD400_0001)
+}
+
+/// MACLATOR_JIT_VERIFY_TIER2 also checks tier-2 regions.
+pub(crate) fn verify_tier2() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| verify_mode() && std::env::var_os("MACLATOR_JIT_VERIFY_TIER2").is_some())
+}
+
 fn verify_block(cpu: &mut Cpu, host: u64) {
     use maclator_core::mem;
     mem::LOGGING_ENABLED.store(true, Ordering::Relaxed);
     let start_pc = cpu.pc;
+
     // MACLATOR_JIT_VERIFY=<n> checks each block address only n times, so hot
     // loops stop paying for the reference run.
     static LIMIT: OnceLock<u32> = OnceLock::new();
     let limit = *LIMIT.get_or_init(|| std::env::var("MACLATOR_JIT_VERIFY").ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX));
     thread_local! { static CHECKED: RefCell<FastMap<u64, u32>> = RefCell::new(FastMap::default()); }
     let seen = CHECKED.with(|c| { let mut c = c.borrow_mut(); let n = c.entry(start_pc).or_insert(0); *n = n.saturating_add(1); *n });
-    // Shared-memory ops and svc cannot be run twice: undoing the reference's
-    // stores would erase other threads' updates (refcounts). Run them once.
-    let racy = (0..emit::MAX_BLOCK_INSNS as u64)
-        .map(|k| unsafe { mem::r32(start_pc + 4 * k) })
-        .scan(false, |done, i| (!std::mem::replace(done, emit::is_terminator(i))).then_some(i))
-        .any(|i| {
-            (i & 0x3F00_0000 == 0x0800_0000)
-                || (i & 0x3B20_0C00 == 0x3820_0000 && (i >> 26) & 1 == 0)
-                || (i & 0x3F20_0C00 == 0x1900_0000)
-                || (i & 0xFFE0_001F == 0xD400_0001)
-        });
-    if racy || seen > limit {
+
+    let region = tier2::checked_region(host);
+    let racy = match region {
+        Some((shared, _)) => shared,
+        None => (0..emit::MAX_BLOCK_INSNS as u64)
+            .map(|k| unsafe { mem::r32(start_pc + 4 * k) })
+            .scan(false, |done, i| (!std::mem::replace(done, emit::is_terminator(i))).then_some(i))
+            .any(shares_memory),
+    };
+    // Checking only tier 2: plain blocks run with their full budget, which
+    // is also what lets hot code reach tier 2.
+    let unchecked = region.is_none() && verify_tier2();
+    if racy || seen > limit || unchecked {
         cpu.budget = JIT_BUDGET;
         unsafe { maclator_jit_enter(cpu, host) };
         return;
     }
+    // A tier-2 region runs on a small budget, which bounds how far its loops
+    // go and so how far the reference has to follow.
+    let tier2_budget = emit::MAX_BLOCK_INSNS as u64;
+    let most = match region {
+        Some((_, len)) => tier2_budget as usize + 2 * len,
+        None => emit::MAX_BLOCK_INSNS,
+    };
+    let initial = cpu_clone(cpu);
     let mut r = cpu_clone(cpu);
-    // The reference runs one instruction at a time so a JIT unit that stops
-    // early can be compared against the matching reference step.
+
+    // The reference runs one instruction at a time so the translated code can
+    // be compared against the matching reference step.
     let mut steps: Vec<(Box<Cpu>, Vec<(u64, [u8; 16], usize)>)> = Vec::new();
     let mut ref_exit = None;
     let mut executed = Vec::new();
-    for _ in 0..emit::MAX_BLOCK_INSNS {
+    for _ in 0..most {
         let insn = unsafe { mem::r32(r.pc) };
         executed.push((r.pc, insn));
         let term = emit::is_terminator(insn);
@@ -846,7 +873,7 @@ fn verify_block(cpu: &mut Cpu, host: u64) {
             ref_exit = Some(e);
             break;
         }
-        if term {
+        if term && region.is_none() {
             break;
         }
     }
@@ -866,20 +893,47 @@ fn verify_block(cpu: &mut Cpu, host: u64) {
         }
     }
     let mem_before: Vec<Vec<u8>> = touched.iter().map(|&(a, n)| read(a, n)).collect();
-    // Budget is charged per instruction, so this stops the JIT unit (and any
-    // loop it contains) where the reference stopped.
-    cpu.budget = executed.len() as u64;
+
+    // Budget is charged per instruction in tier 1, so this stops the unit
+    // (and any loop it contains) where the reference stopped.
+    cpu.budget = match region {
+        Some(_) => tier2_budget,
+        None => executed.len() as u64,
+    };
+    cpu.tier2_insns = 0;
     unsafe { maclator_jit_enter(cpu, host) };
 
-    let jit_pending = cpu.exit_reason == EXIT_PENDING;
-    let jit_exited = jit_pending || cpu.exit_reason == EXIT_SVC;
-    // A JIT unit may end before the reference block does; compare at that step.
-    let early = (!jit_exited && r.pc != cpu.pc)
-        .then(|| executed.iter().skip(1).position(|&(pc, _)| pc == cpu.pc))
-        .flatten();
-    let (r, want_mem, ref_exit) = match early {
-        Some(k) => (&steps[k].0, &mem_after[k], None),
-        None => (&r, mem_after.last().unwrap_or(&mem_before), ref_exit),
+    let jit_exited = cpu.exit_reason == EXIT_PENDING || cpu.exit_reason == EXIT_SVC;
+    // The reference step to compare with; None is the state before the first.
+    let pick: Option<usize> = match region {
+        Some(_) => {
+            let count = cpu.tier2_insns as i64;
+            // Zero: the region did not run; negative: it called out, so the
+            // count no longer says how far the reference should go.
+            if count <= 0 || count as usize > steps.len() {
+                return;
+            }
+            let k = count as usize - 1;
+            // An exit that redoes an instruction elsewhere counted it unrun.
+            match steps[k].0.pc != cpu.pc && executed[k].0 == cpu.pc {
+                true => k.checked_sub(1),
+                false => Some(k),
+            }
+        }
+        // A tier-1 unit may end before the reference block does.
+        None => match (!jit_exited && r.pc != cpu.pc)
+            .then(|| executed.iter().skip(1).position(|&(pc, _)| pc == cpu.pc))
+            .flatten()
+        {
+            Some(k) => Some(k),
+            None => steps.len().checked_sub(1),
+        },
+    };
+    let last = steps.len().checked_sub(1);
+    let ref_exit = if pick == last { ref_exit } else { None };
+    let (r, want_mem) = match pick {
+        Some(k) => (&*steps[k].0, &mem_after[k]),
+        None => (&*initial, &mem_before),
     };
     let mut diffs = Vec::new();
     if ref_exit.is_some() != jit_exited {
@@ -890,7 +944,9 @@ fn verify_block(cpu: &mut Cpu, host: u64) {
             diffs.push(format!("x{i}: ref={:#x} jit={:#x}", r.x[i], cpu.x[i]));
         }
     }
-    if r.nzcv() != cpu.nzcv() {
+    // Flags the code at the exit overwrites before reading are left unstored.
+    let flags_dead = emit::flags_dead_at(cpu.pc, &|a| Some(unsafe { mem::r32(a) }));
+    if r.nzcv() != cpu.nzcv() && !flags_dead {
         diffs.push(format!("nzcv: ref={:x} jit={:x}", r.nzcv(), cpu.nzcv()));
     }
     if r.pc != cpu.pc && ref_exit.is_none() {
@@ -918,8 +974,13 @@ fn verify_block(cpu: &mut Cpu, host: u64) {
             *c
         };
         if n == 1 || n.is_power_of_two() {
-            let mut out = format!("\n[verify] MISMATCH #{n} in block at {:#x} (stop {:?})\n", start_pc, early);
-            for (pc, insn) in &executed {
+            let what = match region {
+                Some(_) => format!("tier-2 region at {start_pc:#x} after {} insns", pick.map_or(0, |k| k + 1)),
+                None => format!("block at {start_pc:#x}"),
+            };
+            let mut out = format!("\n[verify] MISMATCH #{n} in {what}\n");
+            let shown = pick.map_or(0, |k| k + 1).max(1).min(executed.len());
+            for (pc, insn) in &executed[shown.saturating_sub(24)..shown] {
                 out += &format!("    {:#x}: {:08x}  {}\n", pc, insn, maclator_core::disasm::disasm(*insn));
             }
             for d in diffs.iter().take(12) {
@@ -927,9 +988,6 @@ fn verify_block(cpu: &mut Cpu, host: u64) {
             }
             unsafe { libc::write(2, out.as_ptr() as *const libc::c_void, out.len()) };
         }
-    }
-    if let Some(e) = PENDING.with(|p| p.take()) {
-        PENDING.with(|p| p.set(Some(e)));
     }
 }
 
@@ -1036,14 +1094,18 @@ pub fn run(cpu: &mut Cpu, mut on_exit: OnExit) {
         }
         match cpu.exit_reason {
             EXIT_CONTINUE | EXIT_SPENT => {
-                if cpu.budget > JIT_BUDGET && !verify_mode() {
+                if cpu.budget > JIT_BUDGET && (!verify_mode() || verify_tier2()) {
                     tier2::sample(cpu.pc, &cpu.x, cpu.x[29]);
                 }
                 let slot = cpu.exit_data;
-                if slot != 0 && !verify_mode() {
+                // Checking tier 2 keeps chaining, which is what runs code long
+                // enough to make it hot, but not into a region to check.
+                if slot != 0 && (!verify_mode() || verify_tier2()) {
                     // Chain: point the exit slot straight at the target block.
                     let target = lookup_or_translate(cpu.pc);
-                    chain_slot(slot, cpu.pc, target);
+                    if !verify_mode() || tier2::checked_region(target).is_none() {
+                        chain_slot(slot, cpu.pc, target);
+                    }
                 }
             }
             EXIT_SVC => {

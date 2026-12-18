@@ -51,6 +51,9 @@ pub struct Cpu {
     pub host_sp_limit: u64,
     /// Host function pointers called by generated code.
     pub helpers: [u64; HELPER_SLOTS],
+    /// Guest instructions the last tier-2 run executed, when the JIT checker
+    /// asks tier 2 to count them; negative after it called out.
+    pub tier2_insns: u64,
 }
 
 pub mod off {
@@ -78,6 +81,7 @@ pub mod off {
     pub const HOST_SP: usize = offset_of!(Cpu, host_sp);
     pub const HOST_SP_LIMIT: usize = offset_of!(Cpu, host_sp_limit);
     pub const HELPERS: usize = offset_of!(Cpu, helpers);
+    pub const TIER2_INSNS: usize = offset_of!(Cpu, tier2_insns);
     pub const fn xreg(n: usize) -> usize {
         X + n * 8
     }
