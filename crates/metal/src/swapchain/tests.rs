@@ -19018,4 +19018,8 @@ fn command_buffers_present_after_a_minimum_duration() {
     for selector in ["presentDrawable:", "presentDrawable:atTime:", "presentDrawable:afterMinimumDuration:"] {
         assert!(class.method(objc::sel::get(selector)).is_some(), "{selector}");
     }
+    let drawable = objc::class::lookup(c"RosemaryCAMetalDrawable").expect("registered");
+    for selector in ["present", "presentAtTime:", "presentAfterMinimumDuration:"] {
+        assert!(drawable.method(objc::sel::get(selector)).is_some(), "{selector}");
+    }
 }

@@ -98,6 +98,8 @@ pub(super) fn install() {
         "texture" => drawable_texture, c"@16@0:8";
         "layer" => drawable_layer, c"@16@0:8";
         "present" => drawable_present, c"v16@0:8";
+        "presentAtTime:" => drawable_present_after, c"v24@0:8d16";
+        "presentAfterMinimumDuration:" => drawable_present_after, c"v24@0:8d16";
         "drawableID" => drawable_id, c"Q16@0:8";
         "dealloc" => drawable_dealloc, c"v16@0:8";
     });
@@ -542,6 +544,17 @@ unsafe extern "C" fn drawable_present(receiver: Id, _sel: Sel) {
     let host = unsafe { object::body::<NativeDrawable>(receiver) }.host;
     let _pool = HostPool::new();
     unsafe { host_send_void(host, sel(c"present")) };
+}
+
+/// FIXME (ACCURACY): `-presentAtTime:` and `-presentAfterMinimumDuration:`
+/// present as soon as they can, as `-present` does; the time is not honoured.
+unsafe extern "C" fn drawable_present_after(receiver: Id, sel: Sel, _time: f64) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!("rosemary: Metal: a drawable's timed present presents now, time ignored");
+    });
+    // SAFETY: the same receiver `-present` takes.
+    unsafe { drawable_present(receiver, sel) }
 }
 
 unsafe extern "C" fn drawable_dealloc(receiver: Id, _sel: Sel) {

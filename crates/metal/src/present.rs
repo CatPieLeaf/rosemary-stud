@@ -591,6 +591,17 @@ unsafe extern "C" fn drawable_present(receiver: Id, _sel: Sel) {
     }
 }
 
+/// FIXME (ACCURACY): `-presentAtTime:` and `-presentAfterMinimumDuration:`
+/// present as soon as they can, as `-present` does; the time is not honoured.
+unsafe extern "C" fn drawable_present_after(receiver: Id, sel: Sel, _time: f64) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!("rosemary: Metal: a drawable's timed present presents now, time ignored");
+    });
+    // SAFETY: the same receiver `-present` takes.
+    unsafe { drawable_present(receiver, sel) }
+}
+
 /// `-[CAMetalDrawable dealloc]`.
 ///
 /// A drawable outlives the cache entry that vended it whenever a command
@@ -1735,6 +1746,8 @@ pub(crate) fn install() {
         "texture" => drawable_texture, c"@16@0:8";
         "layer" => drawable_layer, c"@16@0:8";
         "present" => drawable_present, c"v16@0:8";
+        "presentAtTime:" => drawable_present_after, c"v24@0:8d16";
+        "presentAfterMinimumDuration:" => drawable_present_after, c"v24@0:8d16";
         "drawableID" => drawable_id, c"Q16@0:8";
         "addPresentedHandler:" => add_presented_handler, c"v24@0:8@?16";
         "presentedTime" => presented_time, c"d16@0:8";
