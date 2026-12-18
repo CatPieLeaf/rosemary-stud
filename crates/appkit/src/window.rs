@@ -107,6 +107,8 @@ pub struct Window {
     window_controller: Id,
     /// `-setHidesOnDeactivate:`, kept so a program reads back what it set.
     hides_on_deactivate: usize,
+    /// `-setIgnoresMouseEvents:`: the pointer passes through to what is below.
+    ignores_mouse_events: usize,
     /// `-setExcludedFromWindowsMenu:`, likewise; no Windows menu lists windows.
     excluded_from_windows_menu: usize,
     /// When this window was last ordered front, from [`ORDERED`]: the stacking
@@ -189,8 +191,8 @@ mod window_level {
     pub const FLOATING: isize = 3;
     /// `NSPopUpMenuWindowLevel`: a menu, a combo box's list, a popover.
     pub const POPUP_MENU: isize = 101;
-    /// `NSScreenSaverWindowLevel`, which is where Qt puts a tooltip - above
-    /// everything, and never taking the pointer or the keyboard.
+    /// `NSScreenSaverWindowLevel`, which is where Qt puts a tooltip, and a
+    /// popup opened from a window there.
     pub const SCREEN_SAVER: isize = 1000;
 }
 
@@ -256,7 +258,12 @@ fn presentation(window: &Window) -> Presentation {
         return Presentation::Toplevel;
     }
     match window.level {
-        level if level >= window_level::SCREEN_SAVER => Presentation::Tooltip,
+        // A window at any level takes the pointer unless it asked not to:
+        // Studio's dropdowns open at this level and are clicked.
+        level if level >= window_level::SCREEN_SAVER && window.ignores_mouse_events != 0 => {
+            Presentation::Tooltip
+        }
+        level if level >= window_level::SCREEN_SAVER => Presentation::Menu,
         level if level >= window_level::POPUP_MENU => Presentation::Menu,
         // A transient floating window, such as a drag indicator, is placed by
         // the program; the host tiles and focuses a toplevel as it likes.
@@ -3658,6 +3665,14 @@ unsafe extern "C" fn set_hides_on_deactivate(receiver: Id, _sel: Sel, value: u8)
     window_of(receiver).hides_on_deactivate = value as usize;
 }
 
+unsafe extern "C" fn ignores_mouse_events(receiver: Id, _sel: Sel) -> u8 {
+    (window_of(receiver).ignores_mouse_events != 0) as u8
+}
+
+unsafe extern "C" fn set_ignores_mouse_events(receiver: Id, _sel: Sel, value: u8) {
+    window_of(receiver).ignores_mouse_events = value as usize;
+}
+
 unsafe extern "C" fn is_excluded_from_windows_menu(receiver: Id, _sel: Sel) -> u8 {
     (window_of(receiver).excluded_from_windows_menu != 0) as u8
 }
@@ -5155,7 +5170,7 @@ pub(crate) fn install() {
         "setRepresentedFilename:" => set_represented_filename, c"v24@0:8@16";
         "representedURL" => represented_url, c"@16@0:8";
         "setRepresentedURL:" => set_represented_url, c"v24@0:8@16";
-        "ignoresMouseEvents" => no, c"c16@0:8";
+        "ignoresMouseEvents" => ignores_mouse_events, c"c16@0:8";
         "toolbar" => nil, c"@16@0:8";
         "depthLimit" => zero_depth, c"i16@0:8";
         "setDepthLimit:" => ignored_depth, c"v20@0:8i16";
@@ -5169,7 +5184,7 @@ pub(crate) fn install() {
         "setMovable:" => set_movable, c"v20@0:8c16";
         "isMovable" => is_movable, c"c16@0:8";
         "performWindowDragWithEvent:" => perform_window_drag_with_event, c"v24@0:8@16";
-        "setIgnoresMouseEvents:" => ignored_flag, c"v20@0:8c16";
+        "setIgnoresMouseEvents:" => set_ignores_mouse_events, c"v20@0:8c16";
         "collectionBehavior" => collection_behavior, c"Q16@0:8";
         "setCollectionBehavior:" => set_collection_behavior, c"v24@0:8Q16";
         "firstResponder" => first_responder, c"@16@0:8";
@@ -5240,7 +5255,11 @@ mod tests {
             assert!(takes_key(window, presentation(body)), "level {level}");
         }
 
+        // A window there that lets the pointer through is a tooltip; one that
+        // takes the pointer answers as any other.
         body.level = window_level::SCREEN_SAVER;
+        assert!(takes_key(window, presentation(body)));
+        body.ignores_mouse_events = 1;
         assert!(!takes_key(window, presentation(body)));
         objc::arc::release(window);
     }
@@ -5280,8 +5299,13 @@ mod tests {
         // Borderless at menu level and above are the two popups.
         body.level = window_level::POPUP_MENU;
         assert_eq!(presentation(body), Presentation::Menu);
+        // At tooltip level it takes the pointer, as a Mac's window does,
+        // unless it asked to let it through, as a tooltip or drag image does.
         body.level = window_level::SCREEN_SAVER;
+        assert_eq!(presentation(body), Presentation::Menu);
+        body.ignores_mouse_events = 1;
         assert_eq!(presentation(body), Presentation::Tooltip);
+        body.ignores_mouse_events = 0;
 
         // A utility window floating above its document is a palette, which on
         // Wayland is a popup its program can move; at the ordinary level, or a
