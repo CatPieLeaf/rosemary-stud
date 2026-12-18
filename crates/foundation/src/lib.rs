@@ -52,6 +52,7 @@ pub mod geometry;
 pub mod indexpath;
 pub mod indexset;
 pub mod json;
+pub mod keyedarchiver;
 pub mod kvc;
 pub mod kvo;
 pub mod locale;
@@ -120,6 +121,7 @@ pub fn bootstrap() {
         bundle::class::install();
         filemanager::install();
         exception::install();
+        keyedarchiver::install();
         locale::install();
         formatter::install();
         timer::install();
@@ -315,6 +317,8 @@ pub const CLASSES: &[&str] = &[
     "NSCompoundPredicate",
     "NSSortDescriptor",
     "NSPropertyListSerialization",
+    "NSKeyedArchiver",
+    "NSKeyedUnarchiver",
     "NSUUID",
     "NSProxy",
     "NSValueTransformer",

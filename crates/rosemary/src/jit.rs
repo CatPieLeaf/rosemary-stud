@@ -13,6 +13,39 @@ use microlift::core::sidestack::SideStackConfig;
 use microlift::core::split::SplitConfig;
 use static_init::dynamic;
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) mod crypto;
+#[cfg(all(test, target_arch = "aarch64", target_endian = "little"))]
+mod tests_aarch64;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod tso;
+
+/// Lift executable x86 code with the same memory model for the JIT, AOT and liftdump.
+pub fn lift_region(
+    bytes: &[u8],
+    ip: u64,
+    config: microlift::core::LifterConfig,
+) -> microlift::Result<microlift::core::LiftedCode> {
+    use microlift::arch::x86_64::X86_64;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if opt_level().host_specific() {
+        // Defer Microlift's fence pass so we can distinguish inserted
+        // barriers from the guest's explicit memory-ordering instructions.
+        let tso = config.total_store_order;
+        let mut config = config;
+        config.total_store_order = false;
+        let mut code = microlift::core::lift_to_code::<X86_64>(bytes, ip, config)?;
+        crypto::specialize(&mut code);
+        if tso {
+            for func in std::iter::once(&mut code.func).chain(&mut code.parts) {
+                tso::order_guest_memory(func, bytes, code.source_map);
+            }
+        }
+        return Ok(code);
+    }
+    microlift::core::lift_to_code::<X86_64>(bytes, ip, config)
+}
+
 /// The environment variables this module reads.
 pub const OPT_ENV: &str = "ROSEMARY_JIT_OPT";
 pub const VERIFY_ENV: &str = "ROSEMARY_JIT_VERIFY";
@@ -641,8 +674,8 @@ fn callret_frames() -> u32 {
 /// **The set is a policy, and it is deliberately overridable.** By default it is every
 /// integer register the host's pinned convention carries ([`default_pinned_abi`]): all
 /// sixteen on aarch64, plus the guest flags as the last flag-writing operation when
-/// the host has room for them too. XMM registers are not pinned by default: every host call inside
-/// a region would then save and reload all of them, which measured slower on Mono.
+/// the host has room for them too. AArch64 vector mode also pins all XMMs lazily
+/// so scalar host imports can leave them in the context across links.
 pub fn pinned_link_abi() -> Option<PinnedAbi> {
     #[dynamic]
     static ABI: Option<PinnedAbi> = {
@@ -720,11 +753,22 @@ fn default_pinned_abi() -> PinnedAbi {
     // register left in the context costs a load per link, the flags a decode only
     // where they are read.
     let flags_fit = slots >= PIN_PRIORITY.len() + pin::LAZY_FLAGS.len();
-    if flags_fit && boolean_env(NO_LAZY_FLAGS_ENV, false, "lazy flags stay on") {
+    let abi = if flags_fit && boolean_env(NO_LAZY_FLAGS_ENV, false, "lazy flags stay on") {
         abi.with_all(pin::LAZY_FLAGS)
     } else {
         abi
+    };
+    if lazy_xmm_links() {
+        abi.with_all((0..16).map(pin::xmm)).with_lazy_vectors()
+    } else {
+        abi
     }
+}
+
+fn lazy_xmm_links() -> bool {
+    cfg!(target_arch = "aarch64")
+        && crate::program::use_vector_xmm()
+        && host_call_frames().is_none()
 }
 
 /// Parse a `ROSEMARY_PINNED_REGS` list.
@@ -750,7 +794,6 @@ fn parse_pinned_regs(list: &str) -> Option<PinnedAbi> {
             "r15" => pin::R15,
             // All three slots or none; microlift turns pinning off for a subset.
             "flags" => pin::LAZY_FLAGS[0],
-            // `xmm0`..`xmm15`: never pinned by default, see `pinned_link_abi`.
             other => match other
                 .strip_prefix("xmm")
                 .and_then(|n| n.parse::<u16>().ok())
@@ -784,6 +827,16 @@ fn parse_pinned_regs(list: &str) -> Option<PinnedAbi> {
              XMM representation this run is not using; pinned links are off"
         );
         return None;
+    }
+    if lazy_xmm_links()
+        && abi
+            .slots()
+            .iter()
+            .filter(|r| r.class == microlift::core::pin::RegClass::Vector)
+            .copied()
+            .eq((0..16).map(pin::xmm))
+    {
+        abi = abi.with_lazy_vectors();
     }
     (!abi.is_empty()).then_some(abi)
 }
@@ -932,6 +985,18 @@ pub fn frontend_config() -> microlift::Result<TargetFrontendConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_xmm_bank_fits_alongside_integer_state() {
+        let abi = default_pinned_abi();
+        let expected = if lazy_xmm_links() { 16 } else { 0 };
+        assert_eq!(abi.count(microlift::core::pin::RegClass::Vector), expected);
+        assert_eq!(abi.lazy_vectors(), expected != 0);
+        abi.check_host_budget().unwrap();
+        let custom = parse_pinned_regs("rsp,rax").unwrap();
+        assert!(!custom.lazy_vectors());
+        assert_eq!(custom.slots(), &[pin::RSP, pin::RAX]);
+    }
 
     #[test]
     fn parses_the_documented_names() {

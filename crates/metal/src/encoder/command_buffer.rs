@@ -539,25 +539,37 @@ pub(super) unsafe extern "C" fn present_drawable(receiver: Id, _sel: Sel, drawab
     }
 }
 
-pub(super) unsafe extern "C" fn present_drawable_at_time(
-    receiver: Id,
-    sel: Sel,
-    drawable: Id,
-    _at: f64,
-) {
-    // SAFETY: forwards to the untimed form; the runtime presents immediately.
-    unsafe { present_drawable(receiver, sel, drawable) }
+fn present_drawable_timed(receiver: Id, drawable: Id, timing: crate::present::Timing) {
+    if drawable.is_null() {
+        return;
+    }
+    // SAFETY: a command buffer of this crate's.
+    let command = unsafe { object::body::<CommandBuffer>(receiver) };
+    if crate::present::submit_timed(drawable, timing) {
+        command.presents.push(OwnedObjcRef::retain(drawable));
+    }
 }
 
-/// FIXME (ACCURACY): the minimum time since the previous present is not
-/// enforced; the drawable presents at the swapchain's own pacing.
+pub(super) unsafe extern "C" fn present_drawable_at_time(
+    receiver: Id,
+    _sel: Sel,
+    drawable: Id,
+    time: f64,
+) {
+    present_drawable_timed(receiver, drawable, crate::present::Timing::At(time));
+}
+
 pub(super) unsafe extern "C" fn present_drawable_after_minimum_duration(
     receiver: Id,
-    sel: Sel,
+    _sel: Sel,
     drawable: Id,
-    _duration: f64,
+    duration: f64,
 ) {
-    unsafe { present_drawable(receiver, sel, drawable) }
+    present_drawable_timed(
+        receiver,
+        drawable,
+        crate::present::Timing::AfterMinimumDuration(duration),
+    );
 }
 
 /// `-encodeSignalEvent:value:`: the event reaches `value` once everything

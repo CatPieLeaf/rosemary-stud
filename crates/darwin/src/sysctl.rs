@@ -497,7 +497,7 @@ const KEYS: &[Key] = &[
     Key {
         name: "hw.pagesize",
         mib: &[CTL_HW, HW_PAGESIZE],
-        source: Source::Host(|| Some(Value::U32(page_size()))),
+        source: Source::Host(|| Some(Value::U32(starnix::system::page_size() as u32))),
     },
     Key {
         name: "hw.memsize",
@@ -805,7 +805,7 @@ fn swap_usage() -> Option<Value> {
     for field in [swap.total, swap.free, swap.total - swap.free] {
         bytes.extend_from_slice(&field.to_ne_bytes());
     }
-    bytes.extend_from_slice(&page_size().to_ne_bytes());
+    bytes.extend_from_slice(&(starnix::system::page_size() as u32).to_ne_bytes());
     // `xsu_encrypted`, which this layer has no way to know of the host's swap.
     bytes.extend_from_slice(&0u32.to_ne_bytes());
     Some(Value::Bytes(bytes))
@@ -875,10 +875,6 @@ pub(crate) fn physical_cpus() -> u32 {
     starnix::system::physical_cores().map_or(logical, |cores| cores.min(logical))
 }
 
-pub(crate) fn page_size() -> u32 {
-    (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u32
-}
-
 #[cfg(target_os = "macos")]
 pub(crate) fn memsize() -> u64 {
     let mut size = 0u64;
@@ -913,7 +909,7 @@ pub(crate) fn memsize() -> u64 {
         // conventional one: a guest sizing a cache off zero divides by it.
         return 8 * 1024 * 1024 * 1024;
     }
-    pages as u64 * page_size() as u64
+    pages as u64 * starnix::system::page_size()
 }
 
 /// Copy `value` out under the `oldp`/`oldlenp` protocol every `sysctl` key follows.

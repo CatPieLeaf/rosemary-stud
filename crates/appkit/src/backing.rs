@@ -5454,6 +5454,12 @@ unsafe extern "C" fn icc_profile_data(_receiver: Id, _sel: Sel) -> Id {
         as Id
 }
 
+/// `-[NSColorSpace colorSpaceModel]`: `NSColorSpaceModelRGB`, the one space's.
+unsafe extern "C" fn rgb_color_space_model(_receiver: Id, _sel: Sel) -> isize {
+    const NS_COLOR_SPACE_MODEL_RGB: isize = 1;
+    NS_COLOR_SPACE_MODEL_RGB
+}
+
 pub(crate) fn install() {
     let view = objc::class::lookup(c"NSView").expect("declared before its methods");
     methods!(view, {
@@ -5496,6 +5502,7 @@ pub(crate) fn install() {
     methods!(space, {
         "CGColorSpace" => cg_color_space, c"^v16@0:8";
         "ICCProfileData" => icc_profile_data, c"@16@0:8";
+        "colorSpaceModel" => rgb_color_space_model, c"q16@0:8";
     });
     let window = objc::class::lookup(c"NSWindow").expect("declared");
     methods!(window, {
