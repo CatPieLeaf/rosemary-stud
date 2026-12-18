@@ -320,13 +320,13 @@ fn a_toplevel_is_drawn_throttled_and_given_input() {
     compositor.send(Command::Release { surface: id, done });
     answered.recv().expect("the release is answered");
     queue.roundtrip(&mut client).expect("roundtrip");
-    assert!(client.frame_done, "the release left the callback unanswered");
+    assert!(
+        client.frame_done,
+        "the release left the callback unanswered"
+    );
     let started = Instant::now();
     while compositor.take_frame(id).is_none() {
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "no third frame"
-        );
+        assert!(started.elapsed() < Duration::from_secs(5), "no third frame");
         queue.roundtrip(&mut client).expect("roundtrip");
     }
 
@@ -454,6 +454,19 @@ fn a_window_draws_at_its_displays_refresh_and_follows_it_to_another() {
 /// with no GPU EGL and Vulkan can share.
 #[test]
 fn a_window_composed_on_the_gpu_reads_back_as_drawn() {
+    composed_on_the_gpu_reads_back_as_drawn(false);
+}
+
+#[test]
+fn a_gpu_whose_shared_buffers_refuse_drawing_still_shows_the_window() {
+    composed_on_the_gpu_reads_back_as_drawn(true);
+}
+
+fn composed_on_the_gpu_reads_back_as_drawn(refused: bool) {
+    // The switch is read when a compositor starts, so the two must not overlap.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    super::gpu::SHARED_TARGETS_REFUSED.store(refused, std::sync::atomic::Ordering::Relaxed);
     let compositor =
         Compositor::start(|| {}, Composition::Gpu(None)).expect("the compositor starts");
     if !compositor.gpu {
@@ -525,6 +538,13 @@ fn a_window_composed_on_the_gpu_reads_back_as_drawn() {
 
     compositor.send(configure(true));
     let frame = take();
+    if refused {
+        let appkit::backing::Picture::Pixels(drawn) = frame.picture else {
+            panic!("no shared buffer to hand over");
+        };
+        assert_eq!(drawn, pixels);
+        return;
+    }
     let appkit::backing::Picture::Dmabuf(shared) = frame.picture else {
         panic!("a dma-buf was asked for");
     };

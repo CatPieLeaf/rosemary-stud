@@ -17,9 +17,11 @@ use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
-use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::gles::{GlesRenderbuffer, GlesRenderer, GlesTarget};
 use smithay::backend::renderer::utils::draw_render_elements;
-use smithay::backend::renderer::{Bind, Color32F, ExportMem, Frame as _, ImportDma, Renderer};
+use smithay::backend::renderer::{
+    Bind, Color32F, ExportMem, Frame as _, ImportDma, Offscreen, Renderer,
+};
 use smithay::backend::vulkan::{Instance, PhysicalDevice, version::Version};
 use smithay::desktop::PopupManager;
 use smithay::utils::{Physical, Point, Rectangle, Scale, Size, Transform};
@@ -36,6 +38,14 @@ const FORMAT: Fourcc = Fourcc::Argb8888;
 /// to be, one being drawn, and one to spare while the presenter lets go.
 const BUFFERS: usize = 4;
 
+/// Stands in for a driver whose shared buffers make no framebuffer.
+#[cfg(test)]
+pub static SHARED_TARGETS_REFUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(test))]
+static SHARED_TARGETS_REFUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub struct Gpu {
     renderer: GlesRenderer,
     allocator: VulkanAllocator,
@@ -43,6 +53,7 @@ pub struct Gpu {
     /// The modifiers a composed window's buffer may have: ones GLES renders
     /// to and, when there is a presenter, ones it samples.
     modifiers: Vec<Modifier>,
+    dmabuf_targets: bool,
 }
 
 /// One buffer a window is composed into, and the view of it handed out.
@@ -120,6 +131,7 @@ impl Gpu {
             allocator,
             node,
             modifiers,
+            dmabuf_targets: !SHARED_TARGETS_REFUSED.load(std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -178,54 +190,51 @@ impl Gpu {
             Kind::Unspecified,
         ));
 
-        let target = self.target(pool, size)?;
-        let shared = target.shared.clone();
-        let whole = Rectangle::from_size(size);
-        let drawn = (|| -> Result<Option<Vec<u8>>, String> {
+        if self.dmabuf_targets
+            && let Some(target) = self.target(pool, size)
+        {
+            let shared = target.shared.clone();
+            let why = match self.renderer.bind(&mut target.dmabuf) {
+                Ok(mut framebuffer) => {
+                    let drawn = draw(
+                        &mut self.renderer,
+                        &mut framebuffer,
+                        size,
+                        scale,
+                        &elements,
+                        pixels,
+                    );
+                    return finish(size, drawn, || appkit::backing::Picture::Dmabuf(shared));
+                }
+                Err(why) => why,
+            };
+            // Some drivers (NVIDIA's among them) list render modifiers whose
+            // buffers then make no complete framebuffer.
+            eprintln!(
+                "rosemary: webkit: compositor: cannot draw into shared buffers ({why}); reading frames back instead"
+            );
+            self.dmabuf_targets = false;
+            pool.targets.clear();
+        }
+        let drawn = (|| {
+            let mut buffer: GlesRenderbuffer = self
+                .renderer
+                .create_buffer(Fourcc::Abgr8888, (size.w, size.h).into())
+                .map_err(|e| format!("offscreen buffer: {e}"))?;
             let mut framebuffer = self
                 .renderer
-                .bind(&mut target.dmabuf)
+                .bind(&mut buffer)
                 .map_err(|e| format!("bind: {e}"))?;
-            let mut frame = self
-                .renderer
-                .render(&mut framebuffer, size, Transform::Normal)
-                .map_err(|e| format!("render: {e}"))?;
-            frame
-                .clear(Color32F::TRANSPARENT, &[whole])
-                .map_err(|e| format!("clear: {e}"))?;
-            draw_render_elements::<GlesRenderer, _, _>(&mut frame, scale, &elements, &[whole])
-                .map_err(|e| format!("draw: {e}"))?;
-            let sync = frame.finish().map_err(|e| format!("finish: {e}"))?;
-            // Finished before anyone else reads it: the presenter's API does
-            // not wait on GL's work by itself.
-            let _ = sync.wait();
-            if !pixels {
-                return Ok(None);
-            }
-            let region = Rectangle::from_size((size.w, size.h).into());
-            let mapping = self
-                .renderer
-                .copy_framebuffer(&framebuffer, region, FORMAT)
-                .map_err(|e| format!("read back: {e}"))?;
-            let bytes = self
-                .renderer
-                .map_texture(&mapping)
-                .map_err(|e| format!("map: {e}"))?;
-            Ok(Some(bytes.to_vec()))
+            draw(
+                &mut self.renderer,
+                &mut framebuffer,
+                size,
+                scale,
+                &elements,
+                true,
+            )
         })();
-        let picture = match drawn {
-            Ok(Some(bytes)) => appkit::backing::Picture::Pixels(bytes),
-            Ok(None) => appkit::backing::Picture::Dmabuf(shared),
-            Err(why) => {
-                eprintln!("rosemary: webkit: compositor: composing on the GPU failed: {why}");
-                return None;
-            }
-        };
-        Some(Frame {
-            width: size.w as u32,
-            height: size.h as u32,
-            picture,
-        })
+        finish(size, drawn, || unreachable!("pixels are always read back"))
     }
 
     /// A buffer of `pool`'s at `size` that nobody else holds, made if there
@@ -294,4 +303,58 @@ impl Gpu {
         });
         pool.targets.last_mut()
     }
+}
+
+/// Draws `elements` into `framebuffer`, and reads the result back when `pixels`.
+fn draw(
+    renderer: &mut GlesRenderer,
+    framebuffer: &mut GlesTarget<'_>,
+    size: Size<i32, Physical>,
+    scale: Scale<f64>,
+    elements: &[WaylandSurfaceRenderElement<GlesRenderer>],
+    pixels: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let whole = Rectangle::from_size(size);
+    let mut frame = renderer
+        .render(framebuffer, size, Transform::Normal)
+        .map_err(|e| format!("render: {e}"))?;
+    frame
+        .clear(Color32F::TRANSPARENT, &[whole])
+        .map_err(|e| format!("clear: {e}"))?;
+    draw_render_elements::<GlesRenderer, _, _>(&mut frame, scale, elements, &[whole])
+        .map_err(|e| format!("draw: {e}"))?;
+    let sync = frame.finish().map_err(|e| format!("finish: {e}"))?;
+    // The presenter samples the buffer on another device queue.
+    let _ = sync.wait();
+    if !pixels {
+        return Ok(None);
+    }
+    let region = Rectangle::from_size((size.w, size.h).into());
+    let mapping = renderer
+        .copy_framebuffer(framebuffer, region, FORMAT)
+        .map_err(|e| format!("read back: {e}"))?;
+    let bytes = renderer
+        .map_texture(&mapping)
+        .map_err(|e| format!("map: {e}"))?;
+    Ok(Some(bytes.to_vec()))
+}
+
+fn finish(
+    size: Size<i32, Physical>,
+    drawn: Result<Option<Vec<u8>>, String>,
+    shared: impl FnOnce() -> appkit::backing::Picture,
+) -> Option<Frame> {
+    let picture = match drawn {
+        Ok(Some(bytes)) => appkit::backing::Picture::Pixels(bytes),
+        Ok(None) => shared(),
+        Err(why) => {
+            eprintln!("rosemary: webkit: compositor: composing on the GPU failed: {why}");
+            return None;
+        }
+    };
+    Some(Frame {
+        width: size.w as u32,
+        height: size.h as u32,
+        picture,
+    })
 }
