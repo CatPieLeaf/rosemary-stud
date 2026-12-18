@@ -490,6 +490,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         // program that only listens for the moves it makes itself would keep
         // mapping the pointer against the origin it asked for.
         Event::WindowMoved { window } => {
+            crate::decor::present_popup_again(window);
             crate::screen::refresh_relative_pointer(window);
             sdl3::video::invalidate_presentation_window(window, &window::sdl_windows());
             let object = object_for(window);
@@ -555,6 +556,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         }
         // Contents that did not change are not presented again on their own.
         Event::WindowExposed { window } => {
+            crate::decor::present_popup_again(window);
             crate::backing::present_again(sdl3::video::window_from_id(window));
         }
         Event::WindowMouse { window, entered } => {

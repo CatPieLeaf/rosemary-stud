@@ -15,13 +15,13 @@ pub struct Configuration {
     data_store: usize,
     preferences: usize,
     pub application_name: Option<String>,
-    /// `mediaTypesRequiringUserActionForPlayback`, when the app set it.
-    media_requiring_user_action: Option<u64>,
+    /// `WKAudiovisualMediaTypes`; macOS's default is
+    /// `WKAudiovisualMediaTypeNone`, so media may play unprompted.
+    pub media_requiring_user_action: usize,
 }
 
-/// `WKAudiovisualMediaTypes`.
-pub const MEDIA_TYPE_NONE: u64 = 0;
-pub const MEDIA_TYPE_ALL: u64 = u64::MAX;
+/// `WKAudiovisualMediaTypeNone`.
+pub const AUDIOVISUAL_MEDIA_TYPE_NONE: usize = 0;
 
 #[derive(Clone)]
 pub struct Script {
@@ -299,30 +299,37 @@ unsafe extern "C" fn set_application_name(receiver: Id, _sel: Sel, value: Id) {
     }
 }
 
-unsafe extern "C" fn set_media_requiring_user_action(receiver: Id, _sel: Sel, types: u64) {
-    if let Some(c) = unsafe { configuration(receiver) } {
-        c.media_requiring_user_action = Some(types);
-    }
-}
-
-unsafe extern "C" fn media_requiring_user_action(receiver: Id, _sel: Sel) -> u64 {
-    unsafe { media_requiring_user_action_of(receiver) }
-}
-
-/// The media types that wait for a user gesture; all of them unless the app
-/// chose otherwise, as on macOS.
-pub unsafe fn media_requiring_user_action_of(object: Id) -> u64 {
-    unsafe { configuration(object) }
-        .and_then(|c| c.media_requiring_user_action)
-        .unwrap_or(MEDIA_TYPE_ALL)
-}
-
 unsafe extern "C" fn application_name(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a configuration.
     match unsafe { configuration(receiver) }.and_then(|c| c.application_name.clone()) {
         Some(name) => engine::string(&name),
         None => std::ptr::null_mut(),
     }
+}
+
+unsafe extern "C" fn set_media_requiring_user_action(receiver: Id, _sel: Sel, types: usize) {
+    // SAFETY: a configuration.
+    if let Some(c) = unsafe { configuration(receiver) } {
+        c.media_requiring_user_action = types;
+    }
+}
+
+unsafe extern "C" fn media_requiring_user_action(receiver: Id, _sel: Sel) -> usize {
+    // SAFETY: a configuration.
+    unsafe { configuration(receiver) }.map_or(AUDIOVISUAL_MEDIA_TYPE_NONE, |c| {
+        c.media_requiring_user_action
+    })
+}
+
+/// The media types the guest asked to need a user action to play.
+///
+/// # Safety
+///
+/// `object` must be null or an object this runtime allocated.
+pub unsafe fn media_requiring_user_action_of(object: Id) -> usize {
+    unsafe { configuration(object) }.map_or(AUDIOVISUAL_MEDIA_TYPE_NONE, |c| {
+        c.media_requiring_user_action
+    })
 }
 
 /// The configuration's content controller, for a view being made with it.
