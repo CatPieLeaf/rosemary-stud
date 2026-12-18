@@ -17,7 +17,7 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 use std::sync::atomic::AtomicU64;
 
 /// Ops handed over at a time. Large enough that the queue's lock is rare,
@@ -220,7 +220,7 @@ pub(crate) struct Recorder {
     settled: Condvar,
     /// Tickets of the chunks handed over, for an idle recorder to watch.
     published: AtomicU64,
-    started: Once,
+    started: OnceLock<()>,
 }
 
 #[derive(Default)]
@@ -256,7 +256,7 @@ impl Recorder {
 
     /// Hand `chunk` over, answering its ticket.
     fn publish(&'static self, chunk: Chunk) -> u64 {
-        self.started.call_once(|| {
+        self.started.get_or_init(|| {
             std::thread::Builder::new()
                 .name("metal:record".to_string())
                 .spawn(move || self.work())
