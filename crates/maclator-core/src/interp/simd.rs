@@ -291,6 +291,10 @@ pub(crate) fn simd_fp(cpu: &mut Cpu, insn: u32) -> R {
     }
     if top == 0b01 && g == 0b11111 {
         if bit(insn, 10) == 1 {
+            // immh == 0 is unallocated for the scalar shifts.
+            if bits(insn, 22, 19) == 0 || bit(insn, 23) == 1 {
+                return Err(unimpl(insn));
+            }
             return shift_imm(cpu, insn, true);
         }
         return indexed(cpu, insn, true);
@@ -1015,6 +1019,10 @@ fn three_diff(cpu: &mut Cpu, insn: u32, scalar: bool) -> R {
     if size == 3 && opcode != 0b1110 {
         return Err(unimpl(insn));
     }
+    // The scalar saturating doubling multiplies take only halfwords and words.
+    if scalar && !(size == 1 || size == 2) {
+        return Err(unimpl(insn));
+    }
     let a = cpu.vq(rn);
     let b = cpu.vq(rm);
     let d = cpu.vq(rd);
@@ -1267,7 +1275,10 @@ fn two_misc(cpu: &mut Cpu, insn: u32, scalar: bool) -> R {
             return Ok(());
         }
         (true, 0b10011) => {
-            // SHLL / SHLL2
+            // SHLL / SHLL2: vector only, and no 64-bit source elements.
+            if scalar || esz == 64 {
+                return Err(unimpl(insn));
+            }
             let off = if q { 64 / esz } else { 0 };
             for i in 0..64 / esz {
                 put(&mut r, esz * 2, i, get(a, esz, i + off) << esz);
