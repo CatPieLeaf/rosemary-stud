@@ -472,10 +472,12 @@ fn main() -> ExitCode {
 /// Load `path` as a program and execute it.
 fn launch(path: OsString, options: &RunOptions, args: Vec<OsString>) -> ExitCode {
     // Before the first mapping it would apply to; the guest's helpers inherit it.
-    if std::env::var_os("ROSEMARY_HUGE_PAGES").is_some_and(|value| value == "0")
+    // Off unless asked for: collapsing pages compacts memory synchronously, which
+    // stalls a program on a host whose memory is fragmented.
+    if std::env::var_os("ROSEMARY_HUGE_PAGES").is_none_or(|value| value != "1")
         && let Err(error) = starnix::memory::disable_huge_pages()
     {
-        eprintln!("rosemary: ROSEMARY_HUGE_PAGES=0: huge pages stay on: {error}");
+        eprintln!("rosemary: huge pages stay on: {error}");
     }
     // Before anything can ask which prefix this is, including the paths
     // published below.
