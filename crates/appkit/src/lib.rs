@@ -97,6 +97,7 @@ pub mod nib;
 mod notifications;
 pub mod nsevent;
 pub mod opengl;
+mod opengl_upscale;
 mod outline;
 pub mod panel;
 mod paragraph;

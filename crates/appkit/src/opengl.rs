@@ -2072,6 +2072,9 @@ unsafe extern "C" fn flush_buffer(receiver: Id, _sel: Sel) {
                 sdl3::video::gl_current_context(),
             );
         }
+        if CURRENT.get() == receiver && sdl3::video::gl_current_window() == window {
+            crate::opengl_upscale::upscale(drawable_window(context_of(receiver)), window);
+        }
         chrome_blit::draw(window);
         if sdl3::video::gl_current_window() == window {
             chrome_blit::mask_outside_logical_frame(drawable_window(context_of(receiver)), window);
@@ -2222,7 +2225,7 @@ pub(crate) fn mask_logical_frame_for_test(object: Id, window: sdl3::Window) {
 /// be drawn here. A blit touches no state a draw call reads, which keeps the
 /// guest's context as it left it once the handful of bindings below are put
 /// back.
-mod chrome_blit {
+pub(crate) mod chrome_blit {
     use std::cell::RefCell;
     use std::ffi::{CStr, c_void};
 
@@ -2460,25 +2463,19 @@ mod chrome_blit {
         (x, y, w, (clip.y + clip.h - top).clamp(0, h))
     }
 
-    /// Initialize GL's default viewport for AppKit's drawable, and adjust it
-    /// when AppKit's logical content changes without rebinding the context.
-    /// If the guest explicitly replaces that viewport, leave its GL state alone.
-    pub(super) fn fit_viewport(
+    /// Where `object`'s content lies in `window`'s default framebuffer, in GL
+    /// pixels, with the framebuffer's size.
+    pub(crate) fn content_viewport(
         object: objc::object::Id,
         window: sdl3::Window,
-        context: sdl3::GlContext,
-    ) {
-        if context.is_null() || unsafe { crate::window::sdl_window(object) } != window {
-            return;
+    ) -> Option<((i32, i32, i32, i32), (i32, i32))> {
+        if unsafe { crate::window::sdl_window(object) } != window {
+            return None;
         }
-        let (Some(surface), Some((width, height)), Some(pixels)) = (
-            crate::window::surface_frame(object),
-            sdl3::video::window_size(window),
-            sdl3::video::window_size_in_pixels(window),
-        ) else {
-            return;
-        };
-        let target = logical_viewport(
+        let surface = crate::window::surface_frame(object)?;
+        let (width, height) = sdl3::video::window_size(window)?;
+        let pixels = sdl3::video::window_size_in_pixels(window)?;
+        let content = logical_viewport(
             surface,
             foundation::geometry::NSSize {
                 width: f64::from(width),
@@ -2487,6 +2484,38 @@ mod chrome_blit {
             pixels,
             crate::window::content_inset(object),
         );
+        Some((content, pixels))
+    }
+
+    /// `rect` at `scale` of its size, from the same origin: where a guest told
+    /// a smaller backing scale draws what would have filled `rect`.
+    pub(crate) fn scaled_from_origin(
+        rect: (i32, i32, i32, i32),
+        scale: f64,
+    ) -> (i32, i32, i32, i32) {
+        let scaled = |size: i32| ((f64::from(size) * scale).round() as i32).max(1);
+        match scale < 1.0 {
+            true => (rect.0, rect.1, scaled(rect.2), scaled(rect.3)),
+            false => rect,
+        }
+    }
+
+    /// Initialize GL's default viewport for AppKit's drawable, and adjust it
+    /// when AppKit's logical content changes without rebinding the context.
+    /// If the guest explicitly replaces that viewport, leave its GL state alone.
+    pub(super) fn fit_viewport(
+        object: objc::object::Id,
+        window: sdl3::Window,
+        context: sdl3::GlContext,
+    ) {
+        if context.is_null() {
+            return;
+        }
+        let Some((content, pixels)) = content_viewport(object, window) else {
+            return;
+        };
+        // The guest was told a backing scale this much smaller.
+        let target = scaled_from_origin(content, crate::render_scale());
         let whole = target == (0, 0, pixels.0, pixels.1);
         let mut fitted = FITTED.lock().unwrap_or_else(|e| e.into_inner());
         // A viewport belongs to the context and survives SDL window rebinding.
