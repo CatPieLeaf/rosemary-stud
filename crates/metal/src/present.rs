@@ -169,9 +169,9 @@ type DrawableCache = (std::sync::Mutex<Vec<Cached>>, std::sync::Condvar);
 
 static CACHE: DrawableCache = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
 
-/// When each layer's latest frame reached the screen, which a minimum
-/// duration counts from. Written and read under the cache lock, so a frame
-/// seen leaving `Presenting` has its time here.
+/// When each layer's latest frame was handed to the screen, which a minimum
+/// duration counts from. Not when its copy finished: counting from there
+/// added the copy's latency to every frame, and a 60 fps cap gave 45.
 static SHOWN: Mutex<Vec<(usize, f64)>> = Mutex::new(Vec::new());
 
 /// `-[CAMetalLayer nextDrawable]`.
@@ -588,7 +588,7 @@ fn transition(drawable: Id, from: SlotState, to: SlotState) {
 
 /// How much longer a timed drawable stays off the screen. One after a
 /// minimum duration waits for its layer's previous frame to reach the screen,
-/// and then for that frame to have been there for the duration.
+/// and is due the duration after that frame was handed over.
 fn held_back(described: &Drawable) -> Option<PresentAttempt> {
     let timing = described
         .presentation
@@ -682,9 +682,6 @@ pub(crate) fn complete(drawable: Id) {
             SlotState::Submitted | SlotState::Presenting => now,
             SlotState::Available | SlotState::Vended => 0.0,
         });
-        if slot.state == SlotState::Presenting {
-            record_shown(entry_layer, now);
-        }
         if slot.state != SlotState::Available {
             layer = Some(entry_layer);
         }
@@ -701,7 +698,6 @@ pub(crate) fn complete(drawable: Id) {
     retired.release();
 }
 
-/// Called under the cache lock, which [`held_back`] reads it under.
 fn record_shown(layer: usize, time: f64) {
     let mut shown = SHOWN.lock().expect("shown frames");
     match shown.iter_mut().find(|(shown, _)| *shown == layer) {
@@ -1410,7 +1406,11 @@ pub(crate) fn enqueue_swapchain(drawable: Id) -> PresentAttempt {
     // Before the hand-over: the screen may finish with it on another thread
     // before `show` returns.
     transition(drawable, SlotState::Submitted, SlotState::Presenting);
+    let handed = darwin::mach::media_time();
     let result = show(drawable, described);
+    if matches!(result, PresentAttempt::Handled) {
+        record_shown(described.layer as usize, handed);
+    }
     if matches!(
         result,
         PresentAttempt::Deferred | PresentAttempt::DeferredBusy
