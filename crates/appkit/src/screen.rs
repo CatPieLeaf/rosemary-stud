@@ -1836,9 +1836,15 @@ fn recentre(window: sdl3::Window, point: (f32, f32)) -> bool {
             *state = Some(r);
             return true;
         }
-        // A warp anywhere else is a real one: the user has to see it.
+        // A warp anywhere else is a real one: the user has to see it. SDL
+        // takes the target first, or leaving relative mode exposes the
+        // position it integrated over the drag.
         Some(r) if r.active => {
-            sdl3::video::set_relative_mouse_mode(r.window as sdl3::Window, false);
+            let held = r.window as sdl3::Window;
+            let origin = crate::window::global_position(held).unwrap_or((0, 0));
+            let local = local_warp_point(point, origin);
+            sdl3::video::warp_mouse_in_window(held, local.0, local.1);
+            sdl3::video::set_relative_mouse_mode(held, false);
         }
         Some(r)
             if r.moved
