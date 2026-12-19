@@ -858,7 +858,9 @@ fn say_caller(out: &mut Buffer, context: *mut libc::c_void) {
         .take(FRAMES)
         .find(|&ret| in_translation(ret) || in_image(ret));
     let Some(ret) = found else {
-        out.str("\n  reached from: no host frame returns into guest code");
+        if !say_scanned_callers(out, sp) {
+            out.str("\n  reached from: no host frame returns into guest code");
+        }
         return;
     };
     out.str("\n  reached from host pc ");
@@ -986,6 +988,63 @@ fn in_image(addr: u64) -> bool {
 
 /// A frame pointer worth dereferencing: on this thread's stack, aligned, and
 /// above the one that named it.
+/// Host code built without frame pointers (libc, this runtime) breaks the
+/// frame chain, so fall back to the guest return addresses left on the stack.
+/// A word that only looks like one can show up too, so the report says so.
+#[cfg(target_os = "linux")]
+fn say_scanned_callers(out: &mut Buffer, sp: u64) -> bool {
+    // Small reads: the handler may be on a small alternate signal stack.
+    const CHUNK: usize = 512;
+    const CHUNKS: u64 = 16;
+    const SHOWN: usize = 8;
+    let mut shown = 0;
+    for chunk in 0..CHUNKS {
+        let mut words = [0u64; CHUNK];
+        let local = libc::iovec {
+            iov_base: words.as_mut_ptr().cast(),
+            iov_len: std::mem::size_of_val(&words),
+        };
+        let remote = libc::iovec {
+            iov_base: (sp + chunk * std::mem::size_of_val(&words) as u64) as *mut libc::c_void,
+            iov_len: std::mem::size_of_val(&words),
+        };
+        // Unlike a plain load, this read fails instead of faulting where the stack ends.
+        let read = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+        let Ok(read) = usize::try_from(read) else {
+            break;
+        };
+        for &word in &words[..read / 8] {
+            if shown == SHOWN {
+                return true;
+            }
+            if !(in_translation(word) || in_image(word)) {
+                continue;
+            }
+            if shown == 0 {
+                out.str("\n  guest return addresses found on the stack (stale ones possible):");
+            }
+            out.str("\n    ");
+            out.hex(word);
+            if in_translation(word) {
+                say_region(out, word);
+            } else {
+                out.str(" in");
+                let _ = say_image(out, word);
+            }
+            shown += 1;
+        }
+        if read < std::mem::size_of_val(&words) {
+            break;
+        }
+    }
+    shown > 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn say_scanned_callers(_out: &mut Buffer, _sp: u64) -> bool {
+    false
+}
+
 fn readable(fp: u64, sp: u64) -> Option<u64> {
     /// Widest stack this walk will believe, which is the main thread's.
     const SPAN: u64 = 8 << 20;
@@ -1613,6 +1672,28 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_guest_return_address_left_on_the_stack_is_reported() {
+        static CODE: [u8; 64] = [0; 64];
+        let start = CODE.as_ptr() as u64;
+        let mut name = [0; NAME];
+        name[..9].copy_from_slice(b"scanguest");
+        IMAGES.lock().unwrap().push(Image {
+            range: (start, start + 64),
+            name,
+            used: 9,
+        });
+        let left = std::hint::black_box([0u64, start + 16, 0]);
+        let mut out = Buffer::empty();
+        let found = say_scanned_callers(&mut out, left.as_ptr() as u64);
+        std::hint::black_box(&left);
+        IMAGES.lock().unwrap().retain(|i| i.range.0 != start);
+        let text = String::from_utf8_lossy(&out.bytes[..out.used]).into_owned();
+        assert!(found, "{text}");
+        assert!(text.contains("scanguest+0x10"), "{text}");
+    }
 
     /// The word at `addr`, or `None` if it cannot be read. Through a pipe, because
     /// the kernel reports an unreadable source as `EFAULT` where a load would fault.
