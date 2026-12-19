@@ -1570,11 +1570,18 @@ impl DmabufHandler for State {
         dmabuf: Dmabuf,
         notifier: ImportNotifier,
     ) {
-        match self.gpu.as_mut().is_some_and(|gpu| gpu.import(&dmabuf)) {
-            true => {
+        let imported = match self.gpu.as_mut() {
+            Some(gpu) => gpu.import(&dmabuf),
+            None => Err("the compositor has no GPU".to_string()),
+        };
+        match imported {
+            Ok(()) => {
                 let _ = notifier.successful::<State>();
             }
-            false => notifier.failed(),
+            Err(why) => {
+                crate::engine::warn_once(&format!("compositor: a page's frame was refused: {why}"));
+                notifier.failed();
+            }
         }
     }
 }

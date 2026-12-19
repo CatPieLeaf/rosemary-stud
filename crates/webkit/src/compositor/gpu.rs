@@ -126,13 +126,32 @@ impl Gpu {
         if modifiers.is_empty() {
             return Err("GLES renders to no modifier the presenter samples".to_string());
         }
-        Ok(Gpu {
+        let mut gpu = Gpu {
             renderer,
             allocator,
             node,
             modifiers,
             dmabuf_targets: !SHARED_TARGETS_REFUSED.load(std::sync::atomic::Ordering::Relaxed),
-        })
+        };
+        gpu.probe()?;
+        Ok(gpu)
+    }
+
+    /// Some drivers hand out shared buffers that GLES then cannot import or
+    /// draw into, and the web view would never get a frame through them.
+    fn probe(&mut self) -> Result<(), String> {
+        let image = self
+            .allocator
+            .create_buffer(1, 1, FORMAT, &self.modifiers)
+            .map_err(|e| format!("no shared buffer: {e}"))?;
+        let mut dmabuf = image
+            .export()
+            .map_err(|e| format!("a shared buffer cannot be exported: {e}"))?;
+        self.import(&dmabuf)?;
+        self.renderer
+            .bind(&mut dmabuf)
+            .map(drop)
+            .map_err(|e| format!("GLES cannot draw into a shared buffer: {e}"))
     }
 
     /// What WPE is told: this device, and the dma-bufs it imports.
@@ -143,8 +162,11 @@ impl Gpu {
             .map_err(|e| format!("no dma-buf feedback: {e}"))
     }
 
-    pub fn import(&mut self, dmabuf: &Dmabuf) -> bool {
-        self.renderer.import_dmabuf(dmabuf, None).is_ok()
+    pub fn import(&mut self, dmabuf: &Dmabuf) -> Result<(), String> {
+        self.renderer
+            .import_dmabuf(dmabuf, None)
+            .map(drop)
+            .map_err(|e| format!("GLES cannot import a shared buffer: {e}"))
     }
 
     /// The window's surfaces and popups drawn at `scale` into a buffer of
