@@ -1776,6 +1776,9 @@ mod remembered {
     /// The window opened at the maximized or full-screen size, so the first time it is made
     /// normal it still has that size rather than the remembered one.
     pub(super) static OPENED_WHOLE: AtomicBool = AtomicBool::new(false);
+    /// Whether the window opened whole has been seen maximized or full screen: until the
+    /// host applies that, the window looks normal, and is not yet one the user restored.
+    pub(super) static SEEN_WHOLE: AtomicBool = AtomicBool::new(false);
     static CURRENT: Mutex<Option<Saved>> = Mutex::new(None);
 
     fn path() -> Option<&'static std::path::Path> {
@@ -1969,6 +1972,13 @@ pub(crate) fn remember_state(receiver: Id) {
         return;
     }
     let normal = flags & (sdl3::video::flags::FULLSCREEN | sdl3::video::flags::MAXIMIZED) == 0;
+    if !normal {
+        remembered::SEEN_WHOLE.store(true, std::sync::atomic::Ordering::Release);
+    } else if remembered::OPENED_WHOLE.load(std::sync::atomic::Ordering::Acquire)
+        && !remembered::SEEN_WHOLE.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
     // Made normal for the first time after opening at the display's size: it takes the
     // remembered normal size instead of staying as large as the display.
     if normal && remembered::OPENED_WHOLE.swap(false, std::sync::atomic::Ordering::AcqRel) {
