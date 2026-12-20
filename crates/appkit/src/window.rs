@@ -2784,6 +2784,11 @@ unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, rect: NSRect) {
     );
     request_size(sdl, width.max(1), height.max(1));
     sdl3::video::set_window_position(sdl, local_x, local_y);
+    if keeps_its_size(sdl) {
+        fit_content_view(receiver);
+        autosave_frame(receiver);
+        return;
+    }
     // A hidden window takes the size at once and reports no resize, and a
     // shown one reports it later: the content view follows now either way.
     if sdl3::video::window_size(sdl) != Some((width.max(1), height.max(1))) {
@@ -2879,12 +2884,22 @@ unsafe extern "C" fn set_content_size(receiver: Id, _sel: Sel, size: NSSize) {
     if !sdl.is_null() {
         let (width, height) = ((size.width as i32).max(1), (size.height as i32).max(1));
         sdl3::video::set_window_size(sdl, width, height);
-        if sdl3::video::window_size(sdl) != Some((width, height)) {
-            window.size_pending = 1;
+        if keeps_its_size(sdl) {
+            fit_content_view(receiver);
+        } else {
+            if sdl3::video::window_size(sdl) != Some((width, height)) {
+                window.size_pending = 1;
+            }
+            fit_content_view_to(receiver, size);
         }
-        fit_content_view_to(receiver, size);
         autosave_frame(receiver);
     }
+}
+
+/// A maximized window keeps the size the window system gave it: a size asked for meanwhile
+/// is dropped and no resize answers it, so its content goes on fitting the window as it is.
+fn keeps_its_size(sdl: sdl3::Window) -> bool {
+    sdl3::video::window_flags(sdl) & sdl3::video::flags::MAXIMIZED != 0
 }
 
 unsafe extern "C" fn content_view(receiver: Id, _sel: Sel) -> Id {
