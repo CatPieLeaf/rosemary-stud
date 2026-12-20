@@ -897,14 +897,6 @@ unsafe fn apply_user_agent(engine: &Engine, page: Ptr, configuration: Id, agent:
 }
 
 /// `-customUserAgent`: nil until one is set, as Apple's.
-unsafe extern "C" fn allows_link_preview(receiver: Id, _sel: Sel) -> u8 {
-    u8::from(with_object(receiver, |v| v.allows_link_preview).unwrap_or(true))
-}
-
-unsafe extern "C" fn set_allows_link_preview(receiver: Id, _sel: Sel, allows: u8) {
-    with_object(receiver, |v| v.allows_link_preview = allows != 0);
-}
-
 unsafe extern "C" fn custom_user_agent(receiver: Id, _sel: Sel) -> Id {
     match with_object(receiver, |v| v.custom_user_agent.clone()).flatten() {
         Some(agent) => objc::arc::autorelease(foundation::string::from_str(&agent)),
@@ -934,6 +926,14 @@ unsafe extern "C" fn set_custom_user_agent(receiver: Id, _sel: Sel, agent: Id) {
     }
     // SAFETY: as above.
     unsafe { apply_user_agent(engine, page, configuration, &agent) };
+}
+
+unsafe extern "C" fn allows_link_preview(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(with_object(receiver, |v| v.allows_link_preview).unwrap_or(true))
+}
+
+unsafe extern "C" fn set_allows_link_preview(receiver: Id, _sel: Sel, allowed: u8) {
+    with_object(receiver, |v| v.allows_link_preview = allowed != 0);
 }
 
 /// `-tabFocusesLinks` for the live views whose configuration holds
