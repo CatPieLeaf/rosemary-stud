@@ -913,7 +913,12 @@ fn drag_image(window: Id, image: Id, at: NSPoint, event: Id, pasteboard: Id, sou
         false => pasteboard,
     };
     begin(pasteboard, source, image, image_offset, location);
+    // The session outlives the caller's reference: Qt replaces the event it
+    // passed on every mouse event, which a drop that runs an event loop handles,
+    // and the session's end reads it back as `-currentEvent`.
+    let event = objc::arc::retain(event);
     run(event);
+    objc::arc::release(event);
 }
 
 /// `-[NSView beginDraggingSessionWithItems:event:source:]`.
