@@ -1623,6 +1623,17 @@ mod tests {
         assert!(!mouse_is_associated());
         assert!(!recentring(), "disassociation left the recentre in charge");
     }
+
+    #[test]
+    fn disassociating_mid_recentre_freezes_the_cursor_the_guest_sees() {
+        let _state = MouseState::take(true, camera_recentre(std::time::Instant::now()));
+        let guest = crate::event::pointer_position();
+        crate::event::warp_pointer(437.0, 291.0);
+        assert_eq!(unsafe { CGAssociateMouseAndMouseCursorPosition(0) }, 0);
+        let frozen = crate::event::pointer_position();
+        crate::event::warp_pointer(guest.0, guest.1);
+        assert_eq!(frozen, (437.0, 291.0));
+    }
 }
 
 /// `CGError CGWarpMouseCursorPosition(CGPoint)` - move the pointer, in global

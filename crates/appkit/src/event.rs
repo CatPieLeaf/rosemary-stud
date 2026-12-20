@@ -1976,6 +1976,11 @@ pub(crate) fn settle_pointer() {
     if crate::script::pointer().is_some() {
         return;
     }
+    // A recentre's relative mode lets SDL's position drift with every drag
+    // delta; the cursor the guest sees is [`POINTER`] already.
+    if crate::screen::recentring() {
+        return;
+    }
     let Some((x, y, _)) = window::desktop_mouse_state() else {
         return;
     };
