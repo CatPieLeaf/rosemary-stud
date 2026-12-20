@@ -132,7 +132,6 @@ pub struct Compositor {
     /// The socket WPE connects to, which is removed once it has.
     pub socket: PathBuf,
     /// Whether windows are composed on a GPU; tests skip what needs one.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub gpu: bool,
 }
 

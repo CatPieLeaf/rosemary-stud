@@ -65,10 +65,23 @@ fn start() -> Result<Engine, String> {
     // WPE's display is the compositor, never the host's.
     let socket = wpe::c_string(&compositor.socket.to_string_lossy());
     // SAFETY: a new display, and the compositor's socket path, which it copies.
+    // A CPU compositor takes only shared-memory frames, which WPE sends only when it has
+    // no DRM device; LIBGL_ALWAYS_SOFTWARE is its one switch for that, read once.
+    let software = (!compositor.gpu).then(|| std::env::var_os(SOFTWARE_RENDERING));
+    if software.is_some() {
+        unsafe { std::env::set_var(SOFTWARE_RENDERING, "1") };
+    }
     let display = unsafe { (api.wpe_display_wayland_new)() };
     let mut error = std::ptr::null_mut();
     let connected =
         unsafe { (api.wpe_display_wayland_connect)(display, socket.as_ptr(), &mut error) } != 0;
+    if let Some(previous) = software {
+        unsafe { (api.wpe_display_get_drm_device)(display) };
+        match previous {
+            Some(value) => unsafe { std::env::set_var(SOFTWARE_RENDERING, value) },
+            None => unsafe { std::env::remove_var(SOFTWARE_RENDERING) },
+        }
+    }
     // SAFETY: the error the call above may have set.
     if let Some((_, why)) = unsafe { wpe::take_error(api, error) } {
         return Err(format!("WPE could not connect to the web view compositor: {why}"));
@@ -101,6 +114,8 @@ fn start() -> Result<Engine, String> {
 }
 
 /// Get the main thread to the pump, from the compositor's thread.
+const SOFTWARE_RENDERING: &str = "LIBGL_ALWAYS_SOFTWARE";
+
 fn wake() {
     corefoundation::runloop::main().wake();
 }

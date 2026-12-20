@@ -91,6 +91,7 @@ api! {
 
     wpe_display_wayland_new: fn() -> Ptr;
     wpe_display_wayland_connect: fn(Ptr, *const c_char, *mut *mut GError) -> c_int;
+    wpe_display_get_drm_device: fn(Ptr) -> Ptr;
     wpe_display_create_toplevel: fn(Ptr, u32) -> Ptr;
     wpe_view_get_toplevel: fn(Ptr) -> Ptr;
     wpe_view_set_toplevel: fn(Ptr, Ptr);
