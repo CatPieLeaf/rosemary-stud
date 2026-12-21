@@ -37,6 +37,16 @@ impl Gpu {
     /// Device-local memory the host cannot see where there is some, which on
     /// a discrete adapter is video memory rather than the small mappable
     /// window into it; otherwise any device-local type, otherwise any.
+    fn system_memory_type(&self, bits: u32) -> Option<u32> {
+        (0..self.memory.memory_type_count).find(|index| {
+            let kind = self.memory.memory_types[*index as usize];
+            bits & (1 << index) != 0
+                && !self.memory.memory_heaps[kind.heap_index as usize]
+                    .flags
+                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        })
+    }
+
     fn private_memory_type(&self, bits: u32) -> Option<u32> {
         let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
         (0..self.memory.memory_type_count)
@@ -341,6 +351,13 @@ impl Gpu {
         let memory = unsafe { self.device.allocate_memory(&info, None) }
             .or_else(|_| {
                 crate::heap::settle();
+                unsafe { self.device.allocate_memory(&info, None) }
+            })
+            .or_else(|error| {
+                // A Mac pages a texture out of a full VRAM instead of failing, and Roblox ends
+                // the session on a failed texture. Do the same: place it in system memory.
+                let system = self.system_memory_type(requirements.memory_type_bits).ok_or(error)?;
+                let info = info.memory_type_index(system);
                 unsafe { self.device.allocate_memory(&info, None) }
             })
             .map_err(|error| format!("vkAllocateMemory failed with {error:?}"))?;
