@@ -116,6 +116,16 @@ fn start() -> Result<Engine, String> {
 /// Get the main thread to the pump, from the compositor's thread.
 const SOFTWARE_RENDERING: &str = "LIBGL_ALWAYS_SOFTWARE";
 
+/// Gives `LIBGL_ALWAYS_SOFTWARE` a value meaning off (WPE and Mesa both read "0" so), so
+/// `start` only ever replaces a value. Adding a variable while other threads read the
+/// environment can free the array under them (glibc before 2.41). Call before any thread.
+pub fn reserve_environment() {
+    if std::env::var_os(SOFTWARE_RENDERING).is_none() {
+        // SAFETY: the process has one thread.
+        unsafe { std::env::set_var(SOFTWARE_RENDERING, "0") };
+    }
+}
+
 fn wake() {
     corefoundation::runloop::main().wake();
 }

@@ -7,6 +7,7 @@ mod compositor;
 mod configuration;
 mod data_store;
 mod engine;
+pub use engine::reserve_environment;
 mod js;
 mod keys;
 mod legacy;

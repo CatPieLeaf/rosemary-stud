@@ -471,6 +471,7 @@ fn main() -> ExitCode {
 
 /// Load `path` as a program and execute it.
 fn launch(path: OsString, options: &RunOptions, args: Vec<OsString>) -> ExitCode {
+    webkit::reserve_environment();
     // Before the first mapping it would apply to; the guest's helpers inherit it.
     // Off unless asked for: collapsing pages compacts memory synchronously, which
     // stalls a program on a host whose memory is fragmented.
