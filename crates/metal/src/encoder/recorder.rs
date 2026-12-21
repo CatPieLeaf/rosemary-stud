@@ -17,8 +17,8 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::{Once, OnceLock};
 use std::sync::atomic::AtomicU64;
+use std::sync::{Once, OnceLock};
 
 /// Ops handed over at a time. Large enough that the queue's lock is rare,
 /// small enough that the recorder starts while the guest is still encoding.
@@ -701,6 +701,26 @@ impl EncoderHandle {
         }
     }
 
+    /// Records the rest of this command buffer on the calling thread.
+    ///
+    /// An argument buffer's contents are read when its draw or dispatch is
+    /// recorded, and a program may rewrite them right after encoding one.
+    pub fn record_rest_here(&mut self) {
+        if self.here.is_some() {
+            return;
+        }
+        // SAFETY: the calling thread has this command buffer's recorder half.
+        let handle = unsafe { CommandHandle::of(self.command) };
+        if !std::mem::take(&mut handle.deferred) {
+            return;
+        }
+        handle.hand_over(self.command);
+        stats::count(Counter::RecorderDrains);
+        handle.gpu.recorder.wait(handle.ticket);
+        // SAFETY: as above; the recorder has run every op, so it no longer holds the encoder.
+        self.here = unsafe { CommandBuffer::of(self.command) }.encoder.take();
+    }
+
     pub fn end(&mut self) {
         self.emit(Op::End);
         if self.here.is_none() {
@@ -790,6 +810,14 @@ impl EncoderHandle {
     pub fn set_render_pipeline(&mut self, pipeline: Id) {
         if std::mem::replace(&mut self.bound.render_pipeline, pipeline) == pipeline {
             return;
+        }
+        // SAFETY: a render pipeline of this crate's, or null.
+        if !pipeline.is_null()
+            && unsafe { object::body_ref::<RenderPipeline>(pipeline) }
+                .layouts
+                .reads_argument_buffers()
+        {
+            self.record_rest_here();
         }
         self.keep(pipeline);
         self.emit(Op::SetRenderPipeline(pipeline));

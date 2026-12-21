@@ -50,6 +50,12 @@ pub(crate) struct Layouts {
     pub indirect: [bool; SETS],
 }
 
+impl Layouts {
+    pub fn reads_argument_buffers(&self) -> bool {
+        self.indirect.contains(&true)
+    }
+}
+
 /// Metal's per-stage binding tables: compute, vertex and fragment.
 pub(crate) const STAGES: usize = 3;
 
