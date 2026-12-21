@@ -103,6 +103,11 @@ fn start() -> Result<Engine, String> {
     if session.is_null() {
         return Err("WPE WebKit made no network session".to_string());
     }
+    let context = unsafe { (api.webkit_web_context_get_default)() };
+    for path in DRIVER_REGISTRIES {
+        let path = wpe::c_string(path);
+        unsafe { (api.webkit_web_context_add_path_to_sandbox)(context, path.as_ptr(), 1) };
+    }
     appkit::event::add_pump_hook(pump);
     Ok(Engine {
         api,
@@ -115,6 +120,11 @@ fn start() -> Result<Engine, String> {
 
 /// Get the main thread to the pump, from the compositor's thread.
 const SOFTWARE_RENDERING: &str = "LIBGL_ALWAYS_SOFTWARE";
+
+/// Where the host's EGL driver (glvnd) and its GBM platform are registered. The web
+/// process's sandbox reaches them only through `/usr/share`, which a relocated WPE (an
+/// AppImage's) replaces with its own; without them NVIDIA's driver is never loaded.
+const DRIVER_REGISTRIES: [&str; 2] = ["/usr/share/glvnd", "/usr/share/egl"];
 
 /// Gives `LIBGL_ALWAYS_SOFTWARE` a value meaning off (WPE and Mesa both read "0" so), so
 /// `start` only ever replaces a value. Adding a variable while other threads read the

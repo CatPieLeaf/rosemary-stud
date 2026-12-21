@@ -105,6 +105,8 @@ api! {
     webkit_web_view_get_type: fn() -> usize;
     webkit_web_view_get_wpe_view: fn(Ptr) -> Ptr;
     webkit_network_session_new: fn(*const c_char, *const c_char) -> Ptr;
+    webkit_web_context_get_default: fn() -> Ptr;
+    webkit_web_context_add_path_to_sandbox: fn(Ptr, *const c_char, c_int);
     webkit_network_session_get_cookie_manager: fn(Ptr) -> Ptr;
     webkit_user_content_manager_new: fn() -> Ptr;
     webkit_user_content_manager_add_script: fn(Ptr, Ptr);
