@@ -683,7 +683,10 @@ impl State {
                 self.held.push((button, pressed));
                 return;
             }
+            // Clicks held for a window that is gone would be replayed into the next one
+            // activated, a press without its release among them.
             self.activating = None;
+            self.held.clear();
         }
         if !pressed && let Some(at) = self.swallowed.iter().position(|b| *b == button) {
             self.swallowed.remove(at);
