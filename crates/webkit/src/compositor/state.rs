@@ -782,16 +782,15 @@ impl State {
         }
     }
 
-    /// Tell `window` it can draw again, if it is shown and its last picture
-    /// has been taken; taking it sends `Command::Taken`, which comes back
-    /// here.
+    /// Tell `window` it can draw again, if it is shown. Not waiting for its
+    /// last picture to be taken: the program takes pictures only between its
+    /// own frames, and a page held to that ran at half the refresh. A newer
+    /// picture replaces one not yet taken.
     fn release_frames(&mut self, window: SurfaceId) {
         let Some(entry) = self.windows.get(&window) else {
             return;
         };
-        if entry.configure.is_some_and(|c| c.suspended)
-            || lock(&self.shared.frames).contains_key(&window)
-        {
+        if entry.configure.is_some_and(|c| c.suspended) {
             return;
         }
         self.answer_frames(window);

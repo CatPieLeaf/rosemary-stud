@@ -290,14 +290,9 @@ fn a_toplevel_is_drawn_throttled_and_given_input() {
     surface.damage_buffer(0, 0, 2, 2);
     surface.frame(&handle, ());
     surface.commit();
-    for _ in 0..10 {
-        queue.roundtrip(&mut client).expect("roundtrip");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        !client.frame_done,
-        "a frame callback came before the frame was taken"
-    );
+    // The page draws on at the refresh even while its last picture waits to
+    // be taken; the newer picture replaces it.
+    until(&mut queue, &mut client, |c| c.frame_done);
     let started = Instant::now();
     while compositor.take_frame(id).is_none() {
         assert!(
@@ -306,7 +301,23 @@ fn a_toplevel_is_drawn_throttled_and_given_input() {
         );
         queue.roundtrip(&mut client).expect("roundtrip");
     }
-    until(&mut queue, &mut client, |c| c.frame_done);
+
+    // A 1 Hz display keeps the refresh from answering, so only the release does.
+    compositor.send(Command::Configure {
+        surface: id,
+        width: 2,
+        height: 2,
+        scale: 1.0,
+        suspended: false,
+        monitor: Some(Monitor {
+            name: Some("slow".to_string()),
+            width: 1920,
+            height: 1080,
+            refresh: 1_000,
+        }),
+        dmabuf: false,
+    });
+    queue.roundtrip(&mut client).expect("roundtrip");
 
     // A release answers a held callback at once, before the frame is taken.
     client.frame_done = false;
