@@ -470,6 +470,9 @@ pub unsafe extern "C" fn AudioConverterFillComplexBuffer(
     converter.scratch.resize(room * stream_frame, 0);
 
     let mut produced = 0usize;
+    // An error from the input proc ends this call with the packets made so far, as on
+    // macOS; the stream carries on at the next call.
+    let mut status = SUCCESS;
     while produced < converter.scratch.len() {
         // A compressed source has no stream yet until the first frame comes
         // out of FFmpeg and says what spec it converts from - `feed` makes
@@ -480,8 +483,15 @@ pub unsafe extern "C" fn AudioConverterFillComplexBuffer(
             // SAFETY: a stream this crate made.
             false => unsafe { sdl3::audio::available(converter.stream) },
         };
-        if available == 0 && !feed(&mut converter, input, input_data) {
-            break;
+        if available == 0 {
+            match feed(&mut converter, input, input_data) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(failed) => {
+                    status = failed;
+                    break;
+                }
+            }
         }
         if converter.stream.is_null() {
             // Nothing has decoded yet and the input is exhausted: there is
@@ -513,7 +523,7 @@ pub unsafe extern "C" fn AudioConverterFillComplexBuffer(
     }
 
     unsafe { *packets = frames as u32 };
-    SUCCESS
+    status
 }
 
 /// Lay one channel's own buffer into its place in an interleaved stream.
@@ -551,7 +561,7 @@ fn unweave(from: &[u8], into: &mut [u8], plane: usize, plane_frame: usize, strea
 /// for a PCM source, or through FFmpeg first for a compressed one.
 ///
 /// `false` when the source has nothing more, which is end of stream.
-fn feed(converter: &mut Converter, input: InputProc, input_data: *mut c_void) -> bool {
+fn feed(converter: &mut Converter, input: InputProc, input_data: *mut c_void) -> Result<bool, i32> {
     match converter.aac.is_some() {
         true => feed_aac(converter, input, input_data),
         false => feed_pcm(converter, input, input_data),
@@ -636,7 +646,11 @@ fn drain_decoded(converter: &mut Converter) {
 ///
 /// Each packet is drained before the next is sent: FFmpeg holds only one
 /// unsent packet, and refuses (`EAGAIN`) a third before a receive.
-fn feed_aac(converter: &mut Converter, input: InputProc, input_data: *mut c_void) -> bool {
+fn feed_aac(
+    converter: &mut Converter,
+    input: InputProc,
+    input_data: *mut c_void,
+) -> Result<bool, i32> {
     let mut wanted = 32u32;
     let mut list = AudioBufferList {
         count: 1,
@@ -663,7 +677,7 @@ fn feed_aac(converter: &mut Converter, input: InputProc, input_data: *mut c_void
         // now", not end of stream - Roblox's procedure answers that way
         // after every packet. Nothing is flushed, so the resampler's tail
         // stays queued for the packets still to come.
-        return false;
+        return Err(status);
     }
     if list.count == 0 || wanted == 0 || list.buffers[0].data.is_null() {
         // End of stream: the resampler hands back its tail now.
@@ -671,7 +685,7 @@ fn feed_aac(converter: &mut Converter, input: InputProc, input_data: *mut c_void
             // SAFETY: a stream this crate made.
             unsafe { sdl3::audio::flush(converter.stream) };
         }
-        return false;
+        return Ok(false);
     }
 
     let buffer = list.buffers[0];
@@ -704,10 +718,10 @@ fn feed_aac(converter: &mut Converter, input: InputProc, input_data: *mut c_void
         let Some(packet) = data.get(start..end) else {
             // A description outside the buffer it describes: the caller's
             // data is wrong, and nothing after it can be trusted either.
-            return false;
+            return Ok(false);
         };
         let Some(aac) = converter.aac.as_deref_mut() else {
-            return false;
+            return Ok(false);
         };
         // A packet FFmpeg cannot decode is skipped, as a decoder conceals a
         // damaged access unit; it is not the end of the stream. Drained
@@ -715,10 +729,14 @@ fn feed_aac(converter: &mut Converter, input: InputProc, input_data: *mut c_void
         let _ = aac.send(packet);
         drain_decoded(converter);
     }
-    true
+    Ok(true)
 }
 
-fn feed_pcm(converter: &mut Converter, input: InputProc, input_data: *mut c_void) -> bool {
+fn feed_pcm(
+    converter: &mut Converter,
+    input: InputProc,
+    input_data: *mut c_void,
+) -> Result<bool, i32> {
     let mut wanted = 4096u32;
     let mut list = AudioBufferList {
         count: 1,
@@ -741,10 +759,13 @@ fn feed_pcm(converter: &mut Converter, input: InputProc, input_data: *mut c_void
             input_data,
         )
     };
-    if status != SUCCESS || list.count == 0 {
+    if status != SUCCESS {
+        return Err(status);
+    }
+    if list.count == 0 {
         // SAFETY: a stream this crate made.
         unsafe { sdl3::audio::flush(converter.stream) };
-        return false;
+        return Ok(false);
     }
     let channels = converter.source.channels_per_frame.max(1) as usize;
     let planes = match converter.source.non_interleaved() {
@@ -764,7 +785,7 @@ fn feed_pcm(converter: &mut Converter, input: InputProc, input_data: *mut c_void
     }
     if frames == 0 {
         unsafe { sdl3::audio::flush(converter.stream) };
-        return false;
+        return Ok(false);
     }
 
     // SDL takes one interleaved stream, so a planar supply is woven together
@@ -787,7 +808,7 @@ fn feed_pcm(converter: &mut Converter, input: InputProc, input_data: *mut c_void
         }
     }
     // SAFETY: a stream this crate made, and a live slice.
-    unsafe { sdl3::audio::put(converter.stream, &converter.held) }
+    Ok(unsafe { sdl3::audio::put(converter.stream, &converter.held) })
 }
 
 #[cfg(test)]
@@ -983,6 +1004,62 @@ mod tests {
 
     /// A handle this crate did not make is a parameter error rather than a
     /// dereference of whatever it is.
+    #[test]
+    fn an_input_error_ends_the_call_with_what_was_made_and_is_returned() {
+        const NO_DATA_NOW: i32 = 1;
+        const FRAMES: usize = 64;
+        static SAMPLES: [f32; FRAMES * 2] = [0.25; FRAMES * 2];
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        unsafe extern "C" fn once_then_none(
+            _: *mut c_void,
+            packets: *mut u32,
+            list: *mut AudioBufferList,
+            _: *mut *mut c_void,
+            _: *mut c_void,
+        ) -> i32 {
+            if CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0 {
+                unsafe { *packets = 0 };
+                return NO_DATA_NOW;
+            }
+            unsafe {
+                *packets = FRAMES as u32;
+                (*list).count = 1;
+                (*list).buffers[0].byte_size = size_of_val(&SAMPLES) as u32;
+                (*list).buffers[0].data = SAMPLES.as_ptr().cast_mut().cast();
+            }
+            SUCCESS
+        }
+
+        let pcm = Format::default();
+        let mut handle = std::ptr::null_mut();
+        if unsafe { AudioConverterNew(&pcm, &pcm, &mut handle) } != SUCCESS {
+            return; // no SDL here
+        }
+        let mut out = [0f32; FRAMES * 4];
+        let mut list = AudioBufferList {
+            count: 1,
+            buffers: [crate::render::AudioBuffer {
+                channels: 2,
+                byte_size: size_of_val(&out) as u32,
+                data: out.as_mut_ptr().cast(),
+            }; MAX_BUFFERS],
+        };
+        let mut packets = (FRAMES * 2) as u32;
+        let status = unsafe {
+            AudioConverterFillComplexBuffer(
+                handle,
+                Some(once_then_none),
+                std::ptr::null_mut(),
+                &mut packets,
+                &mut list,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, NO_DATA_NOW);
+        assert_eq!(packets as usize, FRAMES);
+        unsafe { AudioConverterDispose(handle) };
+    }
+
     #[test]
     fn a_foreign_handle_is_refused() {
         let mut bogus = 0u8;
