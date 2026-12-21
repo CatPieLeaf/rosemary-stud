@@ -28,10 +28,12 @@ pub(crate) struct Mirror {
 const STALE_RANGES: usize = 8;
 
 /// Byte ranges as `start..end`, none of which touch, in no order.
+// The count first, beside the lock: a buffer with one stale range touches one cache line.
 #[derive(Clone, Copy, Default)]
+#[repr(C)]
 pub(crate) struct StaleRanges {
-    ranges: [(u64, u64); STALE_RANGES],
     len: usize,
+    ranges: [(u64, u64); STALE_RANGES],
 }
 
 impl StaleRanges {
