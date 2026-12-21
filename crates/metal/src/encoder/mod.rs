@@ -84,6 +84,9 @@ struct BufferBinding {
     /// Whether `buffer` is an upload chunk `-setBytes:` copied into, whose
     /// offset can be a dynamic one.
     uploaded: bool,
+    /// The `MTLBuffer` bound, which the command buffer has retained, or null
+    /// for `-setBytes:` copies.
+    object: Id,
 }
 
 impl Default for BufferBinding {
@@ -94,6 +97,7 @@ impl Default for BufferBinding {
             end: 0,
             range: vk::WHOLE_SIZE,
             uploaded: false,
+            object: std::ptr::null_mut(),
         }
     }
 }

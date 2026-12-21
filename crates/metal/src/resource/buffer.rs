@@ -170,7 +170,10 @@ pub(crate) fn new_buffer(gpu: &'static Gpu, length: usize, options: u64, fill: g
         },
     };
     let buffer = wrap_buffer(gpu, inner, options, host);
-    if !buffer.is_null() && !gpu.unified_memory && storage_mode(options) == MTL_STORAGE_MODE_MANAGED
+    if !buffer.is_null()
+        && !gpu.unified_memory
+        && storage_mode(options) == MTL_STORAGE_MODE_MANAGED
+        && gpu.private_memory_to_spare(length as u64)
     {
         match gpu.create_private_buffer(length as u64, gpu::Fill::Overwritten) {
             Ok(copy) => {
@@ -206,6 +209,7 @@ pub(crate) fn wrap_buffer(
     object::make(
         c"RosemaryMTLBuffer",
         Buffer {
+            argument: Default::default(),
             gpu,
             inner,
             options,
@@ -303,6 +307,9 @@ pub(crate) fn leaking() -> bool {
 
 pub(super) unsafe extern "C" fn buffer_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: a buffer of this crate's.
+    unsafe { object::body_ref::<Buffer>(receiver) }
+        .argument
+        .unregister();
     let buffer = unsafe { object::body::<Buffer>(receiver) };
     if tracing_buffers() {
         eprintln!(

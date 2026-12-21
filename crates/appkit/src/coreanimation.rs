@@ -2162,10 +2162,7 @@ fn number(value: Id) -> Option<f64> {
         return None;
     }
     // SAFETY: `-doubleValue` is `double (id, SEL)`.
-    Some(unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc::msg::entry());
-        f(value, objc::sel::get("doubleValue"))
-    })
+    Some(unsafe { objc::msg_send!(value, objc::sel::get("doubleValue"); f64) })
 }
 
 unsafe extern "C" fn key_path(receiver: Id, _sel: Sel) -> Id {
@@ -4407,6 +4404,8 @@ pub(crate) fn install() {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::status::send_rect_stret;
+
     use super::*;
 
     #[test]
@@ -7242,8 +7241,7 @@ pub(crate) mod tests {
         send::<NSPoint, ()>(child, "setPosition:", NSPoint { x: 3.0, y: 2.0 });
 
         assert_eq!(red_columns(&render_sublayers(view, 10, 4)), [1, 2, 3, 4]);
-        // SAFETY: a layer, sent directly: `send` has no structure returns.
-        let frame = unsafe { frame(child, objc::sel::get("frame")) };
+        let frame: NSRect = send_rect_stret(child, "frame");
         assert_eq!((frame.origin.x, frame.size.width), (1.0, 4.0));
         objc::arc::pool_pop(pool);
     }

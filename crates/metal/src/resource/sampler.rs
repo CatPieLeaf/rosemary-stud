@@ -1,12 +1,14 @@
 use super::*;
 
 pub(crate) struct SamplerState {
+    pub argument: crate::argument::Token,
     pub gpu: &'static Gpu,
     pub sampler: vk::Sampler,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SamplerDescriptor {
+    pub support_argument_buffers: bool,
     pub min_filter: u64,
     pub mag_filter: u64,
     pub mip_filter: u64,
@@ -60,7 +62,14 @@ pub(crate) fn compare_op(metal: u64) -> vk::CompareOp {
 
 pub(crate) fn new_sampler(gpu: &'static Gpu, descriptor: &SamplerDescriptor) -> Id {
     match create(gpu, descriptor) {
-        Some(sampler) => object::make(c"RosemaryMTLSamplerState", SamplerState { gpu, sampler }),
+        Some(sampler) => object::make(
+            c"RosemaryMTLSamplerState",
+            SamplerState {
+                gpu,
+                sampler,
+                argument: Default::default(),
+            },
+        ),
         None => std::ptr::null_mut(),
     }
 }
@@ -74,6 +83,7 @@ pub(crate) fn inline(gpu: &Gpu, sampler: &metal_translate::ir::InlineSampler) ->
         .unwrap_or_else(|e| e.into_inner());
     *made.entry(*sampler).or_insert_with(|| {
         let descriptor = SamplerDescriptor {
+            support_argument_buffers: false,
             min_filter: sampler.min_filter.into(),
             mag_filter: sampler.mag_filter.into(),
             mip_filter: sampler.mip_filter.into(),
@@ -155,6 +165,14 @@ pub(super) unsafe extern "C" fn sampler_descriptor_init(receiver: Id, _sel: Sel)
     receiver
 }
 
+pub(super) unsafe extern "C" fn supports_arguments(receiver: Id, _: Sel) -> bool {
+    unsafe { object::body_ref::<SamplerDescriptor>(receiver) }.support_argument_buffers
+}
+
+pub(super) unsafe extern "C" fn set_support_arguments(receiver: Id, _: Sel, value: bool) {
+    unsafe { object::body::<SamplerDescriptor>(receiver) }.support_argument_buffers = value;
+}
+
 pub(super) unsafe extern "C" fn set_sampler_value(receiver: Id, sel: Sel, value: u64) {
     // SAFETY: a sampler descriptor of this crate's.
     let descriptor = unsafe { object::body::<SamplerDescriptor>(receiver) };
@@ -192,6 +210,9 @@ pub(super) unsafe extern "C" fn set_sampler_clamp(receiver: Id, sel: Sel, value:
 /// still reading.
 pub(super) unsafe extern "C" fn sampler_state_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: a sampler state of this crate's.
+    unsafe { object::body_ref::<SamplerState>(receiver) }
+        .argument
+        .unregister();
     let state = unsafe { object::body::<SamplerState>(receiver) };
     if !leaking() {
         // SAFETY: the last reference is gone, so nothing can bind it again.

@@ -3,6 +3,7 @@ use crate::constants::*;
 use std::sync::Mutex;
 
 pub(crate) struct Texture {
+    pub argument: crate::argument::Token,
     pub gpu: &'static Gpu,
     pub descriptor: TextureDescriptor,
     pub image: GpuImage,
@@ -136,6 +137,9 @@ pub(crate) struct Region {
 /// `-[MTLTexture dealloc]`, for the same reason as a buffer's.
 pub(super) unsafe extern "C" fn texture_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: a texture of this crate's.
+    unsafe { object::body_ref::<Texture>(receiver) }
+        .argument
+        .unregister();
     let texture = unsafe { object::body::<Texture>(receiver) };
     crate::account(-texture.accounted());
     heap::leave(receiver);
@@ -209,6 +213,7 @@ pub(crate) fn new_internal_attachment(
     let texture = object::make(
         c"RosemaryMTLTexture",
         Texture {
+            argument: Default::default(),
             gpu,
             descriptor: TextureDescriptor {
                 texture_type: MTL_TEXTURE_TYPE_2D,
@@ -261,6 +266,7 @@ pub(crate) fn new_texture_in(
     let texture = object::make(
         c"RosemaryMTLTexture",
         Texture {
+            argument: Default::default(),
             gpu,
             descriptor,
             image,
@@ -338,6 +344,7 @@ pub(crate) fn drawable_texture(gpu: &'static Gpu, image: GpuImage, pixel_format:
     object::make(
         c"RosemaryMTLTexture",
         Texture {
+            argument: Default::default(),
             gpu,
             descriptor,
             image,
@@ -1093,6 +1100,7 @@ fn texture_view(
     object::make(
         c"RosemaryMTLTexture",
         Texture {
+            argument: Default::default(),
             gpu: texture.gpu,
             descriptor,
             image,
@@ -1187,6 +1195,7 @@ pub(super) unsafe extern "C" fn buffer_new_texture(
     object::make(
         c"RosemaryMTLTexture",
         Texture {
+            argument: Default::default(),
             gpu,
             descriptor,
             image: GpuImage {

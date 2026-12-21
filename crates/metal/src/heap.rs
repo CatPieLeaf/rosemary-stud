@@ -159,6 +159,10 @@ impl Heap {
         }
     }
 
+    pub fn memory_type(&self) -> u32 {
+        self.memory_type
+    }
+
     /// Carve `size` bytes out, allocating another block where none has room.
     pub fn allocate(
         &self,

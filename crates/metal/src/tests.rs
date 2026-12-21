@@ -21,6 +21,7 @@ macro_rules! isolate_metal_fixture {
     };
 }
 
+mod arguments;
 mod control_flow;
 mod depth_stencil;
 mod geometry;
@@ -3209,8 +3210,12 @@ fragment float4 resource_fragment(VertexOut in [[stage_in]],
 /// The pipeline of [`RESOURCE_DRAW_SOURCE`]: a float4 vertex stream at index
 /// 0, drawing into one `BGRA8Unorm` attachment.
 fn resource_draw_pipeline(device: Id) -> Id {
+    resource_draw_pipeline_from(device, RESOURCE_DRAW_SOURCE)
+}
+
+fn resource_draw_pipeline_from(device: Id, source: &str) -> Id {
     const FLOAT4: u64 = 31; // MTLVertexFormatFloat4
-    let library = source_library(device, RESOURCE_DRAW_SOURCE);
+    let library = source_library(device, source);
     assert!(!library.is_null(), "the benchmark shaders must translate");
     // SAFETY: objects this test made, sent the selectors they implement.
     unsafe {
@@ -4023,6 +4028,51 @@ fn assert_all(pixels: &[[u8; 4]], expected: [u8; 4], what: &str) {
         pixels.iter().all(|pixel| *pixel == expected),
         "{what}: {pixels:?}"
     );
+}
+
+#[test]
+fn indexed_draws_start_at_the_requested_byte_offset() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const UINT16: u64 = 0; // MTLIndexTypeUInt16
+    const UINT32: u64 = 1; // MTLIndexTypeUInt32
+    const TRIANGLES: u64 = 3; // MTLPrimitiveTypeTriangle
+    let fixture = SamplingDraw::new(device);
+    let (red, blue) = (fixture.filled(RED), fixture.filled(BLUE));
+    // The first triangle is degenerate. The one at index four covers the target.
+    let indices = [0u16, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0];
+    let short = indices.map(u16::to_ne_bytes);
+    let long = indices.map(|index| u32::from(index).to_ne_bytes());
+    for (kind, offset, bytes) in [
+        (UINT16, 8, short.as_flattened()),
+        (UINT32, 16, long.as_flattened()),
+    ] {
+        let buffer = buffer_with_bytes(device, bytes);
+        let target = fixture.target();
+        // SAFETY: objects this test made, sent the selectors they implement.
+        unsafe {
+            let command = send(fixture.queue, "commandBuffer");
+            let pass = render_encoder(command, single_target_pass(target, LOAD_CLEAR, BLUE));
+            fixture.prepare(pass, red);
+            let (draw, sel) = method::<unsafe extern "C" fn(Id, Sel, u64, u64, u64, Id, u64)>(
+                pass,
+                "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
+            );
+            draw(pass, sel, TRIANGLES, 3, kind, buffer, 0);
+            draw(pass, sel, TRIANGLES, 3, kind, buffer, offset);
+            fixture.bind(pass, blue);
+            draw(pass, sel, TRIANGLES, 3, kind, buffer, 0);
+            send_void(pass, "endEncoding");
+            objc::arc::release(buffer);
+            assert_all(
+                &fixture.read(command, &[target])[0],
+                RED_PIXEL,
+                "indexed draw",
+            );
+        }
+    }
 }
 
 /// Passes which share no resource are not ordered against each other: no

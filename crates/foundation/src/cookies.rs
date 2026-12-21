@@ -229,10 +229,7 @@ unsafe fn host_and_path(url: Id) -> (String, String) {
     // The answer is autoreleased, and a caller's thread may have no pool.
     let pool = objc::arc::pool_push();
     // SAFETY: `-absoluteString` is `id (id, SEL)`.
-    let string = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(url, objc::sel::get("absoluteString"))
-    };
+    let string = unsafe { objc::msg_send!(url, objc::sel::get("absoluteString"); Id) };
     // SAFETY: an `NSString`, or nil.
     let parts = split_url(&unsafe { text(string) });
     objc::arc::pool_pop(pool);

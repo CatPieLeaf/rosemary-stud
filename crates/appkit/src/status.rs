@@ -28,7 +28,10 @@ const SQUARE_LENGTH: CGFloat = -2.0;
 /// The largest icon handed to the desktop; trays draw at 16-32 pixels, and a
 /// 1024-pixel application icon would be sent over D-Bus as it is.
 const ICON_LIMIT: u32 = 64;
+/// The notification area may become available after the application starts.
+const TRAY_RETRY_SECONDS: f64 = 1.0;
 
+#[derive(Default)]
 #[repr(C)]
 struct StatusItem {
     isa: *const c_void,
@@ -40,6 +43,8 @@ struct StatusItem {
     visible: usize,
     /// The `sdl3::tray::Tray`, or 0 while there is none yet.
     tray: usize,
+    /// Earliest media time to try creating a missing tray.
+    retry_at: f64,
     /// What the tray was last built from; see [`signature`].
     built: u64,
     /// The image the tray's icon was last made from.
@@ -95,7 +100,8 @@ unsafe extern "C" fn is_vertical(_receiver: Id, _sel: Sel) -> u8 {
     0
 }
 
-fn send_rect(receiver: Id, selector: &str) -> NSRect {
+/// Send a getter answering an `NSRect`, which returns through `_stret`.
+pub fn send_rect_stret(receiver: Id, selector: &str) -> NSRect {
     if receiver.is_null() {
         return NSRect::default();
     }
@@ -113,18 +119,12 @@ fn send_id(receiver: Id, selector: &str) -> Id {
         return std::ptr::null_mut();
     }
     // SAFETY: the selector is `id (id, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(selector); Id) }
 }
 
 fn send_object(receiver: Id, selector: &str, argument: Id) {
     // SAFETY: the selector is `void (id, SEL, id)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector), argument)
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(selector), argument => Id; ()) }
 }
 
 fn send_frame(receiver: Id, selector: &str, frame: NSRect) {
@@ -156,7 +156,7 @@ fn width_of(item: &StatusItem) -> CGFloat {
 fn lay_out() {
     let items = ITEMS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let screen = send_id(objc::class::ptr(class(c"NSScreen")) as Id, "mainScreen");
-    let bounds = send_rect(screen, "frame");
+    let bounds = send_rect_stret(screen, "frame");
     let mut right = bounds.origin.x + bounds.size.width - THICKNESS * 4.0;
     for item in items {
         let item = item_of(item as Id);
@@ -256,6 +256,7 @@ unsafe extern "C" fn remove_status_item(_receiver: Id, _sel: Sel, object: Id) {
 }
 
 fn take_down(item: &mut StatusItem) {
+    item.retry_at = 0.0;
     if item.tray != 0 {
         sdl3::tray::destroy(item.tray as sdl3::tray::Tray);
         item.tray = 0;
@@ -557,10 +558,23 @@ fn status_items_shown() -> bool {
     *SHOWN
 }
 
+/// Without a notification area, rendering the icon and trying to load the
+/// tray libraries on every turn of the event pump can keep an idle app busy.
+fn creation_due(item: &mut StatusItem, now: f64) -> bool {
+    if now < item.retry_at {
+        return false;
+    }
+    item.retry_at = now + TRAY_RETRY_SECONDS;
+    true
+}
+
 /// Bring one item's tray up to date with the item.
 fn refresh(object: Id) {
     let item = item_of(object);
     if item.visible == 0 || !status_items_shown() {
+        return;
+    }
+    if item.tray == 0 && !creation_due(item, darwin::mach::media_time()) {
         return;
     }
     let image = send_id(item.button, "image");
@@ -701,4 +715,20 @@ pub(crate) fn install() {
         "setAppearsDisabled:" => set_appears_disabled, c"v24@0:8c16";
     });
     crate::event::add_pump_hook(pump);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_tray_retries_after_a_delay_or_when_shown_again() {
+        let mut item = StatusItem::default();
+        assert!(creation_due(&mut item, 0.0));
+        assert!(!creation_due(&mut item, TRAY_RETRY_SECONDS / 2.0));
+        assert!(creation_due(&mut item, TRAY_RETRY_SECONDS));
+        assert!(!creation_due(&mut item, TRAY_RETRY_SECONDS));
+        take_down(&mut item);
+        assert!(creation_due(&mut item, TRAY_RETRY_SECONDS));
+    }
 }

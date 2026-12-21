@@ -34,6 +34,7 @@ pub struct Layer {
     needs_layout: u8,
     /// `-needsDisplayOnBoundsChange`.
     needs_display_on_bounds_change: u8,
+    autoresizing_mask: u32,
 }
 
 pub const INSTANCE_SIZE: usize = size_of::<Layer>();
@@ -309,6 +310,15 @@ unsafe extern "C" fn set_contents_scale(receiver: Id, _sel: Sel, scale: f64) {
     }
 }
 
+// FIXME (ACCURACY): automatic sublayer layout does not yet apply the mask.
+unsafe extern "C" fn set_autoresizing_mask(receiver: Id, _sel: Sel, mask: u32) {
+    layer_of(receiver).autoresizing_mask = mask;
+}
+
+unsafe extern "C" fn autoresizing_mask(receiver: Id, _sel: Sel) -> u32 {
+    layer_of(receiver).autoresizing_mask
+}
+
 unsafe extern "C" fn set_opaque(receiver: Id, _sel: Sel, opaque: u8) {
     let changed = (layer_of(receiver).opaque != 0) != (opaque != 0);
     layer_of(receiver).opaque = u8::from(opaque != 0);
@@ -378,16 +388,14 @@ unsafe extern "C" fn display(receiver: Id, _sel: Sel) {
     if let Some((delegate, sel)) = delegate_responding(receiver, "displayLayer:") {
         // SAFETY: `-displayLayer:` is `void (id, SEL, CALayer *)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(delegate, sel, receiver);
+            objc::msg_send!(delegate, sel, receiver => Id; ());
         }
         return;
     }
     if let Some((delegate, sel)) = delegate_responding(receiver, "layerWillDraw:") {
         // SAFETY: `-layerWillDraw:` is `void (id, SEL, CALayer *)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(delegate, sel, receiver);
+            objc::msg_send!(delegate, sel, receiver => Id; ());
         }
     }
     let layer = layer_of(receiver);
@@ -463,8 +471,7 @@ unsafe extern "C" fn layout_sublayers(receiver: Id, _sel: Sel) {
     if let Some((delegate, sel)) = delegate_responding(receiver, "layoutSublayersOfLayer:") {
         // SAFETY: `-layoutSublayersOfLayer:` is `void (id, SEL, CALayer *)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(delegate, sel, receiver);
+            objc::msg_send!(delegate, sel, receiver => Id; ());
         }
     }
 }
@@ -668,6 +675,8 @@ pub(crate) fn install() {
     methods!(class, {
         "contentsScale" => contents_scale, c"d16@0:8";
         "setContentsScale:" => set_contents_scale, c"v24@0:8d16";
+        "autoresizingMask" => autoresizing_mask, c"I16@0:8";
+        "setAutoresizingMask:" => set_autoresizing_mask, c"v20@0:8I16";
         "setOpaque:" => set_opaque, c"v20@0:8c16";
         "isOpaque" => is_opaque, c"c16@0:8";
         "bounds" => bounds, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
@@ -738,6 +747,28 @@ mod tests {
         let class = objc::class::lookup(c"CALayer").expect("CALayer");
         // SAFETY: the class this crate declared.
         unsafe { new_layer(objc::class::ptr(class) as Id, objc::sel::get("layer")) }
+    }
+
+    #[test]
+    fn a_metal_layer_inherits_the_autoresizing_mask() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"CAMetalLayer").unwrap();
+        let layer = objc::object::create_instance(class, 0);
+        const WIDTH_AND_HEIGHT: u32 = (1 << 1) | (1 << 4);
+        // SAFETY: CAAutoresizingMask is an unsigned int.
+        unsafe {
+            let set: unsafe extern "C" fn(Id, Sel, u32) = std::mem::transmute(objc::msg::entry());
+            let get: unsafe extern "C" fn(Id, Sel) -> u32 = std::mem::transmute(objc::msg::entry());
+            let mask = objc::sel::get("autoresizingMask");
+            assert_eq!(get(layer, mask), 0);
+            set(
+                layer,
+                objc::sel::get("setAutoresizingMask:"),
+                WIDTH_AND_HEIGHT,
+            );
+            assert_eq!(get(layer, mask), WIDTH_AND_HEIGHT);
+            objc::arc::release(layer);
+        }
     }
 
     /// A mask is a strong property: the layer that was set is the layer that
@@ -887,10 +918,7 @@ mod tests {
     unsafe extern "C" fn null_action(_: Id, _: Sel, _: Id, _: Id) -> Id {
         let class = objc::class::lookup(c"NSNull").expect("NSNull");
         // SAFETY: `+null` is `id (Class, SEL)`.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(objc::class::ptr(class) as Id, objc::sel::get("null"))
-        }
+        unsafe { objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("null"); Id) }
     }
 
     fn delegate_class(name: &std::ffi::CStr, displays: bool) -> &'static objc::class::Class {

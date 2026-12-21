@@ -283,6 +283,7 @@ impl Encoder {
                 end: body.inner.length,
                 range: vk::WHOLE_SIZE,
                 uploaded: false,
+                object: buffer,
             }
         };
     }
@@ -314,6 +315,7 @@ impl Encoder {
                 end: offset + length,
                 range: length,
                 uploaded: true,
+                object: std::ptr::null_mut(),
             };
         }
     }
