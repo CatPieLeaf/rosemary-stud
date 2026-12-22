@@ -2335,6 +2335,13 @@ fn linear_dmabuf_cpu_fallback(layer: &ScenePlacement) -> Option<ScenePlacement> 
         unsafe { libc::munmap(mapping, map_size) };
         return None;
     }
+    // This path reads GPU memory on the CPU under the presentation lock, so a user's log must show that it ran.
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "rosemary: Metal: a native view's dma-buf could not be imported; its {width_usize}x{height_usize} frames are read on the CPU"
+        )
+    });
     let mut pixels = vec![0u8; output_size];
     // SAFETY: prevalidated `first_row..last_end` is inside the mapping.
     let bytes = unsafe { std::slice::from_raw_parts(mapping.cast::<u8>(), map_size) };
