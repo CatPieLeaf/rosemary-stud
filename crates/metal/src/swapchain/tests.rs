@@ -17001,6 +17001,101 @@ fn compositor_worker_retries_same_dma_revision_after_temporary_import_failure() 
     sdl3::video::destroy_window(window);
 }
 
+/// A native view whose dma-buf never imports must not stop the game under it:
+/// the window goes on showing new frames while the import is retried.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_dma_import_which_keeps_failing_does_not_stop_the_window_presenting() {
+    if isolate_vulkan_graphical_test(
+        "a_dma_import_which_keeps_failing_does_not_stop_the_window_presenting",
+    ) {
+        return;
+    }
+    if std::env::var_os("ROSEMARY_TEST_GBM_DMA").is_none() {
+        return;
+    }
+    let retirement = AwaitTestWindowRetirements;
+    let gpu = crate::vulkan::adapters()
+        .unwrap()
+        .first()
+        .unwrap()
+        .gpu()
+        .unwrap();
+    let window = sdl3::video::create_window(c"DMA failing worker", 160, 120, 0).unwrap();
+    sdl3::video::show_window(window);
+    sdl3::video::presentation_window(window).unwrap();
+    let whole = test_full_frame(window, 160, 120);
+    let metal = test_render_target(gpu, 160, 120).unwrap();
+    assert_eq!(present(gpu, window as usize, &whole, &metal, &[]), Ok(true));
+    let entry = SWAPCHAINS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .get(&(window as usize))
+        .unwrap()
+        .clone();
+    ensure_layer_compositor_worker(window as usize, &entry);
+    let play = || {
+        let before = entry.state.lock().unwrap().wsi_publishes;
+        let end = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < end {
+            let _ = present(gpu, window as usize, &whole, &metal, &[]);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        entry.state.lock().unwrap().wsi_publishes - before
+    };
+    let alone = play();
+    let picture = real_gbm_picture_with_pixels(32, 32, |_, _| [15, 45, 175, 255]);
+    let native = ScenePlacement {
+        opacity_groups: Vec::new(),
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xda47,
+        frame: DirectFrame::from_frame(&appkit::view::Frame {
+            x: 26,
+            y: 19,
+            width: 32,
+            height: 32,
+            ..whole
+        }),
+        opacity: 1.,
+        opaque: false,
+        clip: None,
+        rounded: vec![],
+        occluded: Some(vec![]),
+        native: Some(scene::NativeCpuSceneSource {
+            tiles: None,
+            bytes: Arc::new(Vec::new()),
+            revision: 64,
+            cpu_capture: None,
+            dmabuf: Some(Arc::clone(&picture)),
+            dma_sample: None,
+        }),
+    };
+    let base = test_opaque_metal_placement(window as usize, DirectFrame::from_frame(&whole));
+    let failures = TEST_NATIVE_RETRYABLE_FAILURES.load(Ordering::Acquire);
+    TEST_BLOCK_LINEAR_DMA_FALLBACK.store(true, Ordering::Release);
+    crate::overlay::INJECT_IMPORT_FAILURE_ALWAYS.store(true, Ordering::Release);
+    *entry.pending_scene.lock().unwrap() = Some(vec![base, native]);
+    wake_compositor_worker(&entry);
+    let failing = play();
+    let refused = appkit::backing::dmabufs_refused_for_view(0xda47);
+    let failures = TEST_NATIVE_RETRYABLE_FAILURES.load(Ordering::Acquire) - failures;
+    crate::overlay::INJECT_IMPORT_FAILURE_ALWAYS.store(false, Ordering::Release);
+    TEST_BLOCK_LINEAR_DMA_FALLBACK.store(false, Ordering::Release);
+    forget_window(window);
+    drop(entry);
+    drop(retirement);
+    gpu.destroy_image(metal);
+    sdl3::video::destroy_window(window);
+    eprintln!("frames shown: {alone} alone, {failing} while {failures} imports failed");
+    assert!(failures > 0, "the import was never tried");
+    assert!(refused, "the view was never asked for pixels");
+    assert!(
+        failing * 2 >= alone,
+        "{alone} frames a second alone, {failing} while the import keeps failing"
+    );
+}
+
 /// A cached unsupported GPU import must still recompute the exact linear
 /// fallback on subsequent moves/opacity updates of the same DMA revision.
 #[test]

@@ -784,7 +784,7 @@ pub(crate) fn record_device_loss(gpu: &Gpu) {
     if gpu.lost.swap(true, Ordering::AcqRel) {
         return;
     }
-    gpu::trace("Vulkan logical device lost; stopping all associated composited windows");
+    gpu::report_once("Vulkan logical device lost; stopping all associated composited windows");
     let registry = SWAPCHAINS.lock().expect("window swapchains");
     if let Some(entries) = registry.as_ref() {
         for entry in entries
@@ -3706,8 +3706,32 @@ fn committed_native_gpu_revisions(
         .collect()
 }
 
+/// When a scene which could not be staged is tried again. The window's old
+/// scene is shown once in between, or a scene which never succeeds would keep
+/// every new frame of the game from the display.
+struct SceneRetry {
+    at: Instant,
+    shown: bool,
+}
+
+impl SceneRetry {
+    fn after(delay: Duration) -> Self {
+        Self {
+            at: Instant::now() + delay,
+            shown: false,
+        }
+    }
+
+    fn due(&self, composite_dirty: bool) -> bool {
+        Instant::now() >= self.at && (self.shown || !composite_dirty)
+    }
+}
+
 fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
     let mut prepare_failures = 0u32;
+    let mut scene_retry: Option<SceneRetry> = None;
+    // Native layers whose last dma-buf import failed in a way which may pass.
+    let mut failed_imports = std::collections::BTreeSet::<usize>::new();
     // Do not request a CPU redraw for an identical rejected producer frame on
     // every unrelated CA transaction. New native revisions can request again.
     let mut refused_revisions = std::collections::HashMap::<usize, (u64, u64)>::new();
@@ -3717,11 +3741,12 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
         let mut state = entry.state.lock().expect("window swapchain");
         while !state.composite_dirty
             && !state.scene_restore_pending
-            && entry
-                .pending_scene
-                .lock()
-                .expect("AppKit scene pending")
-                .is_none()
+            && (scene_retry.as_ref().is_some_and(|retry| !retry.due(false))
+                || entry
+                    .pending_scene
+                    .lock()
+                    .expect("AppKit scene pending")
+                    .is_none())
             && entry.alive.load(Ordering::Acquire)
             && !entry.gpu.lost.load(Ordering::Acquire)
             && entry.present_failure.load(Ordering::Acquire) == 0
@@ -3740,10 +3765,14 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
             }) {
                 break;
             }
+            let retry_wait = scene_retry
+                .as_ref()
+                .map(|retry| retry.at.saturating_duration_since(Instant::now()))
+                .filter(|wait| !wait.is_zero());
             #[cfg(test)]
             TEST_COMPOSITOR_IDLE_PARKED.store(window, Ordering::Release);
             drop(state);
-            if let Some(wait) = snapshot_wait {
+            if let Some(wait) = snapshot_wait.into_iter().chain(retry_wait).min() {
                 std::thread::park_timeout(wait);
             } else {
                 std::thread::park();
@@ -3832,12 +3861,16 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
             // complete proposal. No partially staged scene was ever exposed.
             continue;
         }
-        if entry
-            .pending_scene
-            .lock()
-            .expect("AppKit scene pending")
-            .is_some()
+        if scene_retry
+            .as_ref()
+            .is_none_or(|retry| retry.due(state.composite_dirty))
+            && entry
+                .pending_scene
+                .lock()
+                .expect("AppKit scene pending")
+                .is_some()
         {
+            scene_retry = None;
             drop(state);
             let _presenting = PresentingGuard {
                 held: Some(entry.presenting.lock().expect("window presentation")),
@@ -3871,6 +3904,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                     })
                     .collect();
                 refused_revisions.retain(|id, _| live.iter().any(|p| p.id == *id));
+                failed_imports.retain(|id| live.iter().any(|p| p.id == *id));
                 let mut state = entry.state.lock().expect("window swapchain");
                 if state.direct.is_some() {
                     // A direct Metal source is not in scene_layers. Materialize
@@ -3983,6 +4017,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                     );
                     match staged {
                         Ok(Some(effective)) => {
+                            failed_imports.remove(&layer.id);
                             let original = published.get(&layer.id).copied();
                             if let Some(image) = state.scene_layers.iter_mut().find(|image| {
                                 image.id == layer.id
@@ -4025,6 +4060,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                                     layer.id, revision, reason
                                 ));
                                 if reason == "native-dmabuf-import-refused" {
+                                    appkit::view::refuse_native_dmabufs(layer.id);
                                     appkit::view::request_native_cpu_fallback(
                                         window as sdl3::Window,
                                         layer.id,
@@ -4053,6 +4089,13 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                                 TEST_NATIVE_RETRYABLE_FAILURES.fetch_add(1, Ordering::Relaxed);
                             }
                             gpu::trace(format!("native AppKit scene staging failed: {reason}"));
+                            // The second failure in a row: this device does
+                            // not take the producer's buffers.
+                            if reason == "native-dmabuf-import-retryable"
+                                && !failed_imports.insert(layer.id)
+                            {
+                                appkit::view::refuse_native_dmabufs(layer.id);
+                            }
                             device_lost = reason.contains("ERROR_DEVICE_LOST")
                                 || entry.gpu.lost.load(Ordering::Acquire);
                             terminal_group_budget = reason.contains(TERMINAL_GROUP_BUDGET);
@@ -4179,9 +4222,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                 return;
             }
             if let Some(delay) = retry_delay {
-                // Park outside the presentation mutex to avoid a busy retry
-                // loop when the GPU is still unavailable.
-                std::thread::park_timeout(delay);
+                scene_retry = Some(SceneRetry::after(delay));
             }
             continue;
         }
@@ -4260,7 +4301,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                 }
                 prepare_failures += 1;
                 if prepare_failures >= 3 {
-                    gpu::trace(format!(
+                    gpu::report_once(format!(
                         "presentation disabled after persistent preparation failures: {error}"
                     ));
                     entry.present_failure.store(2, Ordering::Release);
@@ -4318,7 +4359,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
             CompositorAcquire::Ready(frame) => frame,
             CompositorAcquire::TimedOut => unreachable!(),
             CompositorAcquire::Terminal(error) => {
-                gpu::trace(format!(
+                gpu::report_once(format!(
                     "presentation disabled after terminal WSI acquire error: {error:?}"
                 ));
                 drop(_presenting);
@@ -4344,6 +4385,9 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
         match outcome {
             Ok(None) => {
                 prepare_failures = 0;
+                if let Some(retry) = scene_retry.as_mut() {
+                    retry.shown = true;
+                }
                 #[cfg(test)]
                 {
                     state.wsi_publishes += 1;
@@ -4358,7 +4402,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                 }
             }
             Ok(Some(error)) => {
-                gpu::trace(format!(
+                gpu::report_once(format!(
                     "presentation disabled after terminal queue presentation error: {error:?}"
                 ));
                 drop(state);
@@ -4384,7 +4428,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                 }
                 prepare_failures += 1;
                 if prepare_failures >= 3 {
-                    gpu::trace(format!(
+                    gpu::report_once(format!(
                         "presentation disabled after persistent presentation failures: {error}"
                     ));
                     entry.present_failure.store(2, Ordering::Release);

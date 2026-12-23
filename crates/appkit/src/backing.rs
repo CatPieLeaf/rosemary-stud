@@ -1279,7 +1279,7 @@ pub fn refuse_dmabuf_producer(sdl: sdl3::Window, view: usize, picture: &std::syn
 /// WebKit's next CPU-frame request is restricted to its failed current image.
 /// Other view producers remain eligible for DRM/DMA negotiation.
 pub fn shows_dmabufs_for_view(sdl: sdl3::Window, view: usize) -> bool {
-    if !shows_dmabufs(sdl) {
+    if !shows_dmabufs(sdl) || dmabufs_refused_for_view(view) {
         return false;
     }
     let picture = OVERLAYS
@@ -1296,6 +1296,34 @@ pub fn shows_dmabufs_for_view(sdl: sdl3::Window, view: usize) -> bool {
 
 /// The presenter could not draw a dma-buf overlay on `sdl`'s window; from
 /// now on it is given pixels there.
+/// Views whose dma-bufs the presenter cannot import, until their overlay or
+/// the view itself goes. A refusal per buffer is not enough for a producer
+/// which draws into several: its first picture in pixels would turn them on.
+static REFUSED_DMABUF_VIEWS: Mutex<std::collections::BTreeSet<usize>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// Ask `view`'s producer for pixels from now on.
+pub fn refuse_dmabufs_for_view(view: usize) {
+    REFUSED_DMABUF_VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(view);
+}
+
+pub fn dmabufs_refused_for_view(view: usize) -> bool {
+    REFUSED_DMABUF_VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&view)
+}
+
+fn forget_refused_view(view: usize) {
+    REFUSED_DMABUF_VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&view);
+}
+
 pub fn refuse_dmabufs(sdl: sdl3::Window) {
     let mut windows = GPU_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
     gpu_window_mut(&mut windows, sdl).refused = true;
@@ -2061,6 +2089,7 @@ pub(crate) fn forget(view: Id) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|entry| entry.view & !NATIVE_SOURCE_BIT != key);
+    forget_refused_view(key);
     // An address may be recycled with generation zero. Evict only underlays
     // which actually read this NSView while it was alive; unrelated windows
     // retain their immutable backing images and cached upload identities.
@@ -4793,6 +4822,7 @@ pub fn set_overlay(view: Id, overlay: Overlay) {
 }
 
 pub fn remove_overlay(view: Id) {
+    forget_refused_view(view as usize);
     let removed = {
         let mut overlays = OVERLAYS.lock().unwrap_or_else(|e| e.into_inner());
         let before = overlays.len();
@@ -6937,6 +6967,22 @@ mod tests {
             shows_dmabufs_for_view(window, bad_view),
             "a new producer on the same NSView must be eligible"
         );
+        refuse_dmabufs_for_view(bad_view);
+        OVERLAYS
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|(id, _)| *id == bad_view)
+            .unwrap()
+            .1
+            .picture = Picture::Pixels(vec![0; 16]);
+        assert!(
+            !shows_dmabufs_for_view(window, bad_view),
+            "a picture in pixels must not turn a refused view's dma-bufs back on"
+        );
+        assert!(shows_dmabufs_for_view(window, good_view));
+        forget_refused_view(bad_view);
+        assert!(shows_dmabufs_for_view(window, bad_view));
         OVERLAYS
             .lock()
             .unwrap()

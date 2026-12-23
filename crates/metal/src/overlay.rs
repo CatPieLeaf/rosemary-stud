@@ -194,6 +194,10 @@ pub(crate) fn memory_imports_for_test() -> usize {
 #[cfg(test)]
 static INJECT_IMPORT_FAILURE_ONCE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Every import fails as retryable while this is set.
+#[cfg(test)]
+pub(crate) static INJECT_IMPORT_FAILURE_ALWAYS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
 static INJECT_UNSUPPORTED_IMPORT_ONCE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -214,7 +218,9 @@ fn import(
     #[cfg(test)]
     TEST_IMPORT_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
-    if INJECT_IMPORT_FAILURE_ONCE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+    if INJECT_IMPORT_FAILURE_ONCE.swap(false, std::sync::atomic::Ordering::AcqRel)
+        || INJECT_IMPORT_FAILURE_ALWAYS.load(std::sync::atomic::Ordering::Acquire)
+    {
         return Err((
             ImportFailureKind::Retryable,
             "injected temporary DMA allocation failure".into(),
@@ -936,7 +942,7 @@ pub(crate) fn blend_with_store_init_owned<R: Send + 'static>(
         match import(gpu, &overlay.picture) {
             Ok((image, view)) => placed.push((overlay, image, view)),
             Err((kind, reason)) => {
-                gpu::trace_once(format!(
+                gpu::report_once(format!(
                     "a dma-buf overlay was not imported ({kind:?}): {reason}"
                 ));
                 refused.push(ImportRefusal {

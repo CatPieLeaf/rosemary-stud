@@ -3169,6 +3169,7 @@ pub(crate) fn present_store_synchronous(
                             overlay.view,
                             &overlay.picture,
                         );
+                        appkit::backing::refuse_dmabufs_for_view(overlay.view);
                     }
                 }
                 return store_failure_outcome(window);

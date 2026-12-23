@@ -264,6 +264,11 @@ pub fn request_native_cpu_fallback(window: sdl3::Window, scene_layer: usize) {
     invalidate_metal_scene_for_window(window);
 }
 
+/// Ask the view shown as `scene_layer` for pixels instead of dma-bufs.
+pub fn refuse_native_dmabufs(scene_layer: usize) {
+    crate::backing::refuse_dmabufs_for_view(native_tile_owner(scene_layer));
+}
+
 fn find_scene_native_view(root: Id, owner: usize, depth: usize) -> Option<Id> {
     if root.is_null() || depth >= 64 || !is_view(root) {
         return None;
