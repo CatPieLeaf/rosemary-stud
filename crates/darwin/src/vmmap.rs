@@ -282,7 +282,13 @@ pub fn advice(advice: i32) -> Advice {
             darwin::MADV_DONTNEED => libc::MADV_DONTNEED,
             // Same meaning, different number: keep the mapping, let the kernel
             // reclaim the pages, and do not promise their contents afterwards.
-            darwin::MADV_FREE | darwin::MADV_FREE_REUSABLE => libc::MADV_FREE,
+            darwin::MADV_FREE => libc::MADV_FREE,
+            // Darwin takes reusable pages off the footprint at once. Linux's
+            // `MADV_FREE` leaves them in RSS until memory runs short.
+            #[cfg(target_os = "linux")]
+            darwin::MADV_FREE_REUSABLE => libc::MADV_DONTNEED,
+            #[cfg(not(target_os = "linux"))]
+            darwin::MADV_FREE_REUSABLE => libc::MADV_FREE,
             // FreeBSD has no `MADV_PAGEOUT`. Its `MADV_DONTNEED` is the BSD
             // one - a hint that the range is not wanted soon, which keeps the
             // contents - so it asks for the same thing Darwin's does.
@@ -668,12 +674,12 @@ mod tests {
     /// The two halves of Darwin's page-reuse protocol: the one that means
     /// something here, and the one that does not and must still succeed.
     #[test]
-    #[cfg(not(target_os = "macos"))]
-    fn the_reuse_family_maps_onto_madv_free_or_onto_nothing() {
+    #[cfg(target_os = "linux")]
+    fn the_reuse_family_maps_onto_dropped_pages_or_onto_nothing() {
         assert_eq!(advice(darwin::MADV_FREE), Advice::Host(libc::MADV_FREE));
         assert_eq!(
             advice(darwin::MADV_FREE_REUSABLE),
-            Advice::Host(libc::MADV_FREE)
+            Advice::Host(libc::MADV_DONTNEED)
         );
         assert_eq!(advice(darwin::MADV_FREE_REUSE), Advice::Nothing);
         assert_eq!(advice(darwin::MADV_CAN_REUSE), Advice::Nothing);
