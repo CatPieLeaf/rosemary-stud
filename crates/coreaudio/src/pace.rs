@@ -34,6 +34,34 @@ pub(crate) fn another(available: usize, slice: usize, burst: usize, sent: usize)
     available >= slice && (sent == 0 || available >= slice + burst)
 }
 
+/// How much SDL records at once, in bytes: the largest quantum lately. One that
+/// a stall made larger is forgotten once as much again has come in smaller
+/// ones, or the delay it allows would last until the device is reopened.
+#[derive(Default)]
+pub(crate) struct Burst {
+    size: usize,
+    /// What has come since a quantum of `size`, and the largest one in it.
+    since: usize,
+    next: usize,
+}
+
+impl Burst {
+    pub(crate) fn note(&mut self, recorded: usize) {
+        self.since += recorded;
+        self.next = self.next.max(recorded);
+        if recorded >= self.size || self.since > self.size {
+            *self = Self {
+                size: self.next.max(recorded),
+                ..Self::default()
+            };
+        }
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.size
+    }
+}
+
 /// The length of `frames` at `rate` frames a second.
 pub(crate) fn period(frames: usize, rate: f64) -> Duration {
     Duration::from_secs_f64(frames as f64 / rate)
@@ -42,6 +70,20 @@ pub(crate) fn period(frames: usize, rate: f64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_large_burst_is_forgotten() {
+        let mut burst = Burst::default();
+        burst.note(480);
+        assert_eq!(burst.size(), 480);
+        burst.note(48_000);
+        for _ in 0..100 {
+            burst.note(480);
+            assert_eq!(burst.size(), 48_000);
+        }
+        burst.note(480);
+        assert_eq!(burst.size(), 480);
+    }
 
     #[test]
     fn sends_one_slice_a_period_and_drains_only_past_a_quantum() {

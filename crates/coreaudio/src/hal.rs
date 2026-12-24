@@ -250,9 +250,9 @@ struct Proc {
     stream: sdl3::AudioStream,
     /// Frames handed to it so far, which is the `mSampleTime` it integrates.
     rendered: u64,
-    /// The most SDL has recorded at once, and which start of `stream` the
+    /// How much SDL records at once, and which start of `stream` the
     /// pacing thread delivers for.
-    burst: usize,
+    burst: crate::pace::Burst,
     epoch: u64,
 }
 
@@ -1076,7 +1076,7 @@ pub unsafe extern "C" fn AudioDeviceCreateIOProcID(
         client_data,
         stream: std::ptr::null_mut(),
         rendered: 0,
-        burst: 0,
+        burst: Default::default(),
         epoch: 0,
     }));
     let handle = Arc::as_ptr(&registration) as *mut c_void;
@@ -1146,7 +1146,7 @@ pub unsafe extern "C" fn AudioDeviceStart(object: ObjectId, id: *mut c_void) -> 
         return UNSUPPORTED;
     };
     started.stream = stream;
-    started.burst = 0;
+    started.burst = Default::default();
     started.epoch += 1;
     if device.id == INPUT_DEVICE {
         let (epoch, id) = (started.epoch, id as usize);
@@ -1327,7 +1327,7 @@ unsafe extern "C" fn capture(
         Err(std::sync::TryLockError::WouldBlock) => return,
     };
     if registration.stream == stream {
-        registration.burst = registration.burst.max(additional.max(0) as usize);
+        registration.burst.note(additional.max(0) as usize);
     }
 }
 
@@ -1350,7 +1350,7 @@ fn deliver(id: usize, epoch: u64) -> bool {
     while crate::pace::another(
         unsafe { sdl3::audio::available(stream) },
         captured.len(),
-        registration.burst,
+        registration.burst.size(),
         sent,
     ) {
         // SAFETY: as above.

@@ -42,7 +42,7 @@ pub(crate) fn open(unit: &mut Unit, handle: *mut c_void) -> i32 {
         Some(stream) => {
             unit.capture = stream;
             unit.recorded = 0;
-            unit.capture_burst = 0;
+            unit.capture_burst = Default::default();
             unit.capture_epoch += 1;
             let (epoch, handle) = (unit.capture_epoch, handle as usize);
             let period = crate::pace::period(slice_frames() as usize, spec.freq as f64);
@@ -96,7 +96,7 @@ unsafe extern "C" fn record(
         Err(std::sync::TryLockError::WouldBlock) => return,
     };
     if unit.capture == stream {
-        unit.capture_burst = unit.capture_burst.max(additional.max(0) as usize);
+        unit.capture_burst.note(additional.max(0) as usize);
     }
 }
 
@@ -123,7 +123,9 @@ fn deliver(handle: usize, epoch: u64) -> bool {
             let bytes = frames * frame_bytes;
             // SAFETY: the unit's own open stream, which its lock keeps open.
             let available = unsafe { sdl3::audio::available(stream) };
-            if bytes == 0 || !crate::pace::another(available, bytes, unit.capture_burst, sent) {
+            if bytes == 0
+                || !crate::pace::another(available, bytes, unit.capture_burst.size(), sent)
+            {
                 return true;
             }
             let mut captured = std::mem::take(&mut unit.captured);
