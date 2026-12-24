@@ -40,6 +40,7 @@ impl Encoder {
             capture_targets: Vec::new(),
             capture_pass: None,
             visibility: None,
+            visibility_run: None,
             render_variant: None,
             variant_stale: true,
             render_dynamic: None,
@@ -80,6 +81,7 @@ impl Encoder {
             // encoder's recording is a secondary command buffer, closed here so
             // the parallel encoder only has to execute it.
             if encoder.in_render_pass {
+                encoder.finish_visibility();
                 encoder.in_render_pass = false;
                 close_secondary(encoder.command());
             }
@@ -87,10 +89,10 @@ impl Encoder {
         }
         let mut recorded = true;
         if encoder.in_render_pass {
+            encoder.finish_visibility();
+        }
+        if encoder.in_render_pass {
             let command = encoder.command();
-            command
-                .occlusion
-                .end(&command.gpu.device, command.command_buffer);
             if encoder.lazy.is_some() {
                 recorded = encoder.end_lazy_pass();
             } else {
@@ -398,8 +400,10 @@ impl Encoder {
         } else {
             0
         };
-        if kind == Kind::Texture {
-            self.note_read(id);
+        match kind {
+            Kind::Texture => self.note_read(id),
+            Kind::Buffer => self.note_buffer_read(id),
+            _ => {}
         }
         Some((id, offset))
     }
@@ -1071,6 +1075,7 @@ impl Encoder {
         if !self.ensure_pass() {
             return None;
         }
+        self.begin_visibility();
         gpu::milestone("draw");
         stats::count(Counter::Draws);
         Some((device, vk_command))

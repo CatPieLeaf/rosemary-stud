@@ -294,6 +294,7 @@ impl Encoder {
                 object: buffer,
             }
         };
+        self.note_buffer_read(buffer);
     }
 
     pub(super) fn set_buffer_offset(&mut self, stage: usize, index: usize, offset: u64) {

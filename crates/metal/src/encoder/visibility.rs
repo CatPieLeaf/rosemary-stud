@@ -43,6 +43,9 @@ impl VisibilityTarget {
     }
 }
 
+/// A run of draws to count: the offset its count belongs to, and how.
+pub(super) type Run = (u64, vk::QueryControlFlags);
+
 /// One occlusion query and the offset its count belongs to.
 #[derive(Clone, Copy)]
 pub(super) struct Segment {
@@ -58,7 +61,7 @@ pub(super) struct Occlusion {
     spent: Vec<vk::QueryPool>,
     /// The pool queries are being taken from, and the next free one in it.
     current: Option<(vk::QueryPool, u32)>,
-    active: Option<Segment>,
+    active: Option<(Segment, vk::QueryControlFlags)>,
     /// The queries of the pass being recorded which have ended.
     segments: Vec<Segment>,
 }
@@ -86,22 +89,27 @@ impl Occlusion {
             gpu.device
                 .cmd_begin_query(command_buffer, pool, query, flags)
         };
-        self.active = Some(Segment {
+        let segment = Segment {
             offset,
             pool,
             query,
-        });
+        };
+        self.active = Some((segment, flags));
         Ok(())
     }
 
-    /// End the active query, if there is one. It must be ended in the
-    /// command buffer and the pass it began in.
-    pub(super) fn end(&mut self, device: &ash::Device, command_buffer: vk::CommandBuffer) {
-        if let Some(segment) = self.active.take() {
-            // SAFETY: the query began in this command buffer, in this pass.
-            unsafe { device.cmd_end_query(command_buffer, segment.pool, segment.query) };
-            self.segments.push(segment);
-        }
+    /// End the active query, if there is one, and answer the run it counted.
+    /// It must be ended in the command buffer and the pass it began in.
+    pub(super) fn end(
+        &mut self,
+        device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+    ) -> Option<Run> {
+        let (segment, flags) = self.active.take()?;
+        // SAFETY: the query began in this command buffer, in this pass.
+        unsafe { device.cmd_end_query(command_buffer, segment.pool, segment.query) };
+        self.segments.push(segment);
+        Some((segment.offset, flags))
     }
 
     /// Take over a parallel sub-encoder's pools and the queries it recorded.
@@ -133,9 +141,8 @@ fn set_mode(encoder: &mut Encoder, mode: u64, offset: u64) {
     if encoder.kind != Kind::Render || !encoder.in_render_pass {
         return;
     }
-    let command = encoder.command();
-    let gpu = command.gpu;
-    command.occlusion.end(&gpu.device, command.command_buffer);
+    encoder.finish_visibility();
+    let gpu = encoder.command().gpu;
     let flags = match mode {
         MTL_VISIBILITY_RESULT_MODE_DISABLED => return,
         MTL_VISIBILITY_RESULT_MODE_BOOLEAN => vk::QueryControlFlags::empty(),
@@ -164,11 +171,35 @@ fn set_mode(encoder: &mut Encoder, mode: u64, offset: u64) {
             "setVisibilityResultMode: offset {offset} is not a result in a {length}-byte buffer"
         ));
     }
-    if let Err(reason) = command
-        .occlusion
-        .begin(gpu, command.command_buffer, offset, flags)
-    {
-        gpu::trace_once(format!("visibility results are not counted: {reason}"));
+    encoder.visibility_run = Some((offset, flags));
+}
+
+impl Encoder {
+    /// Begin counting the run set since the last draw. Called in the pass,
+    /// which begins only at its first draw.
+    pub(super) fn begin_visibility(&mut self) {
+        let Some((offset, flags)) = self.visibility_run.take() else {
+            return;
+        };
+        let command = self.command();
+        if let Err(reason) =
+            command
+                .occlusion
+                .begin(command.gpu, command.command_buffer, offset, flags)
+        {
+            gpu::trace_once(format!("visibility results are not counted: {reason}"));
+        }
+    }
+
+    /// End the run being counted. One which drew nothing still counts zero.
+    pub(super) fn finish_visibility(&mut self) {
+        if self.visibility_run.is_some() && self.ensure_pass() {
+            self.begin_visibility();
+        }
+        let command = self.command();
+        command
+            .occlusion
+            .end(&command.gpu.device, command.command_buffer);
     }
 }
 
@@ -199,8 +230,9 @@ pub(super) fn resolve(encoder: &Encoder) {
     if segments.is_empty() {
         return;
     }
-    if let Err(reason) = record_resolve(command, target, segments) {
-        gpu::trace(format!("visibility results are not written: {reason}"));
+    match record_resolve(command, target, segments) {
+        Ok(()) => command.hazards.note_results(target.buffer),
+        Err(reason) => gpu::trace(format!("visibility results are not written: {reason}")),
     }
 }
 
@@ -298,12 +330,14 @@ fn record_resolve(
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             );
         }
+        // The query results, and whatever earlier work did to the guest's
+        // buffer: the pass may have been left to overlap with that work.
         let copied = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ);
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
         device.cmd_pipeline_barrier(
             command_buffer,
-            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::ALL_COMMANDS,
             vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::DependencyFlags::empty(),
             &[copied],

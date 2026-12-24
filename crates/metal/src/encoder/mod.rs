@@ -353,6 +353,8 @@ pub(crate) struct Encoder {
     capture_pass: Option<u64>,
     /// Where the pass being recorded writes its visibility results.
     visibility: Option<VisibilityTarget>,
+    /// The visibility run set, until a draw begins its query.
+    visibility_run: Option<visibility::Run>,
     /// The pipeline variant the last draw or dispatch used, with the state
     /// which chose it, so a run of draws with one state asks no cache.
     render_variant: Option<(Id, RenderVariantKey, vk::Pipeline, RenderDynamicState)>,
@@ -371,8 +373,8 @@ pub(crate) struct Encoder {
     /// What a blit encoder's copies touched since they were last ordered.
     copy_accesses: CopyAccesses,
     /// Whether this encoder may write anything but its attachments or
-    /// tracked images: a resource a shader writes, a resolve copy, query
-    /// results, an attachment whose memory another resource can share, a
+    /// tracked images: a resource a shader writes, a resolve copy, an
+    /// attachment whose memory another resource can share, a
     /// copy to a buffer. It then waits for all the work before it and ends
     /// with a barrier over all memory.
     writes_elsewhere: bool,

@@ -14,7 +14,10 @@
 //! at its first draw. A texture an earlier pass wrote which is bound after
 //! drawing began ends the Vulkan pass, waits, and continues it.
 //!
-//! Only images are tracked. A pass or blit which writes anything else waits
+//! The counts a pass writes to its `visibilityResultBuffer` are remembered by
+//! that buffer, and wait for a later use of it the same way.
+//!
+//! Nothing else is tracked. A pass or blit which writes anything else waits
 //! for all the work before it and ends with a full barrier, and so does every
 //! compute encoder, as do resources an argument buffer reaches
 //! (`-useResource:`) and fence waits, which name no image.
@@ -43,11 +46,14 @@ pub(super) struct Hazards {
     written: Vec<Written>,
     /// Images that work read, which later work may write.
     read: Vec<vk::Image>,
+    /// Buffers visibility results were written to. The command buffer retains
+    /// them, so an address names one buffer for as long as it is here.
+    results: Vec<Id>,
 }
 
 impl Hazards {
     fn is_empty(&self) -> bool {
-        self.written.is_empty() && self.read.is_empty()
+        self.written.is_empty() && self.read.is_empty() && self.results.is_empty()
     }
 
     fn wrote(&self, image: vk::Image) -> bool {
@@ -90,6 +96,12 @@ impl Hazards {
         }
     }
 
+    pub(super) fn note_results(&mut self, buffer: Id) {
+        if !self.results.contains(&buffer) {
+            self.results.push(buffer);
+        }
+    }
+
     /// Add what `other` touched.
     fn merge(&mut self, other: &Hazards) {
         for written in &other.written {
@@ -103,6 +115,7 @@ impl Hazards {
     pub(super) fn clear(&mut self) {
         self.written.clear();
         self.read.clear();
+        self.results.clear();
     }
 }
 
@@ -384,6 +397,13 @@ impl CommandBuffer {
             &self.hazards.written,
             vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
         );
+        let results = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        let results = match self.hazards.results.is_empty() {
+            true => &[][..],
+            false => std::slice::from_ref(&results),
+        };
         // SAFETY: recording into this command buffer, outside a render pass;
         // every image lives in GENERAL.
         unsafe {
@@ -392,7 +412,7 @@ impl CommandBuffer {
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::DependencyFlags::empty(),
-                &[],
+                results,
                 &[],
                 &barriers,
             )
@@ -435,16 +455,31 @@ impl Encoder {
         if self.lazy.is_none() {
             return;
         }
+        let hazards = &self.command().hazards;
         let Some(image) = tracked_image(texture) else {
+            // Its memory may be a buffer's.
+            let results = !hazards.results.is_empty();
+            let lazy = self.lazy.as_mut().expect("a lazy pass");
+            lazy.read_hazard |= results;
             return;
         };
-        let wrote = self.command().hazards.wrote(image);
+        let wrote = hazards.wrote(image);
         let lazy = self.lazy.as_mut().expect("a lazy pass");
         lazy.read_hazard |= wrote;
         // Every image can be a blit's destination.
         if !lazy.reads.contains(&image) {
             lazy.reads.push(image);
         }
+    }
+
+    /// Note that the render pass being recorded may read `buffer`.
+    pub(super) fn note_buffer_read(&mut self, buffer: Id) {
+        let Some(lazy) = &mut self.lazy else {
+            return;
+        };
+        // SAFETY: whoever runs an encoder has its command buffer's recorder half.
+        let command = unsafe { CommandBuffer::of(self.command_buffer) };
+        lazy.read_hazard |= command.hazards.results.contains(&buffer);
     }
 
     /// Whether the pass must wait for every pass before it: it reads what
@@ -470,6 +505,14 @@ impl Encoder {
             if !must_flush {
                 return true;
             }
+            // A query must end in the pass it began in; the rest of its draws
+            // are counted by another, which the results add up.
+            if let Some(run) = command
+                .occlusion
+                .end(&command.gpu.device, command.command_buffer)
+            {
+                self.visibility_run = Some(run);
+            }
             end_pass(command.gpu, command.command_buffer);
             // What the pass drew so far is what its continuation loads.
             for &(image, aspect) in &self.attachments {
@@ -494,6 +537,8 @@ impl Encoder {
                     ));
                     self.lazy = None;
                     self.in_render_pass = false;
+                    self.visibility_run = None;
+                    visibility::resolve(self);
                     return false;
                 }
             }
@@ -576,13 +621,15 @@ impl Encoder {
         let source = from.tracked();
         let destination = to.tracked();
         // Earlier work writes only tracked images, which no buffer or placed
-        // texture shares memory with, so only a tracked source can conflict.
-        let conflicts = source.is_some_and(|(image, _)| hazards.wrote(image))
-            || match destination {
-                Some((image, _)) => hazards.wrote(image) || hazards.read.contains(&image),
-                // Earlier work may have read memory no tracked image names.
-                None => true,
-            };
+        // texture shares memory with, and visibility results, which one may.
+        let conflicts = match source {
+            Some((image, _)) => hazards.wrote(image),
+            None => !hazards.results.is_empty(),
+        } || match destination {
+            Some((image, _)) => hazards.wrote(image) || hazards.read.contains(&image),
+            // Earlier work may have read memory no tracked image names.
+            None => true,
+        };
         // A full barrier orders this encoder's earlier copies too.
         if conflicts && self.command().flush_hazards() {
             self.copy_accesses.clear();

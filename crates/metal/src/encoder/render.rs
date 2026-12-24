@@ -151,6 +151,7 @@ pub(super) unsafe extern "C" fn draw_primitives_indirect(
     encoder.call(move |encoder| {
         // FIXME (ACCURACY): the base instance is in device memory, so the
         // check a stepped vertex layout needs on it is made against zero.
+        encoder.note_buffer_read(indirect);
         let Some((device, command)) = encoder.prepare_draw(primitive, 0) else {
             return;
         };
@@ -185,6 +186,8 @@ pub(super) unsafe extern "C" fn draw_indexed_primitives_indirect(
     encoder.keep(indirect);
     encoder.call(move |encoder| {
         // FIXME (ACCURACY): as for `-drawPrimitives:indirectBuffer:`.
+        encoder.note_buffer_read(index_buffer);
+        encoder.note_buffer_read(indirect);
         let Some((device, command)) = encoder.prepare_draw(primitive, 0) else {
             return;
         };
@@ -217,6 +220,7 @@ impl Encoder {
     }
 
     pub(super) fn draw_indexed(&mut self, draw: DrawIndexed) {
+        self.note_buffer_read(draw.buffer);
         let Some((device, command)) =
             self.prepare_draw(u64::from(draw.primitive), u64::from(draw.base_instance))
         else {
