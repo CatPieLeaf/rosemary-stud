@@ -671,7 +671,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             repeat,
         } => {
             use crate::keymap::ChordStep;
-            let step = crate::keymap::edit_chord_step(scancode, modifiers, down);
+            let step = crate::keymap::edit_chord_step(scancode, key, modifiers, down);
             if step == ChordStep::Leave {
                 leave_edit_chord(modifiers);
             }
@@ -1109,6 +1109,7 @@ pub(crate) fn key_withheld(event: &sdl3::video::Event) {
     use crate::keymap::ChordStep;
     let sdl3::video::Event::Key {
         scancode,
+        key,
         modifiers,
         down,
         ..
@@ -1120,7 +1121,7 @@ pub(crate) fn key_withheld(event: &sdl3::video::Event) {
         eprintln!("rosemary: input: {:.1}ms withheld key scancode {scancode} down {down}", trace_ms());
     }
     if matches!(
-        crate::keymap::edit_chord_step(scancode, modifiers, down),
+        crate::keymap::edit_chord_step(scancode, key, modifiers, down),
         ChordStep::Leave | ChordStep::EndAfter
     ) {
         leave_edit_chord(modifiers);

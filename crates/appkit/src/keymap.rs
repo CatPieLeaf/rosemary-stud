@@ -495,12 +495,31 @@ fn chord_step(keys: u64, chord: u16, scancode: u32, sdl_modifiers: u16, down: bo
     }
 }
 
+/// Where a US keyboard has the letter a key types, which is how the edit keys are
+/// kept: a French keyboard types Q in the place of A, and Control with it is not
+/// select all but, as Command, quit. A key typing no Latin letter goes by its place.
+fn chord_place(scancode: u32, key: u32) -> u32 {
+    match char::from_u32(key) {
+        Some(c @ 'a'..='z') => scancode::A + (c as u32 - 'a' as u32),
+        Some(c) if c.is_ascii_graphic() && (scancode::A..=scancode::Z).contains(&scancode) => {
+            scancode::UNKNOWN
+        }
+        _ => scancode,
+    }
+}
+
 /// [`chord_step`] for this key event, or [`ChordStep::Keep`] when
 /// `ROSEMARY_COMMAND_KEY` names no Control chords.
-pub fn edit_chord_step(scancode: u32, sdl_modifiers: u16, down: bool) -> ChordStep {
+pub fn edit_chord_step(scancode: u32, key: u32, sdl_modifiers: u16, down: bool) -> ChordStep {
     match command_key().control_keys {
         0 => ChordStep::Keep,
-        keys => chord_step(keys, edit_chord(), scancode, sdl_modifiers, down),
+        keys => chord_step(
+            keys,
+            edit_chord(),
+            chord_place(scancode, key),
+            sdl_modifiers,
+            down,
+        ),
     }
 }
 
@@ -847,6 +866,25 @@ mod tests {
             chord_step(edit(), 0, scancode::V, ctrl | keymod::LGUI, true),
             ChordStep::Keep
         );
+    }
+
+    /// A French keyboard has Q where A is on a US one, W where Z is, and A and Z
+    /// where Q and W are. Control with its Q was Command-Q, which quits.
+    #[test]
+    fn the_edit_keys_are_the_letters_a_layout_types() {
+        let step = |scancode, key: char| {
+            let place = chord_place(scancode, key as u32);
+            chord_step(edit(), 0, place, keymod::LCTRL, true)
+        };
+        assert_eq!(step(scancode::A, 'a'), ChordStep::Begin);
+        assert_eq!(step(scancode::A, 'q'), ChordStep::Keep);
+        assert_eq!(step(scancode::Z, 'w'), ChordStep::Keep);
+        assert_eq!(step(scancode::Q, 'a'), ChordStep::Begin);
+        assert_eq!(step(scancode::W, 'z'), ChordStep::Begin);
+        assert_eq!(step(scancode::Z, ';'), ChordStep::Keep);
+        assert_eq!(step(scancode::C, 'с'), ChordStep::Begin, "a Cyrillic es");
+        let control = (1 << 30) | scancode::LCTRL;
+        assert_eq!(chord_place(scancode::LCTRL, control), scancode::LCTRL);
     }
 
     #[test]
