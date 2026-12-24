@@ -110,6 +110,7 @@ unsafe fn progname(argv0: *const std::ffi::c_char) -> *const std::ffi::c_char {
 /// Run initializers and then the entry point, returning `main`'s status.
 pub fn run(exec: &dyn Execution) -> Result<i32, VmError> {
     tighten_timer_slack();
+    reserve_descriptor_table();
     // Before anything the program can fault in, which is everything below. The
     // image map goes with it.
     crate::fault::install();
@@ -181,9 +182,64 @@ fn tighten_timer_slack() {
     }
 }
 
+/// Grow the descriptor table to what a Darwin program may open, before there
+/// are threads: Linux doubles it as descriptors are opened, and with threads
+/// running the open that does it waits for every CPU, several milliseconds.
+fn reserve_descriptor_table() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        /// `OPEN_MAX` of Darwin's `<sys/syslimits.h>`.
+        const DARWIN_OPEN_MAX: libc::rlim_t = 10240;
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a live out pointer.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+            return;
+        }
+        let last = limit.rlim_cur.min(DARWIN_OPEN_MAX).saturating_sub(1) as libc::c_int;
+        let Ok(source) = std::fs::File::open("/dev/null") else {
+            return;
+        };
+        // SAFETY: a live descriptor; the copy takes a free number and is
+        // closed at once, which leaves the table grown.
+        unsafe {
+            let top = libc::fcntl(source.as_raw_fd(), libc::F_DUPFD_CLOEXEC, last);
+            if top >= 0 {
+                libc::close(top);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use machish::report::ImageReport;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_descriptor_table_holds_what_the_limit_allows() {
+        super::reserve_descriptor_table();
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a live out pointer.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) },
+            0
+        );
+        let status = std::fs::read_to_string("/proc/self/status").expect("status");
+        let size: u64 = status
+            .lines()
+            .find_map(|line| line.strip_prefix("FDSize:"))
+            .and_then(|size| size.trim().parse().ok())
+            .expect("FDSize");
+        assert!(size >= limit.rlim_cur.min(10240), "{size}");
+    }
 
     fn image(name: &str, dependencies: &[&str]) -> ImageReport {
         ImageReport {
