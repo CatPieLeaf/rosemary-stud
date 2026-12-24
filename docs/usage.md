@@ -51,6 +51,18 @@ summary. `--no-progress` turns it off; it is never drawn when standard error is
 not a terminal, under `--detach`, or with `TERM=dumb`, and `NO_COLOR` drops
 its colours.
 
+## Preparing shaders
+
+Metal shader libraries are translated when a program first uses them, and kept in a
+cache. To translate everything a program ships before its first launch:
+
+```sh
+rosemary shaders /some/app.app
+```
+
+Run it with the environment the program will get, since the result depends on the
+graphics card and on Rosemary's graphics settings.
+
 ## Entering a shell
 
 Rosemary ships a full MiniDarwin base system, including basic utilities like `bash` and `zsh`.

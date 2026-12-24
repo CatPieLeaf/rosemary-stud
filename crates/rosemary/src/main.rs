@@ -404,6 +404,11 @@ enum Command {
     },
     /// Compile a program's x86-64 code into the on-disk code cache without running it
     Aot(AotOptions),
+    /// Translate an application's Metal shader libraries into the shader cache without running it
+    Shaders {
+        /// .app bundle, directory, .metallib or shader pack
+        path: std::path::PathBuf,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -446,6 +451,16 @@ fn main() -> ExitCode {
         Some(Command::Server { args }) => server_cli::command(args.into_iter()),
         Some(Command::Desktop { args }) => desktop_cli::command(args.into_iter()),
         Some(Command::Aot(options)) => aot(options),
+        Some(Command::Shaders { path }) => match metal::bundle_shaders::translate(&path) {
+            Ok((translated, refused)) => {
+                println!("rosemary: {translated} shader modules ready, {refused} refused");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("rosemary: shaders: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some(Command::Run {
             options,
             mut program,
