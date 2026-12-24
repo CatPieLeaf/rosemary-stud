@@ -305,7 +305,12 @@ unsafe extern "C" fn scroll_wheel(receiver: Id, _sel: Sel, event: Id) {
     let (dx, dy) = (delta("scrollingDeltaX"), delta("scrollingDeltaY"));
     let clip = clip_view_of(receiver);
     let mut origin = crate::view::bounds_of(clip).origin;
-    let line = line_scroll(receiver);
+    // SAFETY: `BOOL (id, SEL)`.
+    let precise = unsafe {
+        objc::msg_send!(event, objc::sel::get("hasPreciseScrollingDeltas"); u8)
+    } != 0;
+    // A touchpad's delta is already the distance.
+    let line = if precise { 1.0 } else { line_scroll(receiver) };
     origin.x -= dx * line;
     origin.y += match crate::view::is_flipped(clip) {
         true => -dy * line,

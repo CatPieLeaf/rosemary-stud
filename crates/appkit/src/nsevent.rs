@@ -28,6 +28,10 @@ pub mod kind {
     pub const MAGNIFY: u64 = 30;
 }
 
+/// SDL's Wayland backend divides the distance a touchpad scrolled by ten
+/// (`WAYLAND_WHEEL_AXIS_UNIT`); a Mac reports that distance itself.
+const POINTS_PER_UNIT: CGFloat = 10.0;
+
 /// `NSEventPhase` values carried by a pinch gesture.
 pub mod phase {
     pub const BEGAN: u64 = 1 << 0;
@@ -42,6 +46,8 @@ struct Event {
     modifiers: u64,
     location: NSPoint,
     delta: NSPoint,
+    /// The scroll came from a touchpad, which moves by distance and not by notches.
+    precise: bool,
     magnification: CGFloat,
     phase: u64,
     /// The window the event is in, unretained: an event lives for one dispatch
@@ -107,6 +113,9 @@ reader! {
     click_count -> i64 { |e| e.clicks },
     delta_x -> CGFloat { |e| e.delta.x },
     delta_y -> CGFloat { |e| e.delta.y },
+    scrolling_delta_x -> CGFloat { |e| if e.precise { e.delta.x * POINTS_PER_UNIT } else { e.delta.x } },
+    scrolling_delta_y -> CGFloat { |e| if e.precise { e.delta.y * POINTS_PER_UNIT } else { e.delta.y } },
+    has_precise_scrolling_deltas -> u8 { |e| u8::from(e.precise) },
     magnification -> CGFloat { |e| e.magnification },
     phase -> u64 { |e| e.phase },
     characters -> Id { |e| e.characters },
@@ -238,6 +247,7 @@ pub struct Fields {
     pub modifiers: u64,
     pub location: NSPoint,
     pub delta: NSPoint,
+    pub precise: bool,
     pub magnification: CGFloat,
     pub phase: u64,
     pub window: Id,
@@ -267,6 +277,7 @@ pub fn make(fields: Fields) -> Id {
         (*event).modifiers = fields.modifiers;
         (*event).location = fields.location;
         (*event).delta = fields.delta;
+        (*event).precise = fields.precise;
         (*event).magnification = fields.magnification;
         (*event).phase = fields.phase;
         (*event).window = fields.window;
@@ -346,6 +357,7 @@ pub fn fields_of(event: Id) -> Option<Fields> {
         modifiers: e.modifiers,
         location: e.location,
         delta: e.delta,
+        precise: e.precise,
         magnification: e.magnification,
         phase: e.phase,
         window: e.window,
@@ -705,8 +717,8 @@ pub(crate) fn install() {
         "clickCount" => click_count, c"q16@0:8";
         "deltaX" => delta_x, c"d16@0:8";
         "deltaY" => delta_y, c"d16@0:8";
-        "scrollingDeltaX" => delta_x, c"d16@0:8";
-        "scrollingDeltaY" => delta_y, c"d16@0:8";
+        "scrollingDeltaX" => scrolling_delta_x, c"d16@0:8";
+        "scrollingDeltaY" => scrolling_delta_y, c"d16@0:8";
         "characters" => characters, c"@16@0:8";
         "charactersIgnoringModifiers" => characters, c"@16@0:8";
         "charactersByApplyingModifiers:" => characters_by_applying_modifiers, c"@24@0:8Q16";
@@ -714,7 +726,7 @@ pub(crate) fn install() {
         "isARepeat" => is_a_repeat, c"c16@0:8";
         "phase" => phase, c"Q16@0:8";
         "momentumPhase" => no_phase, c"Q16@0:8";
-        "hasPreciseScrollingDeltas" => no, c"c16@0:8";
+        "hasPreciseScrollingDeltas" => has_precise_scrolling_deltas, c"c16@0:8";
         "isDirectionInvertedFromDevice" => no, c"c16@0:8";
         "pressure" => pressure, c"f16@0:8";
         "windowNumber" => window_number, c"q16@0:8";
@@ -952,6 +964,29 @@ mod tests {
         let string = foundation::string::from_str("not an event");
         // SAFETY: `-type` is `NSUInteger (id, SEL)`.
         assert_eq!(unsafe { super::kind(string, objc::sel::get("type")) }, 0);
+    }
+
+    #[test]
+    fn a_touchpad_scroll_answers_distance_and_a_wheel_its_notches() {
+        crate::bootstrap();
+        for (precise, expected) in [(false, 0.5), (true, 5.0)] {
+            let event = make(Fields {
+                kind: kind::SCROLL_WHEEL,
+                delta: NSPoint { x: 0.0, y: 0.5 },
+                precise,
+                ..Fields::default()
+            });
+            // SAFETY: an event this test made, with the readers' signatures.
+            unsafe {
+                let sel = objc::sel::get("scrollingDeltaY");
+                assert_eq!(super::scrolling_delta_y(event, sel), expected);
+                assert_eq!(super::delta_y(event, sel), 0.5);
+                assert_eq!(
+                    super::has_precise_scrolling_deltas(event, sel),
+                    u8::from(precise)
+                );
+            }
+        }
     }
 
     #[test]

@@ -5,6 +5,18 @@ use sdl3::keycodes::{keymod, scancode};
 use crate::nsevent::{self, Fields, kind};
 use crate::window;
 
+/// A touchpad is scrolling: some of its distances fall on a wheel's steps by
+/// chance, so what one told us holds until the pointer moves.
+static TOUCHPAD_SCROLL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a wheel could have turned by `delta`. SDL says no more about the
+/// device: wheels, high-resolution ones too, step by 1/120 of a notch, and a
+/// touchpad's distance (Wayland's 1/256 points) misses those by 1/64 or more.
+fn wheel_notches(delta: f32) -> bool {
+    let steps = delta * 120.0;
+    (steps - steps.round()).abs() < 1.0 / 128.0
+}
+
 /// Drain SDL's queue once, delivering what this tree can deliver. True if at
 /// least one SDL event was waiting, which is the only sign of life the
 /// window system itself gives between polls - see `application::idle_slice`.
@@ -771,6 +783,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             buttons,
         } => {
             crate::cursor::mouse_moved();
+            TOUCHPAD_SCROLL.store(false, std::sync::atomic::Ordering::Relaxed);
             // A physical X11 pointer that starts outside its 1-pixel barrier
             // can move on one axis until it crosses the region again. The
             // repair affects only cursor position, not the SDL raw deltas.
@@ -947,6 +960,10 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             if !mouse_inside_logical_window(id, at.0, at.1) || !crate::cursor::focused() {
                 return;
             }
+            let off_notch = !wheel_notches(x) || !wheel_notches(y);
+            let precise = TOUCHPAD_SCROLL
+                .fetch_or(off_notch, std::sync::atomic::Ordering::Relaxed)
+                || off_notch;
             send(id, Some(at), |window, location| Fields {
                 kind: kind::SCROLL_WHEEL,
                 modifiers: current_modifiers(),
@@ -955,6 +972,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                     x: x as f64,
                     y: y as f64,
                 },
+                precise,
                 window,
                 ..Fields::default()
             });
@@ -2318,6 +2336,16 @@ mod tests {
 
     /// Closing a dialog from its own key handler drops the view and the window
     /// the key is still being delivered through.
+    #[test]
+    fn a_wheel_steps_by_a_hundred_and_twentieth_and_a_touchpad_does_not() {
+        for notch in [0.0, 1.0, -3.0, 0.125, -0.25, 7.0 / 120.0] {
+            assert!(super::wheel_notches(notch), "{notch}");
+        }
+        for points in [1.0 / 256.0, 0.7, 3.3, -12.8] {
+            assert!(!super::wheel_notches(points / 10.0), "{points}");
+        }
+    }
+
     #[test]
     fn a_view_and_window_dropped_by_their_key_handler_live_until_the_pool_drains() {
         use objc::sel::Sel;
