@@ -99,7 +99,8 @@ pub(crate) fn save_pipeline_caches() {
 }
 
 pub fn adapters() -> Result<&'static [Adapter], &'static str> {
-    match STATE.get_or_init(initialize) {
+    // The answer is kept for the whole session, so a failed start gets a second try.
+    match STATE.get_or_init(|| initialize().or_else(|_| initialize())) {
         Ok(state) => Ok(&state.adapters),
         Err(reason) => Err(reason),
     }
