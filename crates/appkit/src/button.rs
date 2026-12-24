@@ -70,7 +70,7 @@ pub fn forget_delivered() {
 /// SDL sometimes reports a motion with no buttons while one it reported
 /// pressed is still down; AppKit's drag lasts from the press to the release.
 pub fn with_delivered(mask: u32) -> u32 {
-    mask | DELIVERED.load(std::sync::atomic::Ordering::Relaxed)
+    sdl3::input_map::own_buttons(mask) | DELIVERED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The lowest button held in an `SDL_GetMouseState` mask, as SDL numbers them.

@@ -1259,6 +1259,10 @@ static OVER_CHROME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 /// Record whether the pointer is on the chrome, putting the arrow up on the
 /// way in and the program's cursor and hide level back on the way out.
+pub fn over_chrome() -> bool {
+    OVER_CHROME.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub fn set_over_chrome(over: bool) {
     if OVER_CHROME.swap(over, std::sync::atomic::Ordering::AcqRel) == over {
         return;
@@ -1382,7 +1386,7 @@ fn wants_visible() -> bool {
 /// (Unity's, at startup) would otherwise be lost while the count still says
 /// hidden.
 pub fn sync_visibility() {
-    let over_chrome = OVER_CHROME.load(std::sync::atomic::Ordering::Acquire);
+    let over_chrome = over_chrome();
     let forced = FORCED_VISIBLE.load(std::sync::atomic::Ordering::Acquire);
     // A hide is the key window's too: hovering an inactive one shows the pointer.
     sdl3::video::set_cursor_visible(over_chrome || forced || wants_visible() || !focused());

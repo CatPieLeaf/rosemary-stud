@@ -1829,7 +1829,7 @@ fn same_point(a: (f32, f32), b: (f32, f32)) -> bool {
 }
 
 fn button_held() -> bool {
-    sdl3::video::mouse_state().is_some_and(|(_, _, buttons)| buttons != 0)
+    sdl3::video::mouse_state().is_some_and(|(_, _, buttons)| crate::button::with_delivered(buttons) != 0)
 }
 
 /// Note a guest warp to `point`. True when it was taken as a recentring one,
@@ -2591,7 +2591,7 @@ pub fn apply_mouse_association() {
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn CGEventSourceKeyState(_source: i32, key: u16) -> u8 {
     let down = crate::keymap::scancode_of(key)
-        .is_some_and(|code| crate::keymap::held(code, sdl3::video::key_down));
+        .is_some_and(|code| sdl3::input_map::key_held(code, sdl3::video::key_down));
     if crate::event::tracing() {
         // Only changes: a game asks about its keys every frame.
         static LAST: [std::sync::atomic::AtomicBool; 128] =

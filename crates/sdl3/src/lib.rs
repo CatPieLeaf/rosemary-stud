@@ -10,6 +10,7 @@ pub mod desktop;
 mod glx;
 #[cfg(any(test, feature = "test-support"))]
 pub mod isolated;
+pub mod input_map;
 pub mod keycodes;
 pub mod mouse;
 pub mod pointer;
@@ -1312,24 +1313,54 @@ pub unsafe fn gamepad_properties(gamepad: Gamepad) -> GamepadProperties {
     }
 }
 
-/// Read one standard gamepad axis in SDL's `-32768..32767` range.
+/// The current value of a gamepad axis, from -32768 to 32767, with what is mapped applied.
 ///
 /// # Safety
 ///
-/// As [`close_gamepad`].
+/// `gamepad` must be open.
 pub unsafe fn gamepad_axis(gamepad: Gamepad, axis: c_int) -> i16 {
+    if !input_map::has_pad() || !(0..gamepad_axis::COUNT).contains(&axis) {
+        return unsafe { own_axis(gamepad, axis) };
+    }
+    let half = |negative| input_map::pad_value(input_map::pad::half(axis, negative), |code| unsafe { pad_input(gamepad, code) });
+    ((half(false) - half(true)) * f32::from(i16::MAX)) as i16
+}
+
+/// Whether a gamepad button is pressed, with what is mapped applied.
+///
+/// # Safety
+///
+/// `gamepad` must be open.
+pub unsafe fn gamepad_button(gamepad: Gamepad, button: c_int) -> bool {
+    if !input_map::has_pad() || !(0..gamepad_button::COUNT).contains(&button) {
+        return unsafe { own_button(gamepad, button) };
+    }
+    input_map::is_pressed(input_map::pad_value(button as u8, |code| unsafe { pad_input(gamepad, code) }))
+}
+
+/// How far one of a gamepad's own inputs is pressed, 0 to 1, by its [`input_map::pad`] number.
+///
+/// # Safety
+///
+/// `gamepad` must be open.
+pub unsafe fn pad_input(gamepad: Gamepad, code: u8) -> f32 {
+    match code.checked_sub(input_map::pad::AXES) {
+        None => f32::from(u8::from(unsafe { own_button(gamepad, c_int::from(code)) })),
+        Some(half) => {
+            let value = f32::from(unsafe { own_axis(gamepad, c_int::from(half / 2)) }) / f32::from(i16::MAX);
+            (if half % 2 == 0 { value } else { -value }).clamp(0.0, 1.0)
+        }
+    }
+}
+
+unsafe fn own_axis(gamepad: Gamepad, axis: c_int) -> i16 {
     match api().and_then(|a| a.SDL_GetGamepadAxis) {
         Some(get) => unsafe { get(gamepad, axis) },
         None => 0,
     }
 }
 
-/// Read one standard gamepad button.
-///
-/// # Safety
-///
-/// As [`close_gamepad`].
-pub unsafe fn gamepad_button(gamepad: Gamepad, button: c_int) -> bool {
+unsafe fn own_button(gamepad: Gamepad, button: c_int) -> bool {
     match api().and_then(|a| a.SDL_GetGamepadButton) {
         Some(get) => unsafe { get(gamepad, button) },
         None => false,
@@ -1784,6 +1815,47 @@ mod tests {
         init(init::JOYSTICK).expect("the joystick subsystem");
         pump();
         let _ = joysticks();
+    }
+
+    #[test]
+    fn a_mapped_gamepad_input_reads_as_the_other() {
+        // The bottom button as the right one, and the left stick to the right as the right trigger.
+        if !crate::isolated::run_here_with_env(&[(crate::input_map::ENV, "pad0:pad1,pad32:pad42")]) {
+            return;
+        }
+        if !available() || !virtual_joystick::available() {
+            return;
+        }
+        init(init::JOYSTICK | init::GAMEPAD).expect("the gamepad subsystem");
+        let desc = virtual_joystick::Desc {
+            kind: 1,
+            naxes: 6,
+            nbuttons: 15,
+            name: c"rosemary test pad".as_ptr(),
+            ..Default::default()
+        };
+        let id = virtual_joystick::attach(&desc).expect("a virtual gamepad");
+        pump();
+        let joystick = open(id).expect("the joystick opens");
+        let gamepad = open_gamepad(id).expect("the gamepad opens");
+        // SAFETY: both are open.
+        unsafe {
+            virtual_joystick::set_axis(joystick, gamepad_axis::RIGHT_TRIGGER, i16::MIN);
+            assert!(virtual_joystick::set_button(joystick, gamepad_button::SOUTH, true));
+            assert!(virtual_joystick::set_axis(joystick, gamepad_axis::LEFT_X, i16::MAX));
+            pump();
+            assert!(!gamepad_button(gamepad, gamepad_button::SOUTH));
+            assert!(gamepad_button(gamepad, gamepad_button::EAST));
+            assert_eq!(gamepad_axis(gamepad, gamepad_axis::LEFT_X), 0);
+            assert_eq!(gamepad_axis(gamepad, gamepad_axis::RIGHT_TRIGGER), i16::MAX);
+            // The half that isn't mapped.
+            assert!(virtual_joystick::set_axis(joystick, gamepad_axis::LEFT_X, i16::MIN));
+            pump();
+            assert_eq!(gamepad_axis(gamepad, gamepad_axis::LEFT_X), -i16::MAX);
+            assert_eq!(gamepad_axis(gamepad, gamepad_axis::RIGHT_TRIGGER), 0);
+            close_gamepad(gamepad);
+            close(joystick);
+        }
     }
 
     #[test]

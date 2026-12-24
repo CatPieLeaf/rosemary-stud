@@ -800,6 +800,15 @@ unsafe extern "C" fn extended_element(receiver: Id, sel: Sel) -> Id {
     }
 }
 
+/// Whether any controller has this input of its own pressed, by its `sdl3::input_map::pad` number.
+pub fn pad_pressed(code: u8) -> bool {
+    CONTROLLERS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|record| {
+        // SAFETY: a listed controller is alive, and so is its open handle.
+        gamepad(record.object as *mut Controller)
+            .is_some_and(|gamepad| sdl3::input_map::is_pressed(unsafe { sdl3::pad_input(gamepad, code) }))
+    })
+}
+
 fn pressed(value: f32) -> bool {
     value > 0.0
 }

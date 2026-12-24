@@ -1,5 +1,6 @@
 use foundation::geometry::NSPoint;
 use objc::object::Id;
+use sdl3::input_map::{self, Input};
 use sdl3::keycodes::{keymod, scancode};
 
 use crate::nsevent::{self, Fields, kind};
@@ -112,6 +113,7 @@ pub fn pump(app: Id) -> bool {
     let mut delivered = false;
     if window_system_due {
         gamecontroller::pump();
+        press_for_pads();
         debug_resize();
         debug_key();
         crate::script::run();
@@ -440,8 +442,13 @@ pub(crate) fn deliver(event: sdl3::video::Event) {
 /// turn at `event`: queueing it for the dialog again would hand it straight
 /// back, and the loop would never wait for input again.
 pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
+    if let Some((event, typed)) = map_input(event) {
+        deliver_mapped(event, typed);
+    }
+}
+
+fn deliver_mapped(event: sdl3::video::Event, from: Typed) {
     use sdl3::video::Event;
-    let (event, remapped) = map_key(event);
     if tracing() && !matches!(event, Event::MouseMotion { .. }) {
         eprintln!("rosemary: input: {:.1}ms host {event:?}", trace_ms());
     }
@@ -616,6 +623,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             crate::cursor::focus_changed();
             // Control may be let go where this pump never hears of it.
             if !gained {
+                release_mapped(window);
                 leave_edit_chord(0);
                 crate::button::forget_delivered();
                 LOGICAL_MOUSE_CAPTURE.with_borrow_mut(|captures| {
@@ -737,10 +745,13 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             if down && !modifier {
                 let typed = match SCRIPTED_TEXT.with(|scripted| scripted.take()) {
                     Some(scripted) => scripted,
-                    None => sdl3::video::take_next_text()
-                        // The host's text is of the key that was pressed.
-                        .filter(|_| !remapped)
-                        .or_else(|| layout_text(window, &text)),
+                    None => match from {
+                        Typed::Itself => sdl3::video::take_next_text(),
+                        // Taken too, so it is not typed after all.
+                        Typed::AsAnother => sdl3::video::take_next_text().and(None),
+                        Typed::Nowhere => None,
+                    }
+                    .or_else(|| layout_text(window, &text)),
                 };
                 if let Some(typed) = typed {
                     nsevent::attach_text(event, &typed);
@@ -1159,21 +1170,124 @@ pub(crate) fn key_withheld(event: &sdl3::video::Event) {
     }
 }
 
-/// `event` as the key `ROSEMARY_KEY_MAP` makes of it, and whether that is
-/// another one.
-fn map_key(event: sdl3::video::Event) -> (sdl3::video::Event, bool) {
-    use sdl3::video::Event;
-    let Event::Key { window: id, scancode, key, modifiers, down, repeat } = event else {
-        return (event, false);
-    };
+/// Where a key press came from, for the text it types.
+#[derive(Clone, Copy, PartialEq)]
+enum Typed {
+    /// The key itself: SDL's text event follows it.
+    Itself,
+    /// A key acting as another: that text is the wrong one.
+    AsAnother,
+    /// A mouse button or a controller: there is no text event.
+    Nowhere,
+}
+
+/// Whether the window is taking typed text, while which nothing is mapped.
+fn typing(id: u32) -> bool {
     let window = window::key_target(object_for(id));
-    let typing = !window.is_null() && window::host_text_input_active(window);
-    let to = crate::keymap::mapped(scancode, down, typing);
-    let key = match to == scancode {
-        true => key,
-        false => sdl3::video::key_from_scancode(to, 0).unwrap_or(key),
-    };
-    (Event::Key { window: id, scancode: to, key, modifiers, down, repeat }, to != scancode)
+    !window.is_null() && window::host_text_input_active(window)
+}
+
+/// The host's event with what [`input_map`] maps applied, or `None` once it was delivered as
+/// another kind of event.
+fn map_input(event: sdl3::video::Event) -> Option<(sdl3::video::Event, Typed)> {
+    use sdl3::video::Event;
+    if input_map::map().is_empty() {
+        return Some((event, Typed::Itself));
+    }
+    match event {
+        Event::Key { window: id, scancode, key, modifiers, down, repeat } => {
+            match input_map::act(Input::Key(scancode), down, typing(id)) {
+                Input::Key(to) if to == scancode => {
+                    Some((Event::Key { window: id, scancode, key, modifiers, down, repeat }, Typed::Itself))
+                }
+                Input::Key(to) => {
+                    let key = sdl3::video::key_from_scancode(to, 0).unwrap_or(key);
+                    Some((Event::Key { window: id, scancode: to, key, modifiers, down, repeat }, Typed::AsAnother))
+                }
+                to => {
+                    if down {
+                        sdl3::video::take_next_text();
+                    }
+                    if !repeat {
+                        press(id, to, down);
+                    }
+                    None
+                }
+            }
+        }
+        // The titlebar's buttons stay what they are.
+        Event::MouseButton { down: true, .. } if crate::cursor::over_chrome() => Some((event, Typed::Itself)),
+        Event::MouseButton { window: id, button, down, clicks, x, y } => {
+            match input_map::act(Input::Mouse(button), down, typing(id)) {
+                Input::Mouse(button) => {
+                    Some((Event::MouseButton { window: id, button, down, clicks, x, y }, Typed::Itself))
+                }
+                to => {
+                    press(id, to, down);
+                    None
+                }
+            }
+        }
+        event => Some((event, Typed::Itself)),
+    }
+}
+
+/// Deliver a press or release of `input` that no such device made.
+fn press(id: u32, input: Input, down: bool) {
+    use sdl3::video::Event;
+    match input {
+        Input::Key(scancode) => deliver_mapped(
+            Event::Key {
+                window: id,
+                scancode,
+                key: sdl3::video::key_from_scancode(scancode, 0).unwrap_or(0),
+                modifiers: sdl3::video::keyboard_modifiers(),
+                down,
+                repeat: false,
+            },
+            Typed::Nowhere,
+        ),
+        Input::Mouse(_) if down && crate::cursor::over_chrome() => {}
+        Input::Mouse(button) => {
+            let (x, y) = pointer_position();
+            deliver_mapped(Event::MouseButton { window: id, button, down, clicks: 1, x, y }, Typed::Nowhere);
+        }
+        Input::Pad(code) => input_map::press_pad(code, down),
+    }
+}
+
+/// Press and release what the controllers' mapped inputs act as.
+fn press_for_pads() {
+    for (from, to) in input_map::map() {
+        let Input::Pad(code) = *from else { continue };
+        // One controller input as another is the controller's own affair: `sdl3::gamepad_button`.
+        if matches!(to, Input::Pad(_)) {
+            continue;
+        }
+        let down = has_focus() && gamecontroller::pad_pressed(code);
+        if down == input_map::is_held(*from) {
+            continue;
+        }
+        let focused = window::sdl_windows()
+            .into_iter()
+            .find(|window| sdl3::video::window_flags(*window) & sdl3::video::flags::INPUT_FOCUS != 0);
+        let id = focused.map_or(0, sdl3::video::window_id);
+        let acts_as = input_map::act(*from, down, typing(id));
+        if acts_as != *from {
+            press(id, acts_as, down);
+        }
+    }
+}
+
+/// Let go of what mouse buttons and controllers hold: their releases go elsewhere once the
+/// window loses the keyboard. SDL lets go of the keys itself.
+fn release_mapped(id: u32) {
+    for (from, to) in input_map::held_as_others() {
+        if !matches!(from, Input::Key(_)) {
+            input_map::act(from, false, false);
+            press(id, to, false);
+        }
+    }
 }
 
 fn flags_changed(window: Id, key_code: u16, modifiers: u64) {
@@ -3140,5 +3254,35 @@ mod held_key_tests {
         HELD_KEYS.lock().unwrap().clear();
         // A release in a later batch than its press goes straight through.
         assert!(hold_same_batch_release(key(4, false), &mut Vec::new()).is_some());
+    }
+}
+
+#[cfg(test)]
+mod input_map_tests {
+    use super::*;
+    use sdl3::video::Event;
+
+    #[test]
+    fn a_mouse_button_holds_a_key_and_a_key_a_mouse_button() {
+        if !sdl3::isolated::run_here_with_env(&[("SDL_VIDEO_DRIVER", "dummy"), (input_map::ENV, "mouse4:44,8:mouse1")]) {
+            return;
+        }
+        let space = || input_map::key_held(scancode::SPACE, |_| false);
+        let left = || crate::button::with_delivered(0) & sdl3::mouse::mask(sdl3::mouse::LEFT) != 0;
+        let button = |down| Event::MouseButton { window: 1, button: 4, down, clicks: 1, x: 0.0, y: 0.0 };
+        let key = |down| Event::Key { window: 1, scancode: scancode::E, key: 0, modifiers: 0, down, repeat: false };
+        deliver_past_modal(button(true));
+        assert!(space());
+        assert_eq!(input_map::own_buttons(sdl3::mouse::mask(4)), 0);
+        deliver_past_modal(button(false));
+        assert!(!space());
+        deliver_past_modal(key(true));
+        assert!(left() && !input_map::key_held(scancode::E, |code| code == scancode::E));
+        deliver_past_modal(key(false));
+        assert!(!left());
+        // Losing the keyboard lets go of what a mouse button holds.
+        deliver_past_modal(button(true));
+        release_mapped(1);
+        assert!(!space());
     }
 }

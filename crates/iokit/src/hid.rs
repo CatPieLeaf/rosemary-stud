@@ -225,7 +225,10 @@ impl Device {
             None
         };
         let compatibility = gamepad != 0
-            && (physical_vendor == sdl3::usb_vendor::MICROSOFT || raw_descriptor.is_none());
+            && (physical_vendor == sdl3::usb_vendor::MICROSOFT
+                || raw_descriptor.is_none()
+                // Raw reports are the pad's own: nothing mapped would show in them.
+                || sdl3::input_map::has_pad());
         if raw != 0 && (compatibility || raw_descriptor.is_none()) {
             unsafe {
                 sdl3::close_hid(raw as sdl3::HidDevice);
