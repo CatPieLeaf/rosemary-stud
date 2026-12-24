@@ -13,6 +13,8 @@
 // compositor never starts and most of this is unused.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+#[cfg(target_os = "linux")]
+mod allocator;
 mod composite;
 #[cfg(target_os = "linux")]
 mod cursor_names;

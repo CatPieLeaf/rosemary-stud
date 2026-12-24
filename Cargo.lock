@@ -4169,6 +4169,7 @@ name = "webkit"
 version = "0.6.1"
 dependencies = [
  "appkit",
+ "ash",
  "corefoundation",
  "darwin",
  "exports",

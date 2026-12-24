@@ -8,9 +8,8 @@
 
 use std::sync::Arc;
 
-use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
-use smithay::backend::allocator::vulkan::{ImageUsageFlags, VulkanAllocator, VulkanImage};
-use smithay::backend::allocator::{Allocator, Buffer, Fourcc, Modifier};
+use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::allocator::{Buffer, Fourcc, Modifier};
 use smithay::backend::drm::DrmNode;
 use smithay::backend::egl::{EGLContext, EGLDevice, EGLDisplay};
 use smithay::backend::renderer::element::Kind;
@@ -29,10 +28,11 @@ use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder};
 use smithay::wayland::shell::xdg::ToplevelSurface;
 
 use super::Frame;
+use super::allocator::{Allocator, Image};
 
 /// The format windows are composed in: premultiplied B, G, R, A in memory,
 /// which is what `appkit::backing` reads.
-const FORMAT: Fourcc = Fourcc::Argb8888;
+pub(super) const FORMAT: Fourcc = Fourcc::Argb8888;
 
 /// The most buffers one window composes into: one being shown, one waiting
 /// to be, one being drawn, and one to spare while the presenter lets go.
@@ -48,7 +48,7 @@ static SHARED_TARGETS_REFUSED: std::sync::atomic::AtomicBool =
 
 pub struct Gpu {
     renderer: GlesRenderer,
-    allocator: VulkanAllocator,
+    allocator: Allocator,
     node: DrmNode,
     /// The modifiers a composed window's buffer may have: ones GLES renders
     /// to and, when there is a presenter, ones it samples.
@@ -60,8 +60,7 @@ pub struct Gpu {
 /// Whoever holds `shared` may be reading it, so it is drawn into again only
 /// once this pool holds the only reference.
 pub struct Target {
-    dmabuf: Dmabuf,
-    _image: VulkanImage,
+    image: Image,
     shared: Arc<appkit::backing::Dmabuf>,
 }
 
@@ -102,11 +101,8 @@ impl Gpu {
             .map_err(|e| format!("no Vulkan devices: {e:?}"))?
             .find(|physical| physical.render_node().ok().flatten() == Some(node))
             .ok_or_else(|| format!("Vulkan has no device for {node}"))?;
-        let allocator = VulkanAllocator::new(
-            &physical,
-            ImageUsageFlags::COLOR_ATTACHMENT | ImageUsageFlags::SAMPLED,
-        )
-        .map_err(|e| format!("no Vulkan allocator: {e}"))?;
+        let allocator = Allocator::new(&physical)
+            .map_err(|e| format!("no Vulkan allocator: {e}"))?;
         let mut modifiers: Vec<Modifier> = renderer
             .egl_context()
             .dmabuf_render_formats()
@@ -140,16 +136,13 @@ impl Gpu {
     /// Some drivers hand out shared buffers that GLES then cannot import or
     /// draw into, and the web view would never get a frame through them.
     fn probe(&mut self) -> Result<(), String> {
-        let image = self
+        let mut image = self
             .allocator
-            .create_buffer(1, 1, FORMAT, &self.modifiers)
+            .create(1, 1, &self.modifiers)
             .map_err(|e| format!("no shared buffer: {e}"))?;
-        let mut dmabuf = image
-            .export()
-            .map_err(|e| format!("a shared buffer cannot be exported: {e}"))?;
-        self.import(&dmabuf)?;
+        self.import(&image.dmabuf)?;
         self.renderer
-            .bind(&mut dmabuf)
+            .bind(&mut image.dmabuf)
             .map(drop)
             .map_err(|e| format!("GLES cannot draw into a shared buffer: {e}"))
     }
@@ -216,7 +209,7 @@ impl Gpu {
             && let Some(target) = self.target(pool, size)
         {
             let shared = target.shared.clone();
-            let why = match self.renderer.bind(&mut target.dmabuf) {
+            let why = match self.renderer.bind(&mut target.image.dmabuf) {
                 Ok(mut framebuffer) => {
                     let drawn = draw(
                         &mut self.renderer,
@@ -278,25 +271,17 @@ impl Gpu {
         if pool.targets.len() >= BUFFERS {
             return None;
         }
-        let image = match self.allocator.create_buffer(
-            size.w as u32,
-            size.h as u32,
-            FORMAT,
-            &self.modifiers,
-        ) {
+        let image = match self
+            .allocator
+            .create(size.w as u32, size.h as u32, &self.modifiers)
+        {
             Ok(image) => image,
             Err(why) => {
                 eprintln!("rosemary: webkit: compositor: no buffer to compose into: {why}");
                 return None;
             }
         };
-        let dmabuf = match image.export() {
-            Ok(dmabuf) => dmabuf,
-            Err(why) => {
-                eprintln!("rosemary: webkit: compositor: a buffer could not be shared: {why}");
-                return None;
-            }
-        };
+        let dmabuf = &image.dmabuf;
         let planes = dmabuf
             .handles()
             .zip(dmabuf.offsets())
@@ -319,8 +304,7 @@ impl Gpu {
             surface: None,
         });
         pool.targets.push(Target {
-            dmabuf,
-            _image: image,
+            image,
             shared,
         });
         pool.targets.last_mut()
