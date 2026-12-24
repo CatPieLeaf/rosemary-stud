@@ -106,9 +106,18 @@ pub fn pump(app: Id) -> bool {
         trace_views();
         delivered = release_held_keys();
         let mut pressed = Vec::new();
+        let mut typed = false;
         while let Some(event) = sdl3::video::poll() {
             delivered = true;
             if let Some(event) = hold_same_batch_release(event, &mut pressed) {
+                // As between keystrokes; see `application::dispatch_posted_events`.
+                if std::mem::take(&mut typed) {
+                    darwin::dispatch::queue::drain_main();
+                }
+                typed = matches!(
+                    event,
+                    sdl3::video::Event::Text { .. } | sdl3::video::Event::TextEditing { .. }
+                );
                 deliver(event);
             }
         }

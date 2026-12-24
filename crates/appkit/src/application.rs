@@ -1223,14 +1223,20 @@ unsafe fn dispatch_posted_events(receiver: Id) -> bool {
     // Taken as one batch, with the lock released before any is sent: a
     // `-sendEvent:` override that posts another event must not find the queue
     // locked, and what it posts is for the next turn, not this one.
-    let batch = std::mem::take(&mut *posted_events());
+    let mut batch = std::mem::take(&mut *posted_events());
     let dispatched = !batch.is_empty();
-    for event in batch {
+    while let Some(event) = batch.pop_front() {
         let event = event as Id;
+        let typed = crate::nsevent::kind_of(event) == crate::nsevent::kind::KEY_DOWN;
         crate::event::handing_out(event);
         // SAFETY: the caller's obligation.
         unsafe { send_event_through(receiver, event) };
         objc::arc::release(event);
+        // A Mac's loop turns between keystrokes, so what one queued on the main
+        // queue runs before the next types. The loop does it for the last.
+        if typed && !batch.is_empty() {
+            darwin::dispatch::queue::drain_main();
+        }
     }
     dispatched
 }
@@ -2065,6 +2071,55 @@ mod tests {
         );
         // SAFETY: outside `-sendEvent:` there is no current event.
         assert!(unsafe { current_event(app, objc::sel::get("currentEvent")) }.is_null());
+    }
+
+    #[test]
+    fn work_a_keystroke_queues_runs_before_the_next_keystroke() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
+
+        unsafe extern "C" fn queued(_context: *mut c_void) {
+            SEEN.lock().expect("no panic").push("queued");
+        }
+        unsafe extern "C" fn key(_receiver: Id, _sel: Sel, _event: Id) {
+            SEEN.lock().expect("no panic").push("key");
+            // SAFETY: the main queue lives for the process; `queued` takes no context.
+            unsafe {
+                darwin::dispatch::queue::async_f(
+                    darwin::dispatch::queue::main_queue(),
+                    0,
+                    queued as *const () as u64,
+                )
+            };
+        }
+
+        let class = corefoundation::base::register(
+            c"RosemaryTestTypingApplication",
+            objc::class::lookup(c"NSApplication"),
+            INSTANCE_SIZE,
+            false,
+        );
+        class.add_method(
+            objc::sel::get("sendEvent:"),
+            key as *const c_void,
+            c"v24@0:8@16",
+        );
+        let app = objc::object::create_instance(class, 0);
+        // SAFETY: the objects and prototypes are the ones this test made.
+        unsafe {
+            for _ in 0..2 {
+                let event = crate::nsevent::make(crate::nsevent::Fields {
+                    kind: crate::nsevent::kind::KEY_DOWN,
+                    ..Default::default()
+                });
+                post_event(app, objc::sel::get("postEvent:atStart:"), event, 0);
+            }
+            dispatch_posted_events(app);
+        }
+        assert_eq!(*SEEN.lock().expect("no panic"), ["key", "queued", "key"]);
     }
 
     /// `-run` turns the run loop, and `-stop:` ends it.
