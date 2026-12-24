@@ -1410,6 +1410,7 @@ pub fn tick(engine: &Engine) {
                 let kind = match picture.picture {
                     appkit::backing::Picture::Pixels(_) => "pixel",
                     appkit::backing::Picture::Dmabuf(_) => "dma-buf",
+                    appkit::backing::Picture::Rendered(_) => "OpenGL",
                 };
                 eprintln!(
                     "rosemary: webkit: view {id}: new {}x{} {kind} frame",

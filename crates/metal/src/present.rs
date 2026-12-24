@@ -1959,11 +1959,20 @@ pub(crate) fn send_size(receiver: Id, selector: &str) -> (f64, f64) {
     (size.width, size.height)
 }
 
+/// Whether windows are shown with a GPU: not where Vulkan has only a software
+/// renderer, as hosts whose GPU has no Vulkan driver often do.
+fn presents_on_a_gpu() -> bool {
+    forced_readback()
+        || crate::vulkan::adapters()
+            .is_ok_and(|adapters| adapters.first().is_some_and(|adapter| !adapter.software))
+}
+
 pub(crate) fn install() {
     appkit::bootstrap();
     appkit::backing::set_presenter(present_store);
     appkit::view::set_metal_scene_changed(crate::swapchain::scene_changed);
     appkit::backing::set_importer(crate::overlay::importer);
+    appkit::backing::set_presents_on_a_gpu(presents_on_a_gpu);
     appkit::event::add_pump_hook(flush_readbacks);
     appkit::event::add_modal_presentation_hook(flush_readbacks);
     appkit::window::add_destroy_hook(forget_window);
@@ -2475,11 +2484,7 @@ fn filter_native_overlay_instances(
     overlays
         .iter()
         .filter(|overlay| !separate_views.contains(&overlay.view))
-        .map(|overlay| appkit::backing::GpuOverlay {
-            picture: std::sync::Arc::clone(&overlay.picture),
-            rect: overlay.rect,
-            view: overlay.view,
-        })
+        .cloned()
         .collect()
 }
 
@@ -2552,9 +2557,7 @@ impl StoreUpload {
                 .all(|(a, b)| a.layer == b.layer && a.rect == b.rect)
             && self.overlays.len() == overlays.len()
             && self.overlays.iter().zip(&overlays).all(|(a, b)| {
-                a.rect == b.rect
-                    && a.view == b.view
-                    && std::sync::Arc::ptr_eq(&a.picture, &b.picture)
+                a.rect == b.rect && a.view == b.view && a.picture.same_source(&b.picture)
             })
     }
 }
@@ -2970,6 +2973,9 @@ pub(crate) fn present_store_synchronous(
     {
         return store_terminal_outcome(window);
     }
+    // Otherwise only a presentation retires them, and there is none to come
+    // once every source is held by a frame in flight.
+    crate::swapchain::retire_copied_on(gpu);
     let mut images = STORE_IMAGES.lock().expect("store images");
     let at = images.iter().position(|(key, _)| *key == window as usize);
     let stale = at.is_some_and(|at| {
@@ -3163,12 +3169,10 @@ pub(crate) fn present_store_synchronous(
                 // Only the rejected producer needs an AppKit/WebKit CPU frame.
                 // A window-wide refusal would disable unrelated GPU-only views.
                 for overlay in overlays {
-                    if views.contains(&overlay.view) {
-                        appkit::backing::refuse_dmabuf_producer(
-                            window,
-                            overlay.view,
-                            &overlay.picture,
-                        );
+                    if views.contains(&overlay.view)
+                        && let appkit::backing::GpuPicture::Dmabuf(picture) = &overlay.picture
+                    {
+                        appkit::backing::refuse_dmabuf_producer(window, overlay.view, picture);
                         appkit::backing::refuse_dmabufs_for_view(overlay.view);
                     }
                 }
@@ -3521,23 +3525,20 @@ mod drawable_pool_tests {
         let overlays = [
             appkit::backing::GpuOverlay {
                 view: 10,
-                picture: shared.clone(),
+                picture: appkit::backing::GpuPicture::Dmabuf(shared.clone()),
                 rect,
             },
             appkit::backing::GpuOverlay {
                 view: 20,
-                picture: shared.clone(),
+                picture: appkit::backing::GpuPicture::Dmabuf(shared.clone()),
                 rect,
             },
         ];
-        assert!(std::sync::Arc::ptr_eq(
-            &overlays[0].picture,
-            &overlays[1].picture
-        ));
+        assert!(overlays[0].picture.same_source(&overlays[1].picture));
         let kept = filter_native_overlay_instances(&overlays, &[20]);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].view, 10);
-        assert!(std::sync::Arc::ptr_eq(&kept[0].picture, &shared));
+        assert!(kept[0].picture.same_source(&overlays[0].picture));
         assert_eq!(
             filter_native_overlay_instances(&overlays, &[10, 20]).len(),
             0

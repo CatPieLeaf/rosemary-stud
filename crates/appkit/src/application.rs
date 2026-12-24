@@ -762,6 +762,9 @@ pub(crate) unsafe fn next_event_in_mode(
     queued_event(mask, dequeue)
 }
 
+/// `NSEventTrackingRunLoopMode`, the mode AppKit tracks the pointer in.
+pub(crate) const EVENT_TRACKING_MODE: &str = "NSEventTrackingRunLoopMode";
+
 /// `-stop:`, which ends the loop above after the current turn.
 unsafe extern "C" fn stop(receiver: Id, _sel: Sel, _sender: Id) {
     // SAFETY: an application.

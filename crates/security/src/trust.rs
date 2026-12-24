@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use corefoundation::base::CFTypeRef;
 use objc::class::Class;
 use objc::object::Id;
-use rustls_pki_types::{CertificateDer, UnixTime};
+use rustls_pki_types::{CertificateDer, TrustAnchor, UnixTime};
 
 type OSStatus = i32;
 const SUCCESS: OSStatus = 0;
@@ -91,6 +91,67 @@ struct Trust {
     anchors_only: bool,
     /// `SecTrustSetVerifyDate`, as CoreFoundation absolute time.
     verify_date: Option<f64>,
+    /// The certificates handed out by index, which the trust owns; empty until
+    /// asked for, and again once an answer that made them changes.
+    certificates: Vec<CFTypeRef>,
+}
+
+impl Trust {
+    /// `chain`, leaf first, to be checked under `policy`.
+    fn new(chain: Vec<Vec<u8>>, policy: Policy) -> Self {
+        Self {
+            chain,
+            options: 0,
+            policy,
+            anchors: None,
+            anchors_only: false,
+            verify_date: None,
+            certificates: Vec::new(),
+        }
+    }
+
+    /// The chain from the leaf to its root where it is trusted, or as given.
+    fn certificates(&mut self) -> &[CFTypeRef] {
+        if self.certificates.is_empty() {
+            self.certificates = evaluate(self)
+                .unwrap_or_else(|_| self.chain.clone())
+                .into_iter()
+                .map(|der| new(Payload::Certificate(der)))
+                .collect();
+        }
+        &self.certificates
+    }
+
+    /// Give up the certificates handed out, after a change to what is trusted.
+    fn forget_certificates(&mut self) {
+        for certificate in self.certificates.drain(..) {
+            // SAFETY: made by `certificates`, and released once.
+            unsafe { corefoundation::api::CFRelease(certificate) };
+        }
+    }
+}
+
+impl Drop for Trust {
+    fn drop(&mut self) {
+        self.forget_certificates();
+    }
+}
+
+fn server_policy(server: Option<String>) -> Policy {
+    Policy::Ssl {
+        server: true,
+        host: server.filter(|host| !host.is_empty()),
+    }
+}
+
+/// A trust for the chain a TLS server presented, for its name where known.
+pub(crate) fn for_server(chain: Vec<Vec<u8>>, server: Option<String>) -> CFTypeRef {
+    new(Payload::Trust(Trust::new(chain, server_policy(server))))
+}
+
+/// Whether the system's roots vouch for a TLS server's chain and name.
+pub(crate) fn trusts_server(chain: &[Vec<u8>], server: Option<&str>) -> bool {
+    evaluate(&Trust::new(chain.to_vec(), server_policy(server.map(str::to_owned)))).is_ok()
 }
 
 enum Payload {
@@ -438,14 +499,7 @@ pub unsafe extern "C" fn SecTrustCreateWithCertificates(
     if chain.is_empty() {
         return PARAM;
     }
-    let made = Trust {
-        chain,
-        options: 0,
-        policy: chosen,
-        anchors: None,
-        anchors_only: false,
-        verify_date: None,
-    };
+    let made = Trust::new(chain, chosen);
     // SAFETY: writable, checked above.
     unsafe { trust.write(new(Payload::Trust(made))) };
     SUCCESS
@@ -461,6 +515,7 @@ pub unsafe extern "C" fn SecTrustSetOptions(trust: CFTypeRef, flags: u32) -> OSS
     match unsafe { trust_of(trust) } {
         Some(trust) => {
             trust.options = flags;
+            trust.forget_certificates();
             SUCCESS
         }
         None => PARAM,
@@ -492,6 +547,7 @@ pub unsafe extern "C" fn SecTrustSetAnchorCertificates(trust: CFTypeRef, anchors
     let Some(trust) = (unsafe { trust_of(trust) }) else {
         return PARAM;
     };
+    trust.forget_certificates();
     if anchors.is_null() {
         trust.anchors = None;
         trust.anchors_only = false;
@@ -521,6 +577,7 @@ pub unsafe extern "C" fn SecTrustSetAnchorCertificatesOnly(trust: CFTypeRef, onl
     match unsafe { trust_of(trust) } {
         Some(trust) => {
             trust.anchors_only = only != 0;
+            trust.forget_certificates();
             SUCCESS
         }
         None => PARAM,
@@ -540,6 +597,7 @@ pub unsafe extern "C" fn SecTrustSetVerifyDate(trust: CFTypeRef, date: CFTypeRef
     if date.is_null() {
         return PARAM;
     }
+    trust.forget_certificates();
     trust.verify_date = Some(foundation::timer::date_of(date as Id));
     SUCCESS
 }
@@ -557,6 +615,39 @@ pub unsafe extern "C" fn SecTrustSetOCSPResponse(trust: CFTypeRef, _response: CF
     match unsafe { trust_of(trust) } {
         Some(_) => SUCCESS,
         None => PARAM,
+    }
+}
+
+/// `CFIndex SecTrustGetCertificateCount(SecTrustRef)`.
+///
+/// # Safety
+///
+/// `trust` is null or a live object.
+pub unsafe extern "C" fn SecTrustGetCertificateCount(trust: CFTypeRef) -> isize {
+    // SAFETY: the caller's guarantee.
+    match unsafe { payload(trust) } {
+        Some(Payload::Trust(trust)) => trust.certificates().len() as isize,
+        _ => 0,
+    }
+}
+
+/// `SecCertificateRef SecTrustGetCertificateAtIndex(SecTrustRef, CFIndex)`,
+/// borrowed from the trust.
+///
+/// # Safety
+///
+/// `trust` is null or a live object.
+pub unsafe extern "C" fn SecTrustGetCertificateAtIndex(
+    trust: CFTypeRef,
+    index: isize,
+) -> CFTypeRef {
+    // SAFETY: the caller's guarantee.
+    match unsafe { payload(trust) } {
+        Some(Payload::Trust(trust)) => usize::try_from(index)
+            .ok()
+            .and_then(|index| trust.certificates().get(index).copied())
+            .unwrap_or(std::ptr::null()),
+        _ => std::ptr::null(),
     }
 }
 
@@ -603,7 +694,7 @@ impl Failure {
 /// FIXME (ACCURACY): the built-in anchors are Mozilla's root program
 /// (`webpki-roots`), not the keychain's. The two sets largely agree for public
 /// servers; a root only Apple ships is untrusted here.
-fn evaluate(trust: &Trust) -> Result<(), Failure> {
+fn evaluate(trust: &Trust) -> Result<Vec<Vec<u8>>, Failure> {
     let Some((leaf, rest)) = trust.chain.split_first() else {
         return Err(Failure::Undecodable);
     };
@@ -657,8 +748,8 @@ fn evaluate(trust: &Trust) -> Result<(), Failure> {
             ),
         };
         match attempt {
-            Ok(()) => {
-                verified = Ok(());
+            Ok(path) => {
+                verified = Ok(path);
                 break;
             }
             Err(webpki::Error::CertExpired { not_after, .. })
@@ -672,7 +763,7 @@ fn evaluate(trust: &Trust) -> Result<(), Failure> {
             Err(_) => return Err(Failure::Untrusted),
         }
     }
-    verified?;
+    let (between, anchor) = verified?;
     if let Policy::Ssl { host: Some(host), .. } = &trust.policy {
         let name = rustls_pki_types::ServerName::try_from(host.as_str())
             .map_err(|_| Failure::HostName)?;
@@ -680,16 +771,36 @@ fn evaluate(trust: &Trust) -> Result<(), Failure> {
             .verify_is_valid_for_subject_name(&name)
             .map_err(|_| Failure::HostName)?;
     }
-    Ok(())
+    let mut built = vec![leaf.to_vec()];
+    built.extend(between);
+    // webpki names a root by its subject and key; the certificate itself is
+    // one of the caller's or the host's.
+    let root = trust
+        .anchors
+        .iter()
+        .flatten()
+        .chain(host_anchors())
+        .find(|der| is_anchor(der, &anchor));
+    built.extend(root.cloned());
+    Ok(built)
+}
+
+/// Whether the certificate `der` is the root `anchor` stands for.
+fn is_anchor(der: &[u8], anchor: &TrustAnchor<'_>) -> bool {
+    let der = CertificateDer::from(der);
+    webpki::anchor_from_trusted_cert(&der).is_ok_and(|root| {
+        root.subject == anchor.subject
+            && root.subject_public_key_info == anchor.subject_public_key_info
+    })
 }
 
 fn verify(
     end_entity: &webpki::EndEntityCert<'_>,
-    roots: &[rustls_pki_types::TrustAnchor<'_>],
+    roots: &[TrustAnchor<'_>],
     intermediates: &[CertificateDer<'_>],
     time: UnixTime,
     usage: impl webpki::ExtendedKeyUsageValidator,
-) -> Result<(), webpki::Error> {
+) -> Result<(Vec<Vec<u8>>, TrustAnchor<'static>), webpki::Error> {
     end_entity
         .verify_for_usage(
             webpki::ALL_VERIFICATION_ALGS,
@@ -700,7 +811,10 @@ fn verify(
             None,
             None,
         )
-        .map(|_| ())
+        .map(|path| {
+            let between = path.intermediate_certificates().map(|c| c.der().to_vec());
+            (between.collect(), path.anchor().to_owned())
+        })
 }
 
 /// `OSStatus SecTrustEvaluate(SecTrustRef, SecTrustResultType *)`.
@@ -714,7 +828,7 @@ pub unsafe extern "C" fn SecTrustEvaluate(trust: CFTypeRef, out: *mut u32) -> OS
         return PARAM;
     };
     let verdict = match evaluate(trust) {
-        Ok(()) => result::UNSPECIFIED,
+        Ok(_) => result::UNSPECIFIED,
         Err(failure) => failure.result(),
     };
     if !out.is_null() {
@@ -863,6 +977,8 @@ exports::exports! {
         "SecPolicyCreateSSL" => SecPolicyCreateSSL,
         "SecTrustSetAnchorCertificates" => SecTrustSetAnchorCertificates,
         "SecTrustSetAnchorCertificatesOnly" => SecTrustSetAnchorCertificatesOnly,
+        "SecTrustGetCertificateCount" => SecTrustGetCertificateCount,
+        "SecTrustGetCertificateAtIndex" => SecTrustGetCertificateAtIndex,
         "SecTrustSetVerifyDate" => SecTrustSetVerifyDate,
         "SecTrustSetOCSPResponse" => SecTrustSetOCSPResponse,
         "SecCertificateCopySubjectSummary" => SecCertificateCopySubjectSummary,
@@ -930,6 +1046,36 @@ mod tests {
         }
     }
 
+    /// An anchor the caller names vouches for what it issued, under the name it
+    /// was issued for, and no longer once the system's own are restored.
+    #[test]
+    fn a_callers_anchor_vouches_only_for_the_name_it_issued() {
+        objc::bootstrap();
+        let root = data(include_bytes!("testdata/root.der"));
+        // SAFETY: objects this test made, and a writable out-parameter.
+        unsafe {
+            let anchor = SecCertificateCreateWithData(std::ptr::null(), root);
+            let verdict = |name: &str, anchor: CFTypeRef| {
+                let leaf = include_bytes!("testdata/server.der").to_vec();
+                let trust = for_server(vec![leaf], Some(name.to_owned()));
+                assert_eq!(SecTrustSetAnchorCertificates(trust, anchor), SUCCESS);
+                let mut verdict = 0;
+                assert_eq!(SecTrustEvaluate(trust, &mut verdict), SUCCESS);
+                let count = SecTrustGetCertificateCount(trust);
+                corefoundation::api::CFRelease(trust);
+                (verdict, count)
+            };
+            assert_eq!(verdict("rosemary.test", anchor), (result::UNSPECIFIED, 2));
+            assert_eq!(verdict("other.test", anchor).0, result::RECOVERABLE);
+            assert_eq!(
+                verdict("rosemary.test", std::ptr::null()),
+                (result::RECOVERABLE, 1)
+            );
+            corefoundation::api::CFRelease(anchor);
+            corefoundation::api::CFRelease(root);
+        }
+    }
+
     #[test]
     fn bytes_that_are_not_a_certificate_make_no_certificate() {
         objc::bootstrap();
@@ -962,23 +1108,20 @@ mod tests {
     const TEST_LEAF: &[u8] = include_bytes!("testdata/test_leaf.der");
 
     fn ssl_trust(host: &str, anchors: Option<Vec<Vec<u8>>>) -> Trust {
-        Trust {
-            chain: vec![TEST_LEAF.to_vec()],
-            options: 0,
-            policy: Policy::Ssl {
-                server: true,
-                host: Some(host.to_string()),
-            },
-            anchors_only: anchors.is_some(),
-            anchors,
-            verify_date: None,
-        }
+        let policy = server_policy(Some(host.to_string()));
+        let mut trust = Trust::new(vec![TEST_LEAF.to_vec()], policy);
+        trust.anchors_only = anchors.is_some();
+        trust.anchors = anchors;
+        trust
     }
 
     #[test]
     fn a_server_chain_to_a_set_anchor_is_trusted_for_its_name_only() {
         let anchors = Some(vec![TEST_CA.to_vec()]);
-        assert_eq!(evaluate(&ssl_trust("studio.test", anchors.clone())), Ok(()));
+        assert_eq!(
+            evaluate(&ssl_trust("studio.test", anchors.clone())),
+            Ok(vec![TEST_LEAF.to_vec(), TEST_CA.to_vec()])
+        );
         assert_eq!(evaluate(&ssl_trust("other.test", anchors)), Err(Failure::HostName));
         assert_eq!(evaluate(&ssl_trust("studio.test", None)), Err(Failure::Untrusted), "not a built-in root");
     }

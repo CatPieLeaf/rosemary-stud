@@ -51,7 +51,7 @@ impl Gpu {
         })
     }
 
-    fn private_memory_type(&self, bits: u32) -> Option<u32> {
+    pub(crate) fn private_memory_type(&self, bits: u32) -> Option<u32> {
         let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
         (0..self.memory.memory_type_count)
             .find(|index| {
