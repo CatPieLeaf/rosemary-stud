@@ -186,7 +186,9 @@ int main(int argc, char **argv) {
         if (atTime) {
             CHECK(shown[frame] >= requested[frame]);
         } else {
-            CHECK(shown[frame] - shown[frame - 1] >= DURATION - ROUNDING);
+            // A late frame does not hold back the next, which may follow it by
+            // that much less, but the frames never run ahead of their rate.
+            CHECK(shown[frame] - shown[1] >= (frame - 1) * DURATION - ROUNDING);
             // The first timed frame follows one the fixture waited out.
             CHECK(frame == 1 || shown[frame] - shown[frame - 1] < DURATION + MAX_LATENESS);
         }

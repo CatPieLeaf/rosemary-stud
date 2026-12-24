@@ -612,12 +612,8 @@ fn entry_point_name_getters_hand_back_autoreleased_objects() {
     objc::arc::release(names);
 }
 
-#[test]
-fn releasing_a_layer_frees_its_drawable_ring() {
-    isolate_metal_fixture!();
-    let Some(device) = gpu_device() else {
-        return;
-    };
+/// A `CAMetalLayer` of `device`'s which can vend drawables, in no window.
+fn sized_layer(device: Id) -> Id {
     let class = objc::class::lookup(c"CAMetalLayer").expect("CAMetalLayer");
     let layer = objc::object::create_instance(class, 0);
     // SAFETY: `-init`, `-setDevice:` and `-setDrawableSize:` have the
@@ -637,6 +633,16 @@ fn releasing_a_layer_frees_its_drawable_ring() {
             },
         );
     }
+    layer
+}
+
+#[test]
+fn releasing_a_layer_frees_its_drawable_ring() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let layer = sized_layer(device);
     let pool = objc::arc::pool_push();
     // SAFETY: the call the guest makes on a layer of its own.
     let drawable = unsafe { crate::present::next_drawable(layer, objc::sel::get("nextDrawable")) };
@@ -648,6 +654,46 @@ fn releasing_a_layer_frees_its_drawable_ring() {
     let address = layer as usize;
     objc::arc::release(layer);
     assert!(!crate::present::layer_has_ring_for_test(address));
+}
+
+#[test]
+fn a_minimum_duration_holds_its_rate_when_every_wait_ends_late() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const FRAMES: u32 = 10;
+    const DURATION: f64 = 0.02;
+    const LATENESS: f64 = 0.005;
+    let layer = sized_layer(device);
+    let pool = objc::arc::pool_push();
+    let mut shown = Vec::new();
+    for _ in 0..FRAMES {
+        // SAFETY: the call the guest makes on a layer of its own.
+        let drawable =
+            unsafe { crate::present::next_drawable(layer, objc::sel::get("nextDrawable")) };
+        assert!(!drawable.is_null());
+        assert!(crate::present::submit_timed(
+            drawable,
+            crate::present::Timing::AfterMinimumDuration(DURATION),
+        ));
+        while let crate::present::PresentAttempt::Scheduled(wait) =
+            crate::present::enqueue_swapchain(drawable)
+        {
+            std::thread::sleep(wait + std::time::Duration::from_secs_f64(LATENESS));
+        }
+        shown.push(darwin::mach::media_time());
+        crate::present::complete(drawable);
+    }
+    let took = shown[shown.len() - 1] - shown[0];
+    let asked = f64::from(FRAMES - 1) * DURATION;
+    assert!(took >= asked, "{took} s for {asked} s of frames");
+    assert!(
+        took < asked + f64::from(FRAMES - 1) * LATENESS / 2.0,
+        "the lateness added up: {took} s for {asked} s of frames"
+    );
+    objc::arc::pool_pop(pool);
+    objc::arc::release(layer);
 }
 
 fn constant_values() -> Id {

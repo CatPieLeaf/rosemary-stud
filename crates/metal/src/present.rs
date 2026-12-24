@@ -100,6 +100,8 @@ struct Presentation {
     presented_time: f64,
     /// When this use may reach the screen, where the guest said.
     timing: Option<Timing>,
+    /// When it was due, where it was ready sooner and waited here for that.
+    held_until: Option<f64>,
     /// When this use was handed to its window, which its `presentedTime`
     /// reports once the window is done with it.
     shown: Option<f64>,
@@ -171,7 +173,9 @@ type DrawableCache = (std::sync::Mutex<Vec<Cached>>, std::sync::Condvar);
 static CACHE: DrawableCache = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
 
 /// When each layer's latest frame was handed to its window, which a minimum
-/// duration counts from. Only the presentation worker, which hands a layer's
+/// duration counts from, or when it was due if it waited here for that: the
+/// wait ends late, and frames counted from its end would each start later
+/// still, below the rate the guest asked for. Only the presentation worker, which hands a layer's
 /// frames over in order, writes it.
 static SHOWN: Mutex<Vec<(usize, f64)>> = Mutex::new(Vec::new());
 
@@ -577,12 +581,11 @@ pub(crate) fn submit_timed(drawable: Id, timing: Timing) -> bool {
 
 /// How much longer a timed drawable stays off the screen.
 fn held_back(described: &Drawable) -> Option<PresentAttempt> {
-    let timing = described
+    let mut presentation = described
         .presentation
         .lock()
-        .expect("drawable presentation")
-        .timing?;
-    let due = match timing {
+        .expect("drawable presentation");
+    let due = match presentation.timing? {
         Timing::At(time) => time,
         // From the previous frame's hand-over, not from the window letting it
         // go: a direct presentation keeps its drawable until a newer one
@@ -602,6 +605,7 @@ fn held_back(described: &Drawable) -> Option<PresentAttempt> {
     // A time already past, or NaN, is due now.
     let remaining = due - darwin::mach::media_time();
     (remaining > 0.0).then(|| {
+        presentation.held_until = Some(due);
         PresentAttempt::Scheduled(
             std::time::Duration::try_from_secs_f64(remaining).unwrap_or(std::time::Duration::MAX),
         )
@@ -697,6 +701,7 @@ fn run_presented_handlers(drawable: Id, presented: bool) {
             false => 0.0,
         };
         presentation.timing = None;
+        presentation.held_until = None;
         std::mem::take(&mut presentation.handlers)
     };
     for block in handlers {
@@ -1390,11 +1395,18 @@ pub(crate) fn enqueue_swapchain(drawable: Id) -> PresentAttempt {
     // Before the hand-over: the window may finish with it on another thread
     // before `show` returns.
     set_shown(described, Some(handed_over));
+    // Taken, so a frame its window then turns away counts from when it is shown.
+    let held_until = described
+        .presentation
+        .lock()
+        .expect("drawable presentation")
+        .held_until
+        .take();
     let result = show(drawable, described);
     match result {
         PresentAttempt::Deferred | PresentAttempt::DeferredBusy => set_shown(described, None),
         PresentAttempt::Handled | PresentAttempt::Readback => {
-            record_shown(described.layer as usize, handed_over)
+            record_shown(described.layer as usize, held_until.unwrap_or(handed_over))
         }
         PresentAttempt::Scheduled(_) => unreachable!("only timing schedules a drawable"),
     }
