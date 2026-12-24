@@ -410,6 +410,23 @@ static FRAMEWORKS: &[Framework] = &[
         },
     },
     Framework {
+        leaf: "UserNotifications",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(appkit::user_notifications::data_symbols),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
         leaf: "AVFoundation",
         version: 'A',
         umbrellas: &[],
