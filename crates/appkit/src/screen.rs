@@ -1854,6 +1854,7 @@ fn recentre(window: sdl3::Window, point: (f32, f32)) -> bool {
             let held = r.window as sdl3::Window;
             let origin = crate::window::global_position(held).unwrap_or((0, 0));
             let local = local_warp_point(point, origin);
+            clear_relative_pointer_lock(held);
             sdl3::video::warp_mouse_in_window(held, local.0, local.1);
             sdl3::video::set_relative_mouse_mode(held, false);
         }
@@ -1866,11 +1867,13 @@ fn recentre(window: sdl3::Window, point: (f32, f32)) -> bool {
             sdl3::video::set_hint(sdl3::video::HINT_RELATIVE_CURSOR_VISIBLE, c"1");
             if sdl3::video::set_relative_mouse_mode(window, true) {
                 forget_relative_warp();
-                *state = Some(Recentring {
+                let mut r = Recentring {
                     at: now,
                     active: true,
                     ..r
-                });
+                };
+                hold(&mut r, now);
+                *state = Some(r);
                 return true;
             }
         }
@@ -1891,8 +1894,7 @@ fn recentre(window: sdl3::Window, point: (f32, f32)) -> bool {
 }
 
 /// Put the physical cursor back on the recentre target after real motion in
-/// `window_id`. SDL's X11 relative mode leaves the pointer free, so without
-/// this the cursor roams during the drag and snaps back when it ends.
+/// `window_id`, where no fence kept it there: Xwayland enforces none.
 pub(crate) fn hold_recentred_cursor(window_id: u32) {
     let now = std::time::Instant::now();
     let mut state = RECENTRING.lock().unwrap_or_else(|e| e.into_inner());
@@ -1908,15 +1910,16 @@ pub(crate) fn hold_recentred_cursor(window_id: u32) {
     }
 }
 
-/// A Wayland lock already holds the cursor still: only X11 needs the warp.
+/// A Wayland lock already holds the cursor still. SDL's X11 relative mode leaves
+/// the pointer free, so there it is fenced in, or it would roam during the drag
+/// and snap back.
 fn hold(r: &mut Recentring, now: std::time::Instant) {
     r.held = now;
     r.roamed = false;
     if !sdl3::video::is_x11() {
         return;
     }
-    let origin = crate::window::global_position(r.window as sdl3::Window).unwrap_or((0, 0));
-    sdl3::video::warp_mouse_global(r.local.0 + origin.0 as f32, r.local.1 + origin.1 as f32);
+    fence_pointer(r.window as sdl3::Window, r.local);
 }
 
 pub(crate) fn recentring() -> bool {
@@ -1967,6 +1970,7 @@ fn end_recentring(from: (f32, f32), idle: std::time::Duration) -> bool {
     };
     let window = r.window as sdl3::Window;
     let local = crate::event::pointer_position();
+    clear_relative_pointer_lock(window);
     // Before relative mode ends, or SDL exposes the position it integrated.
     sdl3::video::warp_mouse_in_window(window, local.0, local.1);
     sdl3::video::set_relative_mouse_mode(window, false);
@@ -1988,6 +1992,7 @@ pub(crate) fn forget_recentring() {
         return;
     };
     if r.active {
+        clear_relative_pointer_lock(r.window as sdl3::Window);
         sdl3::video::set_relative_mouse_mode(r.window as sdl3::Window, false);
     }
 }
@@ -2239,8 +2244,8 @@ static PREVIOUS_MOUSE_RECTS: std::sync::Mutex<Vec<(usize, Option<sdl3::Rect>)>> 
     std::sync::Mutex::new(Vec::new());
 
 fn lock_relative_pointer(window: sdl3::Window, point: (f32, f32)) {
-    // Recentring and edge holds also use relative mode while associated, and
-    // the paths that end them never lift a lock: only disassociation gets one.
+    // Recentring and edge holds also use relative mode while associated.
+    // Recentring fences the pointer itself; an edge hold leaves it free.
     if mouse_is_associated()
         || sdl3::video::window_flags(window) & sdl3::video::flags::INPUT_FOCUS == 0
     {
@@ -2251,9 +2256,14 @@ fn lock_relative_pointer(window: sdl3::Window, point: (f32, f32)) {
         sdl3::pointer::warp(window, point.0, point.1);
         return;
     }
-    if !sdl3::video::is_x11() {
-        return;
+    if sdl3::video::is_x11() {
+        fence_pointer(window, point);
     }
+}
+
+/// Put the X11 pointer at `point` in `window` and keep it there, until
+/// [`clear_relative_pointer_lock`].
+fn fence_pointer(window: sdl3::Window, point: (f32, f32)) {
     // XFixes barriers only block crossing their edges from inside. Enabling
     // them when the physical pointer is outside produces exactly the observed
     // intermittent horizontal/vertical cursor drift: it cannot enter the one-
@@ -2529,7 +2539,7 @@ pub fn apply_mouse_association() {
     sdl3::video::set_hint(sdl3::video::HINT_RELATIVE_CURSOR_VISIBLE, if drawn { c"0" } else { c"1" });
     let mut changed = false;
     for window in crate::window::sdl_windows() {
-        if !relative {
+        if !relative && recentred != Some(window as usize) {
             // Remove the X11 lock before SDL releases relative mode and the
             // guest's cursor position is restored.
             clear_relative_pointer_lock(window);
