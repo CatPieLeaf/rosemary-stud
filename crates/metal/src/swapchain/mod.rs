@@ -2016,9 +2016,36 @@ fn fast_direct_scene(
 /// the multi-layer Core Animation batching heuristic.
 fn pending_batch_delay(swapchain: &Swapchain) -> Duration {
     if swapchain.direct.is_some() {
+        return Duration::ZERO;
+    }
+    let guest_layers = swapchain
+        .layers
+        .iter()
+        .filter(|&&layer| layer != swapchain.window)
+        .count();
+    layered_batch_delay(
+        swapchain.present_mode,
+        guest_layers,
+        swapchain.compositor_batch_delay,
+    )
+}
+
+/// A single guest layer has no other layer's change to gather, and under a
+/// mode that waits for the display the delay only brings its frame closer to
+/// missing the refresh it was made for.
+fn layered_batch_delay(
+    mode: vk::PresentModeKHR,
+    guest_layers: usize,
+    configured: Duration,
+) -> Duration {
+    let waits_for_display = matches!(
+        mode,
+        vk::PresentModeKHR::FIFO | vk::PresentModeKHR::FIFO_RELAXED
+    );
+    if waits_for_display && guest_layers <= 1 {
         Duration::ZERO
     } else {
-        swapchain.compositor_batch_delay
+        configured
     }
 }
 

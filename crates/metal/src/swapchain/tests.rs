@@ -465,6 +465,16 @@ fn layer_compositing_batch_delay_distinguishes_wsi_modes() {
 }
 
 #[test]
+fn one_guest_layer_does_not_wait_for_a_batch_under_vsync() {
+    let wait = Duration::from_millis(4);
+    for mode in [vk::PresentModeKHR::FIFO, vk::PresentModeKHR::FIFO_RELAXED] {
+        assert_eq!(layered_batch_delay(mode, 1, wait), Duration::ZERO);
+        assert_eq!(layered_batch_delay(mode, 2, wait), wait);
+    }
+    assert_eq!(layered_batch_delay(vk::PresentModeKHR::MAILBOX, 1, wait), wait);
+}
+
+#[test]
 fn single_layer_fast_path_requires_an_owned_opaque_full_window() {
     let frame = test_full_frame(std::ptr::null_mut(), 320, 240);
     for mode in [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX] {
