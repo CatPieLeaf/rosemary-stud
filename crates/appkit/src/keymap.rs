@@ -830,9 +830,105 @@ mod layout_tests {
     }
 }
 
+/// `ROSEMARY_KEY_MAP`: `from:to`, separated by commas, each an
+/// `SDL_Scancode` in decimal. Pressing the key at `from` is pressing the one at
+/// `to`, except while the program is taking typed text. A key acts as one other
+/// key; modifiers stay as they are.
+pub const KEY_MAP_ENV: &str = "ROSEMARY_KEY_MAP";
+
+fn parse_key_map(value: &str) -> Option<Vec<(u32, u32)>> {
+    let mut map: Vec<(u32, u32)> = Vec::new();
+    for pair in value.split(',').map(str::trim).filter(|pair| !pair.is_empty()) {
+        let (from, to) = pair.split_once(':')?;
+        let (from, to) = (from.trim().parse().ok()?, to.trim().parse().ok()?);
+        let usable = |code: u32| !is_modifier(code) && VIRTUAL_KEYS.iter().any(|(known, _)| *known == code);
+        if !usable(from) || !usable(to) || map.iter().any(|(taken, _)| *taken == from) {
+            return None;
+        }
+        map.push((from, to));
+    }
+    Some(map)
+}
+
+fn key_map() -> &'static [(u32, u32)] {
+    static MAP: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let value = std::env::var(KEY_MAP_ENV).unwrap_or_default();
+        parse_key_map(&value).unwrap_or_else(|| {
+            eprintln!("rosemary: appkit: {KEY_MAP_ENV}={value} is not recognised; no key is mapped");
+            Vec::new()
+        })
+    })
+}
+
+/// The mapped keys held down and what each went down as, so that a key is let
+/// go as the one it was pressed as, whatever has changed in between.
+static HELD_AS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// The scancode a key event is delivered as; `typing` while the program is
+/// taking text.
+pub fn mapped(scancode: u32, down: bool, typing: bool) -> u32 {
+    map_event(key_map(), &mut HELD_AS.lock().unwrap_or_else(|e| e.into_inner()), scancode, down, typing)
+}
+
+fn map_event(map: &[(u32, u32)], held: &mut Vec<(u32, u32)>, scancode: u32, down: bool, typing: bool) -> u32 {
+    let Some((_, to)) = map.iter().find(|(from, _)| *from == scancode) else {
+        return scancode;
+    };
+    let before = held.iter().position(|(from, _)| *from == scancode);
+    match (down, before) {
+        // A repeat stays the key it began as.
+        (true, Some(at)) => held[at].1,
+        (true, None) => {
+            let to = if typing { scancode } else { *to };
+            held.push((scancode, to));
+            to
+        }
+        (false, Some(at)) => held.swap_remove(at).1,
+        (false, None) => scancode,
+    }
+}
+
+/// Whether the key at `scancode` is down as the program was told, given which
+/// keys physically are.
+pub fn held(scancode: u32, down: impl Fn(u32) -> bool) -> bool {
+    match key_map().is_empty() {
+        true => down(scancode),
+        false => held_as(&HELD_AS.lock().unwrap_or_else(|e| e.into_inner()), scancode, down),
+    }
+}
+
+fn held_as(held: &[(u32, u32)], scancode: u32, down: impl Fn(u32) -> bool) -> bool {
+    let own = held.iter().find(|(from, _)| *from == scancode).is_none_or(|(_, to)| *to == scancode);
+    (own && down(scancode)) || held.iter().any(|(from, to)| *to == scancode && down(*from))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_map_is_one_key_to_one_key() {
+        assert_eq!(parse_key_map("8:9, 9:8"), Some(vec![(8, 9), (9, 8)]));
+        assert_eq!(parse_key_map(""), Some(vec![]));
+        for bad in ["8", "8:9,8:10", "8:224", "225:8", "8:9999", "e:f"] {
+            assert_eq!(parse_key_map(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_mapped_key_is_let_go_as_it_was_pressed() {
+        let (map, mut held) = ([(8, 9)], Vec::new());
+        assert_eq!(map_event(&map, &mut held, 10, true, false), 10);
+        assert_eq!(map_event(&map, &mut held, 8, true, false), 9);
+        assert!(held_as(&held, 9, |code| code == 8) && !held_as(&held, 8, |code| code == 8));
+        // A text box opened meanwhile.
+        assert_eq!(map_event(&map, &mut held, 8, false, true), 9);
+        assert!(held.is_empty());
+        assert_eq!(map_event(&map, &mut held, 8, true, true), 8);
+        assert!(held_as(&held, 8, |code| code == 8) && !held_as(&held, 9, |code| code == 8));
+        assert_eq!(map_event(&map, &mut held, 8, false, false), 8);
+    }
 
     fn edit() -> u64 {
         edit_mask()

@@ -441,6 +441,7 @@ pub(crate) fn deliver(event: sdl3::video::Event) {
 /// back, and the loop would never wait for input again.
 pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
     use sdl3::video::Event;
+    let (event, remapped) = map_key(event);
     if tracing() && !matches!(event, Event::MouseMotion { .. }) {
         eprintln!("rosemary: input: {:.1}ms host {event:?}", trace_ms());
     }
@@ -736,7 +737,10 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             if down && !modifier {
                 let typed = match SCRIPTED_TEXT.with(|scripted| scripted.take()) {
                     Some(scripted) => scripted,
-                    None => sdl3::video::take_next_text().or_else(|| layout_text(window, &text)),
+                    None => sdl3::video::take_next_text()
+                        // The host's text is of the key that was pressed.
+                        .filter(|_| !remapped)
+                        .or_else(|| layout_text(window, &text)),
                 };
                 if let Some(typed) = typed {
                     nsevent::attach_text(event, &typed);
@@ -1153,6 +1157,23 @@ pub(crate) fn key_withheld(event: &sdl3::video::Event) {
     ) {
         leave_edit_chord(modifiers);
     }
+}
+
+/// `event` as the key `ROSEMARY_KEY_MAP` makes of it, and whether that is
+/// another one.
+fn map_key(event: sdl3::video::Event) -> (sdl3::video::Event, bool) {
+    use sdl3::video::Event;
+    let Event::Key { window: id, scancode, key, modifiers, down, repeat } = event else {
+        return (event, false);
+    };
+    let window = window::key_target(object_for(id));
+    let typing = !window.is_null() && window::host_text_input_active(window);
+    let to = crate::keymap::mapped(scancode, down, typing);
+    let key = match to == scancode {
+        true => key,
+        false => sdl3::video::key_from_scancode(to, 0).unwrap_or(key),
+    };
+    (Event::Key { window: id, scancode: to, key, modifiers, down, repeat }, to != scancode)
 }
 
 fn flags_changed(window: Id, key_code: u16, modifiers: u64) {

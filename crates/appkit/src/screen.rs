@@ -2590,7 +2590,8 @@ pub fn apply_mouse_association() {
 /// say, but SDL releases every key when focus leaves, so events agree.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn CGEventSourceKeyState(_source: i32, key: u16) -> u8 {
-    let down = crate::keymap::scancode_of(key).is_some_and(sdl3::video::key_down);
+    let down = crate::keymap::scancode_of(key)
+        .is_some_and(|code| crate::keymap::held(code, sdl3::video::key_down));
     if crate::event::tracing() {
         // Only changes: a game asks about its keys every frame.
         static LAST: [std::sync::atomic::AtomicBool; 128] =
