@@ -1084,7 +1084,7 @@ fn idle_compositor_worker_exits_on_device_loss_without_new_frames() {
         std::thread::sleep(Duration::from_millis(2));
     }
     // Notifying without a new frame must wake the sleeping worker.
-    record_device_loss(gpu);
+    record_device_loss(gpu, "a test");
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let finished = entry

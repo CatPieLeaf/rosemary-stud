@@ -612,6 +612,11 @@ unsafe impl Send for Imported {}
 /// destroyed at the next blend, once the one that used it last has finished.
 static IMPORTED: Mutex<Vec<Imported>> = Mutex::new(Vec::new());
 
+/// How many dma-bufs are imported, or `None` while one is being imported.
+pub(crate) fn imported_count() -> Option<usize> {
+    IMPORTED.try_lock().ok().map(|imported| imported.len())
+}
+
 #[cfg(test)]
 static TEST_IMPORT_ATTEMPTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);

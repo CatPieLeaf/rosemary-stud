@@ -769,7 +769,7 @@ fn resize_worker(window: usize, entry: Arc<WindowSwapchain>) {
                 drop(presenting);
                 // No window lock may be held while notifying the device registry.
                 if device_lost {
-                    record_device_loss(entry.gpu);
+                    record_device_loss(entry.gpu, &reason);
                 } else {
                     entry.present_failure.store(2, Ordering::Release);
                     wake_compositor_worker(&entry);
@@ -780,11 +780,19 @@ fn resize_worker(window: usize, entry: Arc<WindowSwapchain>) {
     }
 }
 
-pub(crate) fn record_device_loss(gpu: &Gpu) {
+/// `at` is the Vulkan call, or the step, which found the device lost.
+pub(crate) fn record_device_loss(gpu: &Gpu, at: &str) {
     if gpu.lost.swap(true, Ordering::AcqRel) {
         return;
     }
-    gpu::report_once("Vulkan logical device lost; stopping all associated composited windows");
+    let imported = match crate::overlay::imported_count() {
+        Some(count) => count.to_string(),
+        None => "one in progress".into(),
+    };
+    gpu::report_once(format!(
+        "Vulkan logical device lost; stopping all associated composited windows \
+         (found by {at}; native view dma-bufs imported: {imported})"
+    ));
     let registry = SWAPCHAINS.lock().expect("window swapchains");
     if let Some(entries) = registry.as_ref() {
         for entry in entries
@@ -800,7 +808,7 @@ pub(crate) fn record_device_loss(gpu: &Gpu) {
 
 fn handle_terminal_error(gpu: &'static Gpu, entry: &WindowSwapchain, error: vk::Result) {
     if error == vk::Result::ERROR_DEVICE_LOST {
-        record_device_loss(gpu);
+        record_device_loss(gpu, "acquiring or presenting a swapchain image");
     } else {
         entry
             .present_failure
@@ -1551,7 +1559,7 @@ fn present_impl(
                 // when the initializer's closure eventually returns.
                 drop(registration);
                 if device_lost_on_init {
-                    record_device_loss(gpu);
+                    record_device_loss(gpu, "creating the window's swapchain");
                 }
             });
         if let Err(error) = spawned {
@@ -1832,7 +1840,7 @@ fn present_impl(
                 // Only a lost device is final: out-of-memory leaves the device
                 // usable, and memory the guest frees lets a retry succeed.
                 if typed_device_loss || reason.contains("ERROR_DEVICE_LOST") {
-                    record_device_loss(gpu);
+                    record_device_loss(gpu, &reason);
                     finish_source(owner.take());
                     Ok(Some(true))
                 } else {
@@ -3823,7 +3831,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                     drop(state);
                     drop(_presenting);
                     if lost {
-                        record_device_loss(entry.gpu);
+                        record_device_loss(entry.gpu, &error);
                         return;
                     }
                     std::thread::park_timeout(Duration::from_millis(10));
@@ -3849,7 +3857,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                         drop(state);
                         drop(_presenting);
                         if lost {
-                            record_device_loss(entry.gpu);
+                            record_device_loss(entry.gpu, &error);
                             return;
                         }
                         std::thread::park_timeout(Duration::from_millis(10));
@@ -3931,7 +3939,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                             drop(state);
                             drop(_presenting);
                             if lost {
-                                record_device_loss(entry.gpu);
+                                record_device_loss(entry.gpu, &error);
                                 return;
                             }
                             std::thread::park_timeout(Duration::from_millis(10));
@@ -4218,7 +4226,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                 appkit::backing::set_native_gpu_admission(window as sdl3::Window, &admitted);
             }
             if device_lost {
-                record_device_loss(entry.gpu);
+                record_device_loss(entry.gpu, "staging the window's scene");
                 return;
             }
             if let Some(delay) = retry_delay {
@@ -4242,7 +4250,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                     drop(state);
                     drop(_presenting);
                     if device_lost {
-                        record_device_loss(entry.gpu);
+                        record_device_loss(entry.gpu, &error);
                         return;
                     }
                     gpu::trace(format!("idle direct snapshot failed: {error}"));
@@ -4290,7 +4298,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
             Err(error) => {
                 if typed_device_loss || error.contains("ERROR_DEVICE_LOST") {
                     drop(_presenting);
-                    record_device_loss(gpu);
+                    record_device_loss(gpu, &error);
                     return;
                 }
                 if recoverable_composite_rebuild_failure(&error) {
@@ -4416,7 +4424,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                 if typed_device_loss || error.contains("ERROR_DEVICE_LOST") {
                     drop(state);
                     drop(_presenting);
-                    record_device_loss(gpu);
+                    record_device_loss(gpu, &error);
                     return;
                 }
                 if recoverable_composite_rebuild_failure(&error) {

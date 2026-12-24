@@ -283,7 +283,7 @@ impl Gpu {
         crate::stats::finish_timer(crate::stats::Counter::SubmitDriverMicros, driver);
         if let Err(error) = submitted {
             if error == vk::Result::ERROR_DEVICE_LOST {
-                crate::swapchain::record_device_loss(self);
+                crate::swapchain::record_device_loss(self, "vkQueueSubmit of queued work");
             }
             return Err(format!("vkQueueSubmit failed with {error:?}"));
         }
@@ -373,7 +373,7 @@ impl Gpu {
         // every borrowed slice lives across the call.
         let result = unsafe { self.device.queue_submit(*queue, &[submit], fence) };
         if matches!(result, Err(vk::Result::ERROR_DEVICE_LOST)) {
-            crate::swapchain::record_device_loss(self);
+            crate::swapchain::record_device_loss(self, "vkQueueSubmit of a presentation");
         }
         result.map_err(|error| format!("vkQueueSubmit failed with {error:?}"))
     }
@@ -407,7 +407,7 @@ impl Gpu {
             )?;
             if let Err(error) = unsafe { self.device.queue_submit(*queue, &[submit], fence) } {
                 if error == vk::Result::ERROR_DEVICE_LOST {
-                    crate::swapchain::record_device_loss(self);
+                    crate::swapchain::record_device_loss(self, "vkQueueSubmit of an acquire recovery");
                 }
                 return Err(format!("vkQueueSubmit acquire recovery failed: {error:?}"));
             }
@@ -461,7 +461,7 @@ impl Gpu {
                 api.queue_present(*queue, &info)
             });
         if matches!(result, Err(vk::Result::ERROR_DEVICE_LOST)) {
-            crate::swapchain::record_device_loss(self);
+            crate::swapchain::record_device_loss(self, "vkQueuePresentKHR");
         }
         result
     }
@@ -497,7 +497,7 @@ impl Gpu {
     ) -> Result<T, String> {
         result.map_err(|error| {
             if error == vk::Result::ERROR_DEVICE_LOST {
-                crate::swapchain::record_device_loss(self);
+                crate::swapchain::record_device_loss(self, operation);
             }
             format!("{operation} failed with {error:?}")
         })

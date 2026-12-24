@@ -281,6 +281,12 @@ impl Gpu {
                 .expect("deferred transfers")
                 .push_back(batch),
             Err(error) => {
+                if error == vk::Result::ERROR_DEVICE_LOST {
+                    crate::swapchain::record_device_loss(
+                        self,
+                        "vkQueueSubmit of deferred texture transfers",
+                    );
+                }
                 trace(format!(
                     "deferred texture transfers failed to submit with {error:?}: the textures \
                      they fill keep whatever they held"
