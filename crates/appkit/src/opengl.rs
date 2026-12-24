@@ -2224,6 +2224,8 @@ pub fn present_single_buffered() {
 /// `-flushBuffer`: put the frame `receiver` drew on the screen, whichever
 /// context is current.
 unsafe extern "C" fn flush_buffer(receiver: Id, _sel: Sel) {
+    #[cfg(target_os = "linux")]
+    darwin::placement::frame();
     let guest = CURRENT.get();
     if guest == receiver {
         restore_current_drawable(receiver);

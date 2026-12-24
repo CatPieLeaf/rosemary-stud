@@ -91,6 +91,11 @@ impl PipelineCache {
         let spawned = std::thread::Builder::new()
             .name("metal:pipeline-cache".to_owned())
             .spawn(move || {
+                // SAFETY: names the calling thread; a refusal leaves its priority alone.
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, 19)
+                };
                 self.save(device);
                 self.saving.store(false, Ordering::Release);
             });

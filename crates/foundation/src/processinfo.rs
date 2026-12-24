@@ -86,7 +86,7 @@ unsafe extern "C" fn at_least_version(
 }
 
 unsafe extern "C" fn processor_count(_receiver: Id, _sel: Sel) -> usize {
-    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+    darwin::sysctl::ncpu() as usize
 }
 
 /// `-physicalMemory`, in bytes.

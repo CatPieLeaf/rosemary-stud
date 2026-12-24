@@ -880,6 +880,9 @@ pub unsafe extern "C" fn yield_np() -> i32 {
     unsafe { libc::sched_yield() }
 }
 
+/// Threads at or past this niceness do not hold frames up.
+pub(crate) const BACKGROUND_NICE: i32 = 10;
+
 #[static_init::dynamic]
 static PIN_PERFORMANCE_CORES: bool =
     std::env::var_os("ROSEMARY_PIN_PERFORMANCE_CORES").is_some_and(|value| value != "0");
@@ -907,7 +910,7 @@ pub unsafe extern "C" fn set_qos_class_self_np(class: u32, relative: i32) -> i32
     // `None` for the two classes above the default: recognised, so not an error, but
     // nothing a host can apply.
     let nice = match class {
-        QOS_CLASS_BACKGROUND => Some(10),
+        QOS_CLASS_BACKGROUND => Some(BACKGROUND_NICE),
         QOS_CLASS_UTILITY => Some(5),
         QOS_CLASS_DEFAULT | QOS_CLASS_UNSPECIFIED => Some(0),
         QOS_CLASS_USER_INITIATED | QOS_CLASS_USER_INTERACTIVE => None,

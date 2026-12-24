@@ -857,8 +857,10 @@ fn hostname() -> String {
         .into_owned()
 }
 
-pub(crate) fn ncpu() -> u32 {
-    std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
+pub fn ncpu() -> u32 {
+    // Kept, as the host answers for the calling thread, which `placement` may confine.
+    static COUNT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get() as u32))
 }
 
 /// Every processor the machine has, online or not.
@@ -871,8 +873,11 @@ pub(crate) fn configured_cpus() -> u32 {
 /// Cores, as opposed to SMT threads. A host that cannot tell the two apart
 /// answers what a machine without SMT would.
 pub(crate) fn physical_cpus() -> u32 {
-    let logical = ncpu();
-    starnix::system::physical_cores().map_or(logical, |cores| cores.min(logical))
+    static COUNT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let logical = ncpu();
+        starnix::system::physical_cores().map_or(logical, |cores| cores.min(logical))
+    })
 }
 
 #[cfg(target_os = "macos")]

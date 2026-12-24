@@ -556,6 +556,8 @@ pub(crate) fn submit(drawable: Id) -> bool {
     else {
         return false;
     };
+    #[cfg(target_os = "linux")]
+    darwin::placement::frame();
     slot.submit()
 }
 

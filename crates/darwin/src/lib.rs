@@ -93,6 +93,8 @@ pub mod poll;
 pub mod printf_l;
 pub mod process;
 pub mod progname;
+#[cfg(target_os = "linux")]
+pub mod placement;
 pub mod pthread;
 pub mod notify;
 pub mod random;
