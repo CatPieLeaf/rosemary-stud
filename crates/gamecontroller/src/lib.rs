@@ -271,21 +271,37 @@ fn make_direction(controller: *mut Controller, kind: DirectionKind) -> Id {
     direction as Id
 }
 
-fn make_extended(controller: *mut Controller, class: &'static Class) -> Id {
+/// The SDL buttons behind `buttonA`, `buttonB`, `buttonX` and `buttonY`. SDL
+/// numbers face buttons by position; macOS names a Switch pad's by the printed
+/// letter, which sits opposite to an Xbox pad's.
+fn face_buttons(identity: &sdl3::GamepadIdentity) -> [i32; 4] {
+    use sdl3::gamepad_button::{EAST, NORTH, SOUTH, WEST};
+    match apple_category(identity) {
+        Some(category::SWITCH_PRO | category::JOYCON_PAIR) => [EAST, SOUTH, NORTH, WEST],
+        _ => [SOUTH, EAST, WEST, NORTH],
+    }
+}
+
+fn make_extended(
+    controller: *mut Controller,
+    class: &'static Class,
+    identity: &sdl3::GamepadIdentity,
+) -> Id {
     // SAFETY: `ExtendedGamepad` is the registered layout.
     let profile = unsafe { allocate::<ExtendedGamepad>(class) };
     if profile.is_null() {
         return std::ptr::null_mut();
     }
     let button = |index| make_input(controller, button_class(), Source::Button(index));
+    let [a, b, x, y] = face_buttons(identity);
     // SAFETY: a fresh instance.
     unsafe {
         (*profile).controller = controller;
         (*profile).handler = 0;
-        (*profile).button_a = button(sdl3::gamepad_button::SOUTH);
-        (*profile).button_b = button(sdl3::gamepad_button::EAST);
-        (*profile).button_x = button(sdl3::gamepad_button::WEST);
-        (*profile).button_y = button(sdl3::gamepad_button::NORTH);
+        (*profile).button_a = button(a);
+        (*profile).button_b = button(b);
+        (*profile).button_x = button(x);
+        (*profile).button_y = button(y);
         (*profile).left_shoulder = button(sdl3::gamepad_button::LEFT_SHOULDER);
         (*profile).right_shoulder = button(sdl3::gamepad_button::RIGHT_SHOULDER);
         (*profile).left_trigger = make_input(
@@ -470,7 +486,7 @@ fn make_controller(
         (*controller).id = id;
         (*controller).gamepad = gamepad as usize;
         (*controller).player_index = -1;
-        (*controller).extended = make_extended(controller, profile_class);
+        (*controller).extended = make_extended(controller, profile_class, identity);
         (*controller).vendor_name = vendor_name;
         (*controller).product_category = foundation::string::from_str(category.unwrap_or(name));
         (*controller).motion = std::ptr::null_mut();
@@ -1350,6 +1366,19 @@ mod tests {
             name: name.to_string(),
             vendor,
             real_type,
+        }
+    }
+
+    #[test]
+    fn switch_pads_name_face_buttons_by_their_printed_letter() {
+        use sdl3::gamepad_button::{EAST, NORTH, SOUTH, WEST};
+        use sdl3::gamepad_type as t;
+        let faces = |kind| face_buttons(&identity("pad", 0, kind));
+        for kind in [t::NINTENDO_SWITCH_PRO, t::NINTENDO_SWITCH_JOYCON_PAIR] {
+            assert_eq!(faces(kind), [EAST, SOUTH, NORTH, WEST]);
+        }
+        for kind in [t::XBOXONE, t::PS5, t::NINTENDO_SWITCH_JOYCON_LEFT] {
+            assert_eq!(faces(kind), [SOUTH, EAST, WEST, NORTH]);
         }
     }
 
