@@ -354,8 +354,12 @@ fn schedule(handle: u64) {
         }
         return;
     }
+    // A worker counts itself idle before it sleeps, under this lock.
+    let idle = state.idle > 0;
     drop(state);
-    pool.wake.notify_one();
+    if idle {
+        pool.wake.notify_one();
+    }
 }
 
 /// How long an idle worker waits before retiring.

@@ -1,10 +1,12 @@
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use super::block;
 use super::object::{self, Function, Header, Kind};
 use super::queue;
 use super::time;
+use crate::wait_word::{self, Scope, WakeCount};
 
 /// What a group runs when it empties: a queue and the work to put on it.
 enum Notify {
@@ -52,17 +54,13 @@ pub struct Semaphore {
     /// protocol's.
     #[allow(dead_code)]
     header: Header,
-    state: Mutex<SemaphoreState>,
-    signalled: Condvar,
-}
-
-struct SemaphoreState {
     /// Darwin's value: negative is the number of threads waiting.
-    value: i64,
-    /// Signals owed to waiters and not yet claimed. The value alone cannot say
-    /// which waiter a signal was for: with two waiting it goes from -2 to -1, and
-    /// a woken waiter that read that as "not mine" slept through its own signal.
-    wakeups: u64,
+    value: AtomicI64,
+    /// Signals owed to waiters and not yet claimed, and the word they sleep on. The
+    /// value alone cannot say which waiter a signal was for: with two waiting it goes
+    /// from -2 to -1, and a woken waiter that read that as "not mine" slept through
+    /// its own signal.
+    wakeups: AtomicU32,
 }
 
 /// # Safety
@@ -322,8 +320,8 @@ pub unsafe extern "C" fn semaphore_create(value: i64) -> u64 {
     }
     Box::into_raw(Box::new(Semaphore {
         header: Header::new(Kind::Semaphore),
-        state: Mutex::new(SemaphoreState { value, wakeups: 0 }),
-        signalled: Condvar::new(),
+        value: AtomicI64::new(value),
+        wakeups: AtomicU32::new(0),
     })) as u64
 }
 
@@ -336,15 +334,15 @@ pub unsafe extern "C" fn semaphore_signal(handle: u64) -> i64 {
     let Some(s) = (unsafe { semaphore(handle) }) else {
         return 0;
     };
-    let mut state = s.state.lock().unwrap_or_else(|e| e.into_inner());
-    let woke = state.value < 0;
-    state.value += 1;
-    if woke {
-        state.wakeups += 1;
-        drop(state);
-        s.signalled.notify_one();
+    if s.value.fetch_add(1, Ordering::Release) >= 0 {
+        return 0;
     }
-    woke as i64
+    s.wakeups.fetch_add(1, Ordering::Release);
+    if wait_word::may_have_waiters(&s.wakeups, Scope::Private) {
+        // SAFETY: the word lives as long as the semaphore, which the caller holds.
+        let _ = unsafe { wait_word::wake_u32(&s.wakeups, WakeCount::One, Scope::Private) };
+    }
+    1
 }
 
 /// `long dispatch_semaphore_wait(dispatch_semaphore_t, dispatch_time_t)`.
@@ -356,48 +354,40 @@ pub unsafe extern "C" fn semaphore_wait(handle: u64, timeout: u64) -> i64 {
     let Some(s) = (unsafe { semaphore(handle) }) else {
         return 0;
     };
-    let mut state = s.state.lock().unwrap_or_else(|e| e.into_inner());
-    state.value -= 1;
-    if state.value >= 0 {
+    if s.value.fetch_sub(1, Ordering::Acquire) > 0 {
         return 0;
     }
-    // Outside the lock, so a signaller is not held up by the hook. This waiter
-    // is already counted, and a signal meanwhile leaves a wakeup for it.
-    drop(state);
-    crate::idle::reached(crate::idle::Idle::Wait);
-    let mut state = s.state.lock().unwrap_or_else(|e| e.into_inner());
+    let claim = |n: u32| n.checked_sub(1);
     loop {
-        if state.wakeups > 0 {
-            state.wakeups -= 1;
+        if s.wakeups
+            .try_update(Ordering::Acquire, Ordering::Relaxed, claim)
+            .is_ok()
+        {
             return 0;
         }
-        match time::remaining(timeout) {
-            None => {
-                state = s.signalled.wait(state).unwrap_or_else(|e| e.into_inner());
+        let left = time::remaining(timeout);
+        if left == Some(0) {
+            // Withdrawn only while a waiter is still counted. Otherwise a signal has
+            // counted this one already, and its wakeup is on the way.
+            if s.value
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                    (value < 0).then(|| value + 1)
+                })
+                .is_ok()
+            {
+                return 1;
             }
-            Some(0) => break,
-            Some(left) => {
-                let (next, expired) = s
-                    .signalled
-                    .wait_timeout(state, std::time::Duration::from_nanos(left))
-                    .unwrap_or_else(|e| e.into_inner());
-                state = next;
-                if expired.timed_out() && state.wakeups == 0 {
-                    break;
-                }
-            }
+            std::hint::spin_loop();
+            continue;
         }
+        // SAFETY: as in `semaphore_signal`. However the wait ends, the count tells.
+        let _ = unsafe { wait_word::wait_u32(&s.wakeups, 0, left, Scope::Private) };
     }
-    // Checked under the same lock a signal takes, so no wakeup is owed to this
-    // waiter: withdrawing it leaves every signal for someone still waiting.
-    state.value += 1;
-    1
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// Counts into whatever `AtomicU32` the caller passed as its context, so each
     /// test owns its own counter and the suite can run in parallel.

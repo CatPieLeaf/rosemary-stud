@@ -84,7 +84,7 @@ fn parked_slot(word: &AtomicU32) -> &'static AtomicU32 {
 /// compares the word mean one of them always sees the other. Shared words can
 /// have waiters in other processes, which are not counted.
 #[cfg(target_os = "linux")]
-pub(crate) fn may_have_waiters(word: &AtomicU32, scope: Scope) -> bool {
+pub fn may_have_waiters(word: &AtomicU32, scope: Scope) -> bool {
     use std::sync::atomic::{Ordering, fence};
     if scope == Scope::Shared {
         return true;
@@ -94,7 +94,7 @@ pub(crate) fn may_have_waiters(word: &AtomicU32, scope: Scope) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn may_have_waiters(_word: &AtomicU32, _scope: Scope) -> bool {
+pub fn may_have_waiters(_word: &AtomicU32, _scope: Scope) -> bool {
     true
 }
 
