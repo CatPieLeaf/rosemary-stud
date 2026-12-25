@@ -37,12 +37,15 @@ pub fn frame() {
         && MAIN.with(|main| *main)
     {
         // SAFETY: takes nothing and returns a processor's number.
-        let cpu = unsafe { libc::sched_getcpu() };
+        let mut cpu = unsafe { libc::sched_getcpu() };
         if !layout.main.contains(&(cpu as usize)) {
             // The thread itself does this, so nothing it starts can inherit the core.
             confine(std::process::id(), &layout.main);
             confine(std::process::id(), &layout.all);
+            // SAFETY: as above.
+            cpu = unsafe { libc::sched_getcpu() };
         }
+        crate::scout::frame(cpu as usize);
     }
 }
 
@@ -207,7 +210,9 @@ fn run(auto: bool) {
         return;
     };
     let layout = LAYOUT.get_or_init(|| layout);
-    let result = auto.then(|| Saved::new(layout));
+    // The scout needs the core, so there is nothing to compare where it runs.
+    let scouted = crate::scout::start(&layout.main);
+    let result = (auto && !scouted).then(|| Saved::new(layout));
     let mut settled = match &result {
         None => Some(Arrangement::Reserved),
         Some(saved) => saved.read(),
@@ -313,6 +318,7 @@ fn arrange(layout: &Layout, arrangement: Arrangement) {
     let reserved =
         arrangement == Arrangement::Reserved && affinity(main).as_ref() == Some(&layout.all);
     RESERVED.store(reserved, Ordering::Release);
+    crate::scout::set_active(reserved);
 }
 
 fn affinity(thread: u32) -> Option<Cpus> {
@@ -330,7 +336,7 @@ fn affinity(thread: u32) -> Option<Cpus> {
     )
 }
 
-fn confine(thread: u32, cpus: &Cpus) {
+pub(crate) fn confine(thread: u32, cpus: &Cpus) {
     // SAFETY: an all-zero set is an empty one.
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     for &cpu in cpus.iter().filter(|&&cpu| cpu < libc::CPU_SETSIZE as usize) {

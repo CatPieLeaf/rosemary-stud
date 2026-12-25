@@ -103,6 +103,8 @@ pub mod rlimit;
 pub mod rosemary;
 pub mod sandbox;
 pub mod sched;
+#[cfg(target_os = "linux")]
+mod scout;
 pub mod select;
 pub mod shm;
 pub mod signal;
