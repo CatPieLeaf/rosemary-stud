@@ -62,6 +62,19 @@ fn inline_count_in<'a>(object: Id, class: &crate::class::Class) -> Option<&'a At
     Some(unsafe { &*((object as *mut u8).add(offset) as *const AtomicUsize) })
 }
 
+/// The count of an object of a class that keeps it in the instance, found from the
+/// object's class pointer alone. None says nothing: the long way decides.
+#[inline(always)]
+fn own_count<'a>(object: Id) -> Option<&'a AtomicUsize> {
+    if crate::debug::enabled() {
+        return None;
+    }
+    // SAFETY: a live object starts with its class pointer. A class is an object too,
+    // and its metaclass keeps no count.
+    let class = crate::class::in_arena(unsafe { *(object as *const *const crate::class::Class) })?;
+    inline_count_in(object, class)
+}
+
 /// Where an inline count is put once `-dealloc` is due, so that references
 /// taken and dropped inside it never look like the last one again. Above any
 /// count an immortal object reaches from `usize::MAX / 2`.
@@ -145,6 +158,10 @@ pub fn retain(object: Id) -> Id {
     if object.is_null() {
         return object;
     }
+    if let Some(word) = own_count(object) {
+        retain_inline(object, word);
+        return object;
+    }
     crate::debug::validate(object, "retain");
     if crate::class::is_known(object as *const crate::class::Class) {
         return object;
@@ -204,6 +221,12 @@ pub fn release(object: Id) {
     if object.is_null() {
         return;
     }
+    if let Some(word) = own_count(object) {
+        if release_inline(word) {
+            last_release(object);
+        }
+        return;
+    }
     crate::debug::validate(object, "release");
     if crate::class::is_known(object as *const crate::class::Class) {
         return;
@@ -214,7 +237,7 @@ pub fn release(object: Id) {
     }
     if let Some(word) = inline_count(object) {
         if release_inline(word) {
-            deallocate(object);
+            last_release(object);
         }
         return;
     }
@@ -236,7 +259,7 @@ pub fn release(object: Id) {
             None => {}
         }
     }
-    deallocate(object);
+    last_release(object);
 }
 
 /// The current reference count, as `-retainCount` reports it.
@@ -270,8 +293,31 @@ pub(crate) fn forget_count(object: Id) {
     counts(object).remove(&(object as usize));
 }
 
+static LAST_RELEASE: OnceLock<fn(Id) -> bool> = OnceLock::new();
+
+/// Has `hook` take the instances of [`crate::class::Class::bury`]'s classes when their
+/// last reference goes. One it returns true for is its own to [`deallocate`] later.
+pub fn on_last_release(hook: fn(Id) -> bool) {
+    let _ = LAST_RELEASE.set(hook);
+}
+
+fn last_release(object: Id) {
+    // SAFETY: the object is live until it is deallocated.
+    if unsafe { crate::object::class_of(object) }.is_some_and(|class| class.is_buried())
+        && let Some(hook) = LAST_RELEASE.get()
+    {
+        // Nobody may find it again, whenever its memory goes.
+        clear_weak_references(object);
+        if hook(object) {
+            return;
+        }
+    }
+    deallocate(object);
+}
+
+/// Runs an object's `dealloc`, once nothing refers to it.
 /// Send `-dealloc` if there is one, then give the memory back.
-fn deallocate(object: Id) {
+pub fn deallocate(object: Id) {
     crate::debug::begin_deallocation(object);
     clear_weak_references(object);
     let dealloc = crate::sel::get("dealloc");

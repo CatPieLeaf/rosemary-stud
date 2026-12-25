@@ -133,6 +133,8 @@ struct ClassData {
     /// or zero for a class whose instances are counted in [`crate::arc`]'s
     /// table. See [`Class::count_inline`].
     inline_count: AtomicUsize,
+    /// Whether instances go to [`crate::arc::on_last_release`]'s hook before they are freed.
+    buried: AtomicBool,
 }
 
 /// The header words of a compiled `objc_class` before [`adopt_pair`] took
@@ -256,6 +258,15 @@ fn forget_outside(class: &'static Class) {
         .remove(&p);
 }
 
+/// The class at `p` if it is one of the runtime's own arena, by arithmetic alone.
+#[inline]
+pub(crate) fn in_arena<'a>(p: *const Class) -> Option<&'a Class> {
+    let built = BUILT.load(Ordering::Acquire);
+    let offset = (p as usize).wrapping_sub(ARENA.load(Ordering::Relaxed));
+    // SAFETY: a whole slot below the built count holds a class, which is never freed.
+    (offset < built * CLASS_STRIDE && offset.is_multiple_of(CLASS_STRIDE)).then(|| unsafe { &*p })
+}
+
 /// Whether `p` is a class this runtime built.
 pub fn is_known(p: *const Class) -> bool {
     if p.is_null() {
@@ -329,6 +340,7 @@ impl Class {
             compiled: None,
             lazy_name: OnceLock::new(),
             inline_count: AtomicUsize::new(0),
+            buried: AtomicBool::new(false),
         };
         match at {
             // SAFETY: the caller's obligation.
@@ -493,6 +505,17 @@ impl Class {
         self.data()
             .inline_count
             .store(size - size_of::<usize>(), Ordering::Release);
+    }
+
+    /// Has instances of the class, and of those made under it later, handed to
+    /// [`crate::arc::on_last_release`]'s hook when their last reference goes.
+    pub fn bury(&self) {
+        self.data().buried.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_buried(&self) -> bool {
+        self.data().buried.load(Ordering::Acquire)
     }
 
     /// The offset [`Class::count_inline`] set for this class or the
@@ -1050,6 +1073,9 @@ unsafe fn pair(
     // becomes a subclass of its own - as KVO makes - keeps its count in place.
     if let Some(offset) = superclass.and_then(|s| s.inline_count_offset()) {
         class.data().inline_count.store(offset, Ordering::Release);
+    }
+    if superclass.is_some_and(|s| s.is_buried()) {
+        class.bury();
     }
 
     // The metaclass's superclass is the superclass's metaclass, and a root
