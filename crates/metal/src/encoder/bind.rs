@@ -386,7 +386,7 @@ impl Encoder {
             return gpu.null_descriptors.then_some((std::ptr::null_mut(), 0));
         }
         let id = argument::resolve(token, kind, gpu)?;
-        self.command().retain(id);
+        // The command buffer's epoch keeps it from here on.
         objc::arc::release(id);
         let offset = if kind == Kind::Buffer {
             let offset = unsafe { record.add(1).read_unaligned() };

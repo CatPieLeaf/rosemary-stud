@@ -15,25 +15,16 @@
 //! bytes it passed, a reference to an object it named - is settled on its own
 //! thread, when the op is made.
 
+use super::tape::Tape;
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicU64;
 use std::sync::{Once, OnceLock};
-
-/// Ops handed over at a time. Large enough that the queue's lock is rare,
-/// small enough that the recorder starts while the guest is still encoding.
-const CHUNK_OPS: usize = 512;
 
 /// Chunks which may wait for the recorder before the guest waits for it.
 const BACKLOG: usize = 256;
 
 /// Emptied op buffers kept for the next chunks.
 const SPARE_CHUNKS: usize = 64;
-
-/// How many times an idle recorder looks for more work before it sleeps. The
-/// guest's next chunk is usually microseconds away, and waking a sleeping
-/// thread costs the guest a system call.
-const IDLE_SPINS: u32 = 2000;
 
 /// `ROSEMARY_METAL_RECORDER_THREAD`: whether encoders record on a thread of
 /// their own. On unless it is `0`, or the host has too few processors for the
@@ -197,7 +188,7 @@ impl Op {
 
 /// What a guest thread did at `-commit` for the recorder to finish with.
 pub(super) struct CommitPacket {
-    pub kept: Vec<OwnedObjcRef>,
+    pub epoch: Option<crate::graveyard::Epoch>,
     pub arena: UploadArena,
     pub carried: Vec<Carried>,
     pub scheduled_handlers: Vec<OwnedBlock>,
@@ -208,7 +199,7 @@ pub(super) struct CommitPacket {
 /// Ops of one command buffer, and its commit if they end with it.
 struct Chunk {
     command: OwnedObjcRef,
-    ops: Vec<Op>,
+    ops: Tape,
     commit: Option<Box<CommitPacket>>,
 }
 
@@ -218,15 +209,13 @@ pub(crate) struct Recorder {
     state: Mutex<State>,
     ready: Condvar,
     settled: Condvar,
-    /// Tickets of the chunks handed over, for an idle recorder to watch.
-    published: AtomicU64,
     started: OnceLock<()>,
 }
 
 #[derive(Default)]
 struct State {
     chunks: VecDeque<Chunk>,
-    spare: Vec<Vec<Op>>,
+    spare: Vec<Tape>,
     published: u64,
     done: u64,
     /// The ticket of the last chunk which ended with a commit.
@@ -244,56 +233,14 @@ std::thread_local! {
     static IS_RECORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// How many spins one [`rest`] lasts as long as.
-const REST_SPINS: u32 = 8;
-
-/// Rests the processor until `word` is written to or `REST_SPINS` spins' time passes,
-/// where it can (`umwait`): as quick to notice a change as spinning, without
-/// taking the core's units from its other hardware thread or heating it. False where it
-/// cannot.
-fn rest(word: &AtomicU64, seen: u64) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
-        #[static_init::dynamic]
-        static CAN: bool = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ecx & 1 << 5 != 0;
-        // A pause takes about 150 on the processors which have this.
-        const CYCLES: u64 = 150 * REST_SPINS as u64;
-        if !*CAN {
-            return false;
-        }
-        // SAFETY: `umonitor` watches the line of a live word and `umwait` ends by itself
-        // at the deadline; both exist where the processor says so.
-        unsafe {
-            std::arch::asm!("umonitor {}", in(reg) word.as_ptr(), options(nostack, preserves_flags));
-            if word.load(Ordering::Acquire) <= seen {
-                let until = _rdtsc() + CYCLES;
-                std::arch::asm!(
-                    "umwait {:e}",
-                    in(reg) 0,
-                    in("eax") until as u32,
-                    in("edx") (until >> 32) as u32,
-                    options(nostack),
-                );
-            }
-        }
-        true
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (word, seen);
-        false
-    }
-}
-
 impl Recorder {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("Metal recorder")
     }
 
-    fn fresh_ops(&self) -> Vec<Op> {
+    fn fresh_ops(&self) -> Tape {
         let spare = self.lock().spare.pop();
-        spare.unwrap_or_else(|| Vec::with_capacity(CHUNK_OPS))
+        spare.unwrap_or_else(Tape::with_room)
     }
 
     /// Hand `chunk` over, answering its ticket.
@@ -326,7 +273,6 @@ impl Recorder {
         stats::peak(Counter::RecorderBacklog, state.chunks.len() as u64);
         let sleeping = state.sleeping;
         drop(state);
-        self.published.store(ticket, Ordering::Release);
         if sleeping {
             self.ready.notify_one();
         }
@@ -384,15 +330,6 @@ impl Recorder {
         IS_RECORDER.set(true);
         let mut done = 0;
         loop {
-            let mut spins = 0;
-            while spins < IDLE_SPINS && self.published.load(Ordering::Acquire) <= done {
-                if rest(&self.published, done) {
-                    spins += REST_SPINS;
-                } else {
-                    std::hint::spin_loop();
-                    spins += 1;
-                }
-            }
             let mut state = self.lock();
             let mut chunk = loop {
                 if let Some(chunk) = state.chunks.pop_front() {
@@ -407,7 +344,7 @@ impl Recorder {
                 // The last reference to an object may go here, and run the
                 // guest's `dealloc`.
                 let _darwin = darwin::tls::DarwinThread::enter();
-                run(chunk.command.as_id(), chunk.ops.drain(..));
+                run(chunk.command.as_id(), chunk.ops.drain());
                 if let Some(packet) = chunk.commit.take() {
                     finish_recording(chunk.command.as_id(), *packet);
                 }
@@ -416,7 +353,7 @@ impl Recorder {
             done += 1;
             let mut state = self.lock();
             state.done = done;
-            if chunk.ops.capacity() >= CHUNK_OPS && state.spare.len() < SPARE_CHUNKS {
+            if chunk.ops.has_room() && state.spare.len() < SPARE_CHUNKS {
                 state.spare.push(chunk.ops);
             }
             if state.waiting > 0 {
@@ -490,8 +427,6 @@ pub(crate) struct CommandObject {
 impl CommandObject {
     pub(super) fn new(recorder: CommandBuffer) -> Self {
         let deferred = !recorder.secondary && enabled();
-        let room = RETAINED_LAST.load(Ordering::Relaxed);
-        let room = if recorder.secondary { 0 } else { room };
         Self {
             handle: CommandHandle {
                 gpu: recorder.gpu,
@@ -501,11 +436,10 @@ impl CommandObject {
                 deferred,
                 ops: match deferred {
                     true => recorder.gpu.recorder.fresh_ops(),
-                    false => Vec::new(),
+                    false => Tape::default(),
                 },
                 ticket: 0,
-                kept: Vec::with_capacity(room),
-                kept_set: AddressSet::with_capacity_and_hasher(room, Default::default()),
+                epoch: None,
                 arena: UploadArena::default(),
                 scheduled_handlers: Vec::new(),
                 completed_handlers: Vec::new(),
@@ -515,11 +449,6 @@ impl CommandObject {
         }
     }
 }
-
-/// How many objects the last committed command buffer kept: a game's frames
-/// are alike, so the next one starts with room for as many rather than
-/// growing its list and set from nothing again.
-static RETAINED_LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The guest's half of a command buffer. Metal has one thread at a time use a
 /// command buffer and its encoders.
@@ -532,13 +461,11 @@ pub(super) struct CommandHandle {
     pub recording: bool,
     /// Whether encoders made now record on the recorder thread.
     deferred: bool,
-    ops: Vec<Op>,
+    ops: Tape,
     /// The last chunk of this command buffer handed over.
     ticket: u64,
-    /// Objects the guest bound or named, retained until the work completes.
-    /// Each is retained once however often it is bound.
-    pub kept: Vec<OwnedObjcRef>,
-    kept_set: AddressSet,
+    /// Keeps every resource the command may name, from its first encoder on.
+    pub epoch: Option<crate::graveyard::Epoch>,
     /// Upload memory filled on the guest's thread.
     pub arena: UploadArena,
     pub scheduled_handlers: Vec<OwnedBlock>,
@@ -559,22 +486,18 @@ impl CommandHandle {
         }
     }
 
-    pub fn keep(&mut self, object: Id) {
-        if !object.is_null() && self.kept_set.insert(object as usize) {
-            self.kept.push(OwnedObjcRef::retain(object));
-        }
-    }
-
     #[inline]
     fn push(&mut self, command: Id, op: Op) {
         self.ops.push(op);
-        if self.ops.len() >= CHUNK_OPS {
+        if self.ops.is_full() {
             self.hand_over(command);
         }
     }
 
-    /// Hand over the ops made so far, so that none wait on a command buffer
-    /// the guest may never commit.
+    /// Hand over the ops made so far: once a tape is full, or something waits for
+    /// them. An encoder's end is no reason. Each handing over may wake the recorder,
+    /// and one that polls for the next instead keeps a core busy, which takes
+    /// power and so speed from the guest's own thread.
     fn hand_over(&mut self, command: Id) {
         if self.ops.is_empty() {
             return;
@@ -590,8 +513,6 @@ impl CommandHandle {
     /// Finish recording with `packet`, behind every command buffer committed
     /// before this one.
     pub fn commit(&mut self, command: Id, packet: CommitPacket) {
-        RETAINED_LAST.store(packet.kept.len(), Ordering::Relaxed);
-        self.kept_set.clear();
         if !enabled() {
             return finish_recording(command, packet);
         }
@@ -650,7 +571,6 @@ struct Bound {
     samplers: [[Id; SLOTS]; STAGES],
     render_pipeline: Id,
     depth_stencil: Id,
-    index_buffer: Id,
 }
 
 impl Bound {
@@ -660,7 +580,6 @@ impl Bound {
         samplers: [[std::ptr::null_mut(); SLOTS]; STAGES],
         render_pipeline: std::ptr::null_mut(),
         depth_stencil: std::ptr::null_mut(),
-        index_buffer: std::ptr::null_mut(),
     };
 }
 
@@ -688,6 +607,9 @@ impl EncoderHandle {
     pub fn vend(command: Id, begin: Op) -> Id {
         // SAFETY: a command buffer of this crate's, called by the guest.
         let handle = unsafe { CommandHandle::of(command) };
+        handle
+            .epoch
+            .get_or_insert_with(crate::graveyard::Epoch::open);
         let here = if handle.deferred {
             handle.push(command, begin);
             None
@@ -708,11 +630,6 @@ impl EncoderHandle {
     /// The encoder behind an object made after [`record_here`].
     pub fn here(&mut self) -> &mut Encoder {
         self.here.as_mut().expect("recorded on this thread")
-    }
-
-    pub fn keep(&mut self, object: Id) {
-        // SAFETY: the command buffer this encoder retains.
-        unsafe { CommandHandle::of(self.command) }.keep(object);
     }
 
     /// Copy `bytes` into upload memory which lives until the work completes.
@@ -768,10 +685,6 @@ impl EncoderHandle {
 
     pub fn end(&mut self) {
         self.emit(Op::End);
-        if self.here.is_none() {
-            // SAFETY: as above.
-            unsafe { CommandHandle::of(self.command) }.hand_over(self.command);
-        }
     }
 
     #[inline]
@@ -783,12 +696,11 @@ impl EncoderHandle {
             offset,
         };
         let Some(slot) = self.bound.buffers[stage].get_mut(index as usize) else {
-            // No slot the encoder tracks, but Metal retains it all the same.
-            return self.keep(buffer);
+            // No slot the encoder tracks.
+            return;
         };
         let (bound, at) = std::mem::replace(slot, (buffer, offset));
         if buffer.is_null() || bound != buffer {
-            self.keep(buffer);
             self.emit(op);
         } else if at != offset {
             self.emit(Op::SetBufferOffset {
@@ -829,7 +741,6 @@ impl EncoderHandle {
         {
             return;
         }
-        self.keep(texture);
         self.emit(Op::SetTexture {
             stage: stage as u8,
             index: index.min(u64::from(u32::MAX)) as u32,
@@ -844,7 +755,6 @@ impl EncoderHandle {
         {
             return;
         }
-        self.keep(sampler);
         self.emit(Op::SetSampler {
             stage: stage as u8,
             index: index.min(u64::from(u32::MAX)) as u32,
@@ -858,13 +768,13 @@ impl EncoderHandle {
         }
         // SAFETY: a render pipeline of this crate's, or null.
         if !pipeline.is_null()
+            && crate::pipeline::any_argument_buffers()
             && unsafe { object::body_ref::<RenderPipeline>(pipeline) }
                 .layouts
                 .reads_argument_buffers()
         {
             self.record_rest_here();
         }
-        self.keep(pipeline);
         self.emit(Op::SetRenderPipeline(pipeline));
     }
 
@@ -872,7 +782,6 @@ impl EncoderHandle {
         if std::mem::replace(&mut self.bound.depth_stencil, state) == state {
             return;
         }
-        self.keep(state);
         self.emit(Op::SetDepthStencil(state));
     }
 
@@ -881,18 +790,14 @@ impl EncoderHandle {
         if draw.buffer.is_null() {
             return;
         }
-        if std::mem::replace(&mut self.bound.index_buffer, draw.buffer) != draw.buffer {
-            self.keep(draw.buffer);
-        }
         self.emit(Op::DrawIndexed(draw));
     }
 }
 
 /// `-[MTLCommandEncoder dealloc]`.
 ///
-/// An encoder binds nothing of its own: the command buffer keeps every
-/// resource bound through it, because that is the object whose recording still
-/// refers to them. What is left is the reference to that command buffer.
+/// An encoder binds nothing of its own: the command buffer's epoch keeps every
+/// resource bound through it. What is left is the reference to that command buffer.
 pub(super) unsafe extern "C" fn encoder_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };

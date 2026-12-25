@@ -147,7 +147,6 @@ pub(super) unsafe extern "C" fn draw_primitives_indirect(
     }
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(indirect);
     encoder.call(move |encoder| {
         // FIXME (ACCURACY): the base instance is in device memory, so the
         // check a stepped vertex layout needs on it is made against zero.
@@ -182,8 +181,6 @@ pub(super) unsafe extern "C" fn draw_indexed_primitives_indirect(
     }
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(index_buffer);
-    encoder.keep(indirect);
     encoder.call(move |encoder| {
         // FIXME (ACCURACY): as for `-drawPrimitives:indirectBuffer:`.
         encoder.note_buffer_read(index_buffer);

@@ -83,42 +83,108 @@ impl StaleRanges {
     }
 }
 
-/// Managed buffers with a stale range, keyed by their device, each retained
-/// until a commit carries the range over.
-static MODIFIED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// A range of a buffer the program changed, as it said so.
+pub(crate) struct Modified {
+    gpu: usize,
+    buffer: usize,
+    start: u64,
+    end: u64,
+}
 
-/// Mark `start..end` of a managed buffer as written by the CPU.
+/// What the program changed since the last commit. Written on its rendering thread,
+/// which only notes the range: the buffer is looked at when the changes are carried.
+static MODIFIED: Mutex<Vec<Modified>> = Mutex::new(Vec::new());
+
+/// The device whose managed buffers have a copy of their own: none, one, or several.
+static MIRRORED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const SEVERAL: usize = usize::MAX;
+
+fn note_mirrored(gpu: &Gpu) {
+    use std::sync::atomic::Ordering;
+    let key = std::ptr::from_ref(gpu) as usize;
+    let _ = MIRRORED.try_update(Ordering::AcqRel, Ordering::Acquire, |known| {
+        Some(if known == 0 || known == key {
+            key
+        } else {
+            SEVERAL
+        })
+    });
+}
+
 fn mark_modified(receiver: Id, start: u64, end: u64) {
-    // SAFETY: a buffer of this crate's.
-    let body = unsafe { object::body_ref::<Buffer>(receiver) };
-    let Some(mirror) = &body.mirror else {
-        return;
+    let gpu = match MIRRORED.load(std::sync::atomic::Ordering::Acquire) {
+        0 => return,
+        // SAFETY: the receiver is a live buffer of this crate.
+        SEVERAL => std::ptr::from_ref(unsafe { object::body_ref::<Buffer>(receiver) }.gpu) as usize,
+        only => only,
     };
-    let end = end.min(body.inner.length);
-    if start >= end {
+    let buffer = receiver as usize;
+    let mut modified = MODIFIED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = modified.last_mut()
+        && last.buffer == buffer
+        && start <= last.end
+        && last.start <= end
+    {
+        last.start = last.start.min(start);
+        last.end = last.end.max(end);
         return;
     }
-    let mut stale = mirror.stale.lock().unwrap_or_else(|e| e.into_inner());
-    let first = stale.is_empty();
-    stale.add(start, end);
-    if first {
-        MODIFIED.lock().unwrap_or_else(|e| e.into_inner()).push((
-            std::ptr::from_ref(body.gpu) as usize,
-            objc::arc::retain(receiver) as usize,
-        ));
+    modified.push(Modified {
+        gpu,
+        buffer,
+        start,
+        end,
+    });
+}
+
+/// The changes to `gpu`'s buffers, and whether other devices' remain. The caller sees
+/// to it that the buffers outlive them.
+pub(crate) fn take_modified(gpu: &Gpu) -> (Vec<Modified>, bool) {
+    let key = std::ptr::from_ref(gpu) as usize;
+    let mut modified = MODIFIED.lock().unwrap_or_else(|e| e.into_inner());
+    let room = modified.len();
+    let all = std::mem::replace(&mut *modified, Vec::with_capacity(room));
+    if all.iter().all(|change| change.gpu == key) {
+        return (all, false);
+    }
+    // With several devices, one's commit takes only its own.
+    let (mine, others) = all.into_iter().partition(|change| change.gpu == key);
+    *modified = others;
+    (mine, true)
+}
+
+/// Drops the changes to buffers about to be freed.
+pub(crate) fn forget_modified(freed: &[usize]) {
+    if freed.is_empty() {
+        return;
+    }
+    let mut modified = MODIFIED.lock().unwrap_or_else(|e| e.into_inner());
+    if !modified.is_empty() {
+        let freed: objc::address::AddressSet = freed.iter().copied().collect();
+        modified.retain(|change| !freed.contains(&change.buffer));
     }
 }
 
-/// The managed buffers of `gpu` with a stale range, each carrying the
-/// reference taken when it was marked, which the caller now owns.
-pub(crate) fn take_modified(gpu: &Gpu) -> Vec<Id> {
-    let key = std::ptr::from_ref(gpu) as usize;
-    let mut modified = MODIFIED.lock().unwrap_or_else(|e| e.into_inner());
-    let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *modified)
-        .into_iter()
-        .partition(|(owner, _)| *owner == key);
-    *modified = others;
-    mine.into_iter().map(|(_, buffer)| buffer as Id).collect()
+/// Adds `changes` to their buffers, and returns those buffers, each once.
+pub(crate) fn settle_modified(changes: Vec<Modified>) -> Vec<Id> {
+    let mut buffers = Vec::new();
+    for change in changes {
+        // SAFETY: the epoch the changes were taken for keeps the buffer.
+        let body = unsafe { object::body_ref::<Buffer>(change.buffer as Id) };
+        let end = change.end.min(body.inner.length);
+        let Some(mirror) = &body.mirror else {
+            continue;
+        };
+        if change.start >= end {
+            continue;
+        }
+        let mut stale = mirror.stale.lock().unwrap_or_else(|e| e.into_inner());
+        if stale.is_empty() {
+            buffers.push(change.buffer as Id);
+        }
+        stale.add(change.start, end);
+    }
+    buffers
 }
 
 /// `-[MTLBuffer didModifyRange:]`.
@@ -186,6 +252,7 @@ pub(crate) fn new_buffer(gpu: &'static Gpu, length: usize, options: u64, fill: g
                 });
                 // The device's copy starts out as the CPU's, which the
                 // guest may still fill before it first commits.
+                note_mirrored(gpu);
                 mark_modified(buffer, 0, length as u64);
             }
             Err(reason) => gpu::trace(format!("managed buffer device copy failed: {reason}")),

@@ -11,6 +11,7 @@ mod encoder;
 mod event;
 mod exports;
 mod gpu;
+mod graveyard;
 mod hash;
 mod heap;
 mod library;
@@ -364,6 +365,17 @@ pub fn bootstrap() {
         argument::install();
         resource::install();
         encoder::install();
+        for name in [
+            c"RosemaryMTLBuffer",
+            c"RosemaryMTLTexture",
+            c"RosemaryMTLSamplerState",
+            c"RosemaryMTLDepthStencilState",
+            c"RosemaryMTLRenderPipelineState",
+            c"RosemaryMTLComputePipelineState",
+        ] {
+            objc::class::lookup(name).expect("registered above").bury();
+        }
+        objc::arc::on_last_release(graveyard::bury);
         pipeline::install();
         present::install();
         event::install();

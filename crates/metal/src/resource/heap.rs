@@ -242,7 +242,7 @@ fn join(resource: Id, heap: Id, charge: u64) {
 }
 
 /// A heap resource's dealloc: its space goes back unless it already did.
-pub(super) fn leave(resource: Id) {
+pub(crate) fn leave(resource: Id) {
     let member = MEMBERS
         .lock()
         .expect("heap members")

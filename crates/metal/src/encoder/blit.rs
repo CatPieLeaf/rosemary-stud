@@ -70,7 +70,6 @@ fn linear_bytes(
 pub(super) unsafe extern "C" fn synchronize_resource(receiver: Id, _sel: Sel, resource: Id) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(resource);
     encoder.call(move |encoder| record_synchronize_resource(encoder, resource));
 }
 
@@ -126,8 +125,6 @@ pub(super) unsafe extern "C" fn copy_buffer_to_buffer(
 ) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(source);
-    encoder.keep(destination);
     encoder.call(move |encoder| {
         record_copy_buffer_to_buffer(
             encoder,
@@ -254,8 +251,6 @@ pub(super) unsafe extern "C" fn copy_buffer_to_texture_options(
 ) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(source);
-    encoder.keep(destination);
     encoder.call(move |encoder| {
         record_copy_buffer_to_texture_options(
             encoder,
@@ -418,8 +413,6 @@ pub(super) unsafe extern "C" fn copy_texture_to_buffer_options(
 ) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(source);
-    encoder.keep(destination);
     encoder.call(move |encoder| {
         record_copy_texture_to_buffer_options(
             encoder,
@@ -591,8 +584,6 @@ pub(super) unsafe extern "C" fn copy_texture_to_texture(
 ) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(source);
-    encoder.keep(destination);
     encoder.call(move |encoder| {
         record_copy_texture_to_texture(
             encoder,
@@ -725,7 +716,6 @@ fn record_copy_texture_to_texture(
 pub(super) unsafe extern "C" fn generate_mipmaps(receiver: Id, _sel: Sel, texture: Id) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
-    encoder.keep(texture);
     encoder.call(move |encoder| record_generate_mipmaps(encoder, texture));
 }
 

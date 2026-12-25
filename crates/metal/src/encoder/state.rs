@@ -20,7 +20,6 @@ pub(super) unsafe extern "C" fn set_compute_pipeline(receiver: Id, _sel: Sel, pi
     {
         encoder.record_rest_here();
     }
-    encoder.keep(pipeline);
     encoder.call(move |encoder| encoder.compute_pipeline = pipeline);
 }
 

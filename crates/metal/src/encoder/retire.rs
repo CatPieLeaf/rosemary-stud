@@ -123,6 +123,8 @@ pub(crate) struct Submission {
     pub(crate) fence: vk::Fence,
     pub(super) descriptor_pools: Vec<vk::DescriptorPool>,
     pub(super) retained: Vec<OwnedObjcRef>,
+    /// Keeps every other resource the command names.
+    pub(super) epoch: Option<crate::graveyard::Epoch>,
     pub(super) uploads: Vec<GpuBuffer>,
     pub(super) staging: Vec<GpuBuffer>,
     pub(super) framebuffers: Vec<vk::Framebuffer>,
@@ -254,6 +256,7 @@ impl Submission {
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
         self.retained.clear();
+        self.epoch = None;
         if !self.split_buffers.is_empty() {
             // SAFETY: the submission finished, or never reached the queue,
             // and these were allocated from this pool.

@@ -33,7 +33,6 @@ pub(super) unsafe extern "C" fn new_parallel_encoder(
     // SAFETY: `MTLRenderPassDescriptor` is this crate's class.
     let described = *unsafe { object::body_ref::<RenderPassDescriptor>(descriptor) };
     // SAFETY: a command buffer of this crate's.
-    described.keep_resources(unsafe { CommandHandle::of(receiver) });
     let inner = EncoderHandle::vend(receiver, Op::BeginParallel(Box::new(described)));
     if inner.is_null() {
         return inner;
@@ -174,7 +173,6 @@ pub(super) unsafe extern "C" fn end_parallel_encoding(receiver: Id, sel: Sel) {
         return;
     }
     // SAFETY: the command buffer the inner encoder was made by.
-    let parent_handle = unsafe { CommandHandle::of(inner.command_buffer) };
     let mut executed = Vec::with_capacity(parallel.children.len());
     for child in std::mem::take(&mut parallel.children) {
         // SAFETY: an internal command buffer this encoder made.
@@ -196,7 +194,6 @@ pub(super) unsafe extern "C" fn end_parallel_encoding(receiver: Id, sel: Sel) {
             parent.snapshots.append(&mut command.snapshots);
             parent.arena.adopt(&mut command.arena);
             parent.arena.adopt(&mut handle.arena);
-            parent_handle.kept.append(&mut handle.kept);
             parent.occlusion.adopt(&mut command.occlusion);
             command.retained_set.clear();
             parent.retained.append(&mut command.retained);

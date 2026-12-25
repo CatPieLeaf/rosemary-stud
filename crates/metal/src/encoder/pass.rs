@@ -1268,7 +1268,6 @@ pub(crate) fn begin_render_pass(
             .push((image.image, gpu::aspect_of(image.format)));
         // Memory another resource may share is not ordered by its image.
         encoder.writes_elsewhere |= hazards::tracked_image(texture).is_none();
-        command.retain(texture);
     }
     for texture in owned_textures {
         objc::arc::release(texture);
@@ -1853,21 +1852,9 @@ pub(super) unsafe extern "C" fn new_render_encoder(receiver: Id, _sel: Sel, desc
     // SAFETY: `MTLRenderPassDescriptor` is this crate's class.
     let described = *unsafe { object::body_ref::<RenderPassDescriptor>(descriptor) };
     // SAFETY: a command buffer of this crate's.
-    described.keep_resources(unsafe { CommandHandle::of(receiver) });
     EncoderHandle::vend(receiver, Op::BeginRender(Box::new(described)))
 }
 
-impl RenderPassDescriptor {
-    /// Keep what a pass over this descriptor uses for as long as `command`
-    /// does, whatever the guest does with the descriptor next.
-    pub(super) fn keep_resources(&self, command: &mut CommandHandle) {
-        for attachment in self.colors.iter().chain([&self.depth, &self.stencil]) {
-            command.keep(attachment.texture);
-            command.keep(attachment.resolve_texture);
-        }
-        command.keep(self.visibility_result_buffer);
-    }
-}
 
 #[cfg(test)]
 mod tests {

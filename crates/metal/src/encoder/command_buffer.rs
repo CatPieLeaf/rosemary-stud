@@ -142,7 +142,7 @@ pub(super) unsafe extern "C" fn command_buffer_dealloc(receiver: Id, _sel: Sel) 
         for drawable in handle.presents.drain(..) {
             crate::present::complete(drawable.as_id());
         }
-        handle.kept.clear();
+        handle.epoch = None;
         handle.scheduled_handlers.clear();
         handle.completed_handlers.clear();
     }
@@ -205,15 +205,19 @@ pub(super) struct Carried {
 /// Copy what the CPU wrote to managed buffers since the last commit into
 /// upload memory. Taken as the guest commits: what it writes afterwards is for
 /// the next command buffer.
-fn carry_modified(handle: &mut CommandHandle) -> Vec<Carried> {
+fn carry_modified(
+    gpu: &'static Gpu,
+    changes: Vec<crate::resource::Modified>,
+    arena: &mut UploadArena,
+) -> Vec<Carried> {
     let mut carried = Vec::new();
-    for object in crate::resource::take_modified(handle.gpu) {
-        // SAFETY: the reference taken when the buffer was marked.
+    for object in crate::resource::settle_modified(changes) {
+        // SAFETY: the command buffer's epoch keeps every buffer changed.
         let body = unsafe { object::body_ref::<Buffer>(object) };
         let (to, stale) = body.take_stale().expect("only managed buffers are marked");
         for &(start, end) in stale.as_slice() {
             let length = end - start;
-            let Some((from, at, target)) = handle.arena.reserve_snapshot(handle.gpu, length) else {
+            let Some((from, at, target)) = arena.reserve_snapshot(gpu, length) else {
                 gpu::trace("managed buffer upload memory failed");
                 continue;
             };
@@ -235,8 +239,6 @@ fn carry_modified(handle: &mut CommandHandle) -> Vec<Carried> {
                 length,
             });
         }
-        handle.keep(object);
-        objc::arc::release(object);
     }
     carried
 }
@@ -389,9 +391,14 @@ pub(super) unsafe extern "C" fn commit(receiver: Id, _sel: Sel) {
     }
     // Before the recorder has it, which moves the status on from here.
     handle.completion.set(2); // MTLCommandBufferStatusCommitted
+    let epoch = handle
+        .epoch
+        .take()
+        .unwrap_or_else(crate::graveyard::Epoch::open);
+    let modified = epoch.take_modified(handle.gpu);
     let packet = CommitPacket {
-        carried: carry_modified(handle),
-        kept: std::mem::take(&mut handle.kept),
+        carried: carry_modified(handle.gpu, modified, &mut handle.arena),
+        epoch: Some(epoch),
         arena: std::mem::take(&mut handle.arena),
         scheduled_handlers: std::mem::take(&mut handle.scheduled_handlers),
         completed_handlers: std::mem::take(&mut handle.completed_handlers),
@@ -405,7 +412,7 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
     // SAFETY: the caller has this command buffer's recorder half.
     let command = unsafe { CommandBuffer::of(receiver) };
     let CommitPacket {
-        mut kept,
+        epoch,
         mut arena,
         carried,
         scheduled_handlers,
@@ -438,7 +445,6 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
     // the pool, the fence, the descriptor pools, the retained objects and
     // every handler for good.
     let prelude = resolve_snapshots(command, carried);
-    kept.append(&mut command.retained);
     arena.adopt(&mut command.arena);
     let mut batches = std::mem::take(&mut command.batches);
     batches.push(gpu::Batch {
@@ -464,8 +470,9 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
         },
         retained: {
             command.retained_set.clear();
-            kept
+            std::mem::take(&mut command.retained)
         },
+        epoch,
         uploads: arena.chunks,
         staging: arena.staging,
         framebuffers: std::mem::take(&mut command.framebuffers),

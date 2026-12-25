@@ -50,6 +50,15 @@ pub(crate) struct Layouts {
     pub indirect: [bool; SETS],
 }
 
+static ARGUMENT_BUFFERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether any pipeline made so far reads an argument buffer. Until one does, none has
+/// to be looked into when it is set.
+#[inline]
+pub(crate) fn any_argument_buffers() -> bool {
+    ARGUMENT_BUFFERS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 impl Layouts {
     pub fn reads_argument_buffers(&self) -> bool {
         self.indirect.contains(&true)
@@ -205,6 +214,9 @@ pub(crate) fn layouts_for(gpu: &Gpu, resources: &[&[ResourceBinding]]) -> Result
                 return Err(format!("descriptor set {set} is outside the Metal ABI"));
             }
             indirect[set] |= binding.argument_offset.is_some();
+            if indirect[set] {
+                ARGUMENT_BUFFERS.store(true, std::sync::atomic::Ordering::Release);
+            }
             per_set[set].push((binding.binding, kind));
         }
     }

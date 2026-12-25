@@ -11,6 +11,7 @@ mod recorder;
 mod render;
 mod retire;
 mod state;
+mod tape;
 mod target;
 mod viewport;
 mod visibility;
