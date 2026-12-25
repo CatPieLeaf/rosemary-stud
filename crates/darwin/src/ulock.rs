@@ -3,7 +3,7 @@
 #![cfg_attr(target_os = "macos", allow(dead_code))]
 
 use std::ffi::c_void;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rustix::time::ClockId;
 
@@ -262,6 +262,28 @@ exports::exports! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_that_is_never_handed_over_in_time_is_spun_on_less_and_less() {
+        let history = History(AtomicU32::new(0));
+        let waits_until_a_try = || {
+            let mut waits = 0;
+            while !history.worth_a_try() {
+                waits += 1;
+            }
+            waits
+        };
+        for passed in [0, 1, 3, 7, 15, 31, 63, 127, 255, 255] {
+            assert_eq!(waits_until_a_try(), passed);
+            history.missed();
+        }
+        history.changed();
+        assert_eq!(
+            waits_until_a_try(),
+            0,
+            "one hand-over in time, and it is spun on again"
+        );
+    }
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -435,11 +457,60 @@ unsafe fn changes_soon(addr: *mut c_void, value: u64, wide: bool) -> bool {
         true => value,
         false => u64::from(value as u32),
     };
+    let history = history(addr as usize);
+    if !history.worth_a_try() {
+        return read() != expected;
+    }
     for _ in 0..*SPINS {
         if read() != expected {
+            history.changed();
             return true;
         }
         std::hint::spin_loop();
     }
+    history.missed();
     false
+}
+
+/// How spinning on a word has gone. A word handed over within the spin is spun on every
+/// time; one that is not, less and less often: a spin that ends in the kernel anyway
+/// only heats the processor every thread shares.
+///
+/// The low half counts the waits yet to pass without a spin, the high half how many
+/// tries in a row have missed.
+struct History(AtomicU32);
+
+impl History {
+    /// Twice as many waits pass after each miss, up to what half a word counts.
+    const MOST_MISSES: u32 = u16::BITS / 2;
+
+    fn worth_a_try(&self) -> bool {
+        let seen = self.0.load(Ordering::Relaxed);
+        if seen as u16 == 0 {
+            return true;
+        }
+        // Threads that race here lose a count, which only moves the next try.
+        self.0.store(seen - 1, Ordering::Relaxed);
+        false
+    }
+
+    fn changed(&self) {
+        // Read first: a word that is always handed over in time is never written for.
+        if self.0.load(Ordering::Relaxed) != 0 {
+            self.0.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn missed(&self) {
+        let misses = ((self.0.load(Ordering::Relaxed) >> u16::BITS) + 1).min(Self::MOST_MISSES);
+        self.0
+            .store(misses << u16::BITS | ((1 << misses) - 1), Ordering::Relaxed);
+    }
+}
+
+/// The history of the word at `address`. Words that share one share its guess.
+fn history(address: usize) -> &'static History {
+    static HISTORIES: [History; wait_word::SLOTS] =
+        [const { History(AtomicU32::new(0)) }; wait_word::SLOTS];
+    &HISTORIES[wait_word::slot(address)]
 }

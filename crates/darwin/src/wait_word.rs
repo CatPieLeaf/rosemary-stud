@@ -63,20 +63,23 @@ pub unsafe fn wait_u32(
 /// so a wake with nobody waiting needs no system call. Words sharing a slot
 /// only lose that shortcut.
 #[cfg(target_os = "linux")]
-static PARKED: [AtomicU32; PARKED_SLOTS] = [const { AtomicU32::new(0) }; PARKED_SLOTS];
+static PARKED: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
 
-#[cfg(target_os = "linux")]
-const PARKED_SLOTS: usize = 1024;
+/// How many slots [`slot`] spreads words over.
+pub(crate) const SLOTS: usize = 1024;
 
 /// Fibonacci hashing's multiplier, 2^64 divided by the golden ratio.
-#[cfg(target_os = "linux")]
 const FIBONACCI_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// The slot of the word at `address`, by a hash of it.
+pub(crate) fn slot(address: usize) -> usize {
+    let hash = (address as u64 >> 2).wrapping_mul(FIBONACCI_MULTIPLIER);
+    (hash >> (u64::BITS - SLOTS.trailing_zeros())) as usize
+}
 
 #[cfg(target_os = "linux")]
 fn parked_slot(word: &AtomicU32) -> &'static AtomicU32 {
-    let address = std::ptr::from_ref(word) as u64 >> 2;
-    let hash = address.wrapping_mul(FIBONACCI_MULTIPLIER);
-    &PARKED[(hash >> (u64::BITS - PARKED_SLOTS.trailing_zeros())) as usize]
+    &PARKED[slot(std::ptr::from_ref(word) as usize)]
 }
 
 /// Whether a thread could be parked on `word`, asked by a waker after it
