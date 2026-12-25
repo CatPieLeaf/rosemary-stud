@@ -1,9 +1,11 @@
 use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+
+use darwin::wait_word::{self, Scope, WakeCount};
 
 use crate::base::CFTypeRef;
 
@@ -29,13 +31,14 @@ pub struct Source {
     loops: Mutex<Vec<Weak<Waker>>>,
 }
 
-/// What ends a loop's wait: a flag, set before the condition is notified.
-type Waker = (Mutex<bool>, Condvar);
+/// What ends a loop's wait: a word that is one once somebody has.
+type Waker = AtomicU32;
 
 fn wake(waker: &Waker) {
-    let (lock, condition) = waker;
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-    condition.notify_all();
+    if waker.swap(1, Ordering::SeqCst) == 0 && wait_word::may_have_waiters(waker, Scope::Private) {
+        // SAFETY: the word is the loop's, which the caller holds.
+        let _ = unsafe { wait_word::wake_u32(waker, WakeCount::All, Scope::Private) };
+    }
 }
 
 // SAFETY: the callback is a code address that outlives the process and `info` is
@@ -276,15 +279,49 @@ struct Common {
     items: Mode,
 }
 
-#[derive(Default)]
+/// What a mode holds. A turn of the loop runs callbacks, which may add and remove
+/// items, so it works on the lists as they were: a change copies the one it touches.
+#[derive(Clone, Default)]
 struct Mode {
-    sources: Vec<Arc<Source>>,
-    timers: Vec<Arc<Timer>>,
-    observers: Vec<Arc<Observer>>,
+    sources: Arc<Vec<Arc<Source>>>,
+    timers: Arc<Vec<Arc<Timer>>>,
+    observers: Arc<Vec<Arc<Observer>>>,
+}
+
+/// A run's own hold on its mode, fetched again only once something changed.
+struct Held<'a> {
+    from: &'a RunLoop,
+    mode: &'a str,
+    seen: u64,
+    items: Mode,
+}
+
+impl Held<'_> {
+    fn now(&mut self) -> &Mode {
+        let changes = self.from.changes.load(Ordering::Acquire);
+        if changes != self.seen {
+            self.items = self.from.contents(self.mode);
+            self.seen = changes;
+        }
+        &self.items
+    }
+
+    /// Tell every observer of `what` that it has happened. Its callback is entitled
+    /// to add and remove observers, and Qt's does.
+    fn observe(&mut self, what: u32) {
+        if self.now().observers.is_empty() {
+            return;
+        }
+        for observer in Arc::clone(&self.items.observers).iter() {
+            observer.fire(what);
+        }
+    }
 }
 
 pub struct RunLoop {
     modes: Mutex<BTreeMap<String, Mode>>,
+    /// Counts the changes to `modes`, each once it is made.
+    changes: AtomicU64,
     /// What `kCFRunLoopCommonModes` stands for: the modes in the set, and every
     /// item added under the alias, which a mode joining the set later receives.
     ///
@@ -318,12 +355,13 @@ impl RunLoop {
     fn new() -> RunLoop {
         RunLoop {
             modes: Mutex::new(BTreeMap::new()),
+            changes: AtomicU64::new(1),
             common: Mutex::new(Common {
                 names: vec![DEFAULT_MODE.to_string()],
                 items: Mode::default(),
             }),
             stopped: AtomicBool::new(false),
-            waker: Arc::new((Mutex::new(false), Condvar::new())),
+            waker: Arc::new(AtomicU32::new(0)),
             waiting: AtomicBool::new(false),
             running: Mutex::new(Vec::new()),
             blocks: Mutex::new(Vec::new()),
@@ -347,6 +385,9 @@ impl RunLoop {
     fn run_blocks(&self, mode: &str) -> bool {
         let due: Vec<usize> = {
             let mut blocks = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+            if blocks.is_empty() {
+                return false;
+            }
             let (due, kept) = blocks
                 .drain(..)
                 .partition::<Vec<_>, _>(|(modes, _)| modes.iter().any(|m| m == mode));
@@ -403,17 +444,26 @@ impl RunLoop {
         }
     }
 
+    /// The modes, for a change to one of them.
+    ///
+    /// Counted before it is made: a run that sees the count waits for the lock.
+    fn change(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Mode>> {
+        let modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
+        self.changes.fetch_add(1, Ordering::Release);
+        modes
+    }
+
     pub fn add_source(&self, source: &Arc<Source>, mode: &str) {
         self.note_common(mode, |common| {
             if !common.sources.iter().any(|s| Arc::ptr_eq(s, source)) {
-                common.sources.push(Arc::clone(source));
+                Arc::make_mut(&mut common.sources).push(Arc::clone(source));
             }
         });
         for name in self.names(mode) {
-            let mut modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut modes = self.change();
             let entry = modes.entry(name).or_default();
             if !entry.sources.iter().any(|s| Arc::ptr_eq(s, source)) {
-                entry.sources.push(Arc::clone(source));
+                Arc::make_mut(&mut entry.sources).push(Arc::clone(source));
             }
         }
         let mut loops = source.loops.lock().unwrap_or_else(|e| e.into_inner());
@@ -430,12 +480,12 @@ impl RunLoop {
 
     pub fn remove_source(&self, source: &Arc<Source>, mode: &str) {
         self.note_common(mode, |common| {
-            common.sources.retain(|s| !Arc::ptr_eq(s, source));
+            Arc::make_mut(&mut common.sources).retain(|s| !Arc::ptr_eq(s, source));
         });
         for name in self.names(mode) {
-            let mut modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut modes = self.change();
             if let Some(entry) = modes.get_mut(&name) {
-                entry.sources.retain(|s| !Arc::ptr_eq(s, source));
+                Arc::make_mut(&mut entry.sources).retain(|s| !Arc::ptr_eq(s, source));
             }
         }
     }
@@ -452,14 +502,14 @@ impl RunLoop {
     pub fn add_timer(&self, timer: &Arc<Timer>, mode: &str) {
         self.note_common(mode, |common| {
             if !common.timers.iter().any(|t| Arc::ptr_eq(t, timer)) {
-                common.timers.push(Arc::clone(timer));
+                Arc::make_mut(&mut common.timers).push(Arc::clone(timer));
             }
         });
         for name in self.names(mode) {
-            let mut modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut modes = self.change();
             let entry = modes.entry(name).or_default();
             if !entry.timers.iter().any(|t| Arc::ptr_eq(t, timer)) {
-                entry.timers.push(Arc::clone(timer));
+                Arc::make_mut(&mut entry.timers).push(Arc::clone(timer));
             }
         }
         self.wake();
@@ -467,12 +517,12 @@ impl RunLoop {
 
     pub fn remove_timer(&self, timer: &Arc<Timer>, mode: &str) {
         self.note_common(mode, |common| {
-            common.timers.retain(|t| !Arc::ptr_eq(t, timer));
+            Arc::make_mut(&mut common.timers).retain(|t| !Arc::ptr_eq(t, timer));
         });
         for name in self.names(mode) {
-            let mut modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut modes = self.change();
             if let Some(entry) = modes.get_mut(&name) {
-                entry.timers.retain(|t| !Arc::ptr_eq(t, timer));
+                Arc::make_mut(&mut entry.timers).retain(|t| !Arc::ptr_eq(t, timer));
             }
         }
     }
@@ -480,17 +530,17 @@ impl RunLoop {
     pub fn add_observer(&self, observer: &Arc<Observer>, mode: &str) {
         self.note_common(mode, |common| {
             if !common.observers.iter().any(|o| Arc::ptr_eq(o, observer)) {
-                common.observers.push(Arc::clone(observer));
+                Arc::make_mut(&mut common.observers).push(Arc::clone(observer));
             }
         });
         for name in self.names(mode) {
-            let mut modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut modes = self.change();
             let entry = modes.entry(name).or_default();
             if !entry.observers.iter().any(|o| Arc::ptr_eq(o, observer)) {
-                entry.observers.push(Arc::clone(observer));
+                Arc::make_mut(&mut entry.observers).push(Arc::clone(observer));
                 // Sorted on insertion rather than at every activity: the list
                 // changes rarely and is walked several times per turn of the loop.
-                entry.observers.sort_by_key(|o| o.order());
+                Arc::make_mut(&mut entry.observers).sort_by_key(|o| o.order());
             }
         }
         self.wake();
@@ -498,12 +548,12 @@ impl RunLoop {
 
     pub fn remove_observer(&self, observer: &Arc<Observer>, mode: &str) {
         self.note_common(mode, |common| {
-            common.observers.retain(|o| !Arc::ptr_eq(o, observer));
+            Arc::make_mut(&mut common.observers).retain(|o| !Arc::ptr_eq(o, observer));
         });
         for name in self.names(mode) {
-            let mut modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut modes = self.change();
             if let Some(entry) = modes.get_mut(&name) {
-                entry.observers.retain(|o| !Arc::ptr_eq(o, observer));
+                Arc::make_mut(&mut entry.observers).retain(|o| !Arc::ptr_eq(o, observer));
             }
         }
     }
@@ -540,43 +590,21 @@ impl RunLoop {
                 items.observers.clone(),
             )
         };
-        for source in &sources {
+        for source in sources.iter() {
             self.add_source(source, mode);
         }
-        for timer in &timers {
+        for timer in timers.iter() {
             self.add_timer(timer, mode);
         }
-        for observer in &observers {
+        for observer in observers.iter() {
             self.add_observer(observer, mode);
         }
-        let mut modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
-        modes.entry(mode.to_string()).or_default();
+        self.change().entry(mode.to_string()).or_default();
     }
 
     /// Whether the loop is asleep waiting for something to happen.
     pub fn is_waiting(&self) -> bool {
         self.waiting.load(Ordering::Acquire)
-    }
-
-    /// Tell every observer of `what` in `mode` that it has happened.
-    ///
-    /// Copied out from under the lock for [`RunLoop::contents`]' reason: an
-    /// observer's callback is entitled to add and remove observers, and Qt's does.
-    fn observe(&self, mode: &str, what: u32) {
-        let observers: Vec<Arc<Observer>> = {
-            let modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
-            let mut all: Vec<Arc<Observer>> = self
-                .names(mode)
-                .iter()
-                .filter_map(|name| modes.get(name))
-                .flat_map(|m| m.observers.iter().cloned())
-                .collect();
-            all.sort_by_key(|o| o.order());
-            all
-        };
-        for observer in &observers {
-            observer.fire(what);
-        }
     }
 
     pub fn stop(&self) {
@@ -618,28 +646,29 @@ impl RunLoop {
         })
     }
 
-    /// Everything `mode` holds, copied out so the lock is not held across a
-    /// callback.
-    ///
-    /// A callback is entitled to add or remove sources - `[NSApp run]`'s does,
-    /// every frame - and holding the lock across one is a deadlock the first
-    /// time it happens.
-    fn contents(&self, mode: &str) -> (Vec<Arc<Source>>, Vec<Arc<Timer>>) {
+    /// What `mode` holds, observers in the order they run.
+    fn contents(&self, mode: &str) -> Mode {
         let modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
-        let mut sources = Vec::new();
-        let mut timers = Vec::new();
-        for name in self.names(mode) {
-            if let Some(entry) = modes.get(&name) {
-                sources.extend(entry.sources.iter().cloned());
-                timers.extend(entry.timers.iter().cloned());
-            }
+        if mode != COMMON_MODES {
+            return modes.get(mode).cloned().unwrap_or_default();
         }
-        (sources, timers)
+        let mut all = Mode::default();
+        for held in self.names(mode).iter().filter_map(|name| modes.get(name)) {
+            Arc::make_mut(&mut all.sources).extend(held.sources.iter().cloned());
+            Arc::make_mut(&mut all.timers).extend(held.timers.iter().cloned());
+            Arc::make_mut(&mut all.observers).extend(held.observers.iter().cloned());
+        }
+        Arc::make_mut(&mut all.observers).sort_by_key(|o| o.order());
+        all
     }
 
     /// When the soonest valid timer in `mode` is due, if any is.
     pub fn next_timer(&self, mode: &str) -> Option<Instant> {
-        self.contents(mode).1.iter().filter_map(|t| t.due()).min()
+        self.contents(mode)
+            .timers
+            .iter()
+            .filter_map(|t| t.due())
+            .min()
     }
 
     /// Run `mode` for at most `seconds`, as `CFRunLoopRunInMode` does.
@@ -657,7 +686,13 @@ impl RunLoop {
             .push(mode.to_string());
         let _running = Running(&self.running);
         self.stopped.store(false, Ordering::Release);
-        self.observe(mode, activity::ENTRY);
+        let mut held = Held {
+            from: self,
+            mode,
+            seen: 0,
+            items: Mode::default(),
+        };
+        held.observe(activity::ENTRY);
         let deadline = match seconds.is_finite() && seconds >= 0.0 {
             true => Instant::now().checked_add(Duration::from_secs_f64(seconds.min(1e9))),
             false => None,
@@ -666,28 +701,30 @@ impl RunLoop {
 
         loop {
             if self.stopped.swap(false, Ordering::AcqRel) {
-                self.observe(mode, activity::EXIT);
+                held.observe(activity::EXIT);
                 return result::STOPPED;
             }
             if !services_main_queue && self.is_empty(mode) && !self.has_observer(mode) {
-                self.observe(mode, activity::EXIT);
+                held.observe(activity::EXIT);
                 return result::FINISHED;
             }
 
             let now = Instant::now();
-            let (sources, timers) = self.contents(mode);
+            let Mode {
+                sources, timers, ..
+            } = held.now().clone();
             let mut handled = false;
             crate::socket::poll();
-            self.observe(mode, activity::BEFORE_TIMERS);
+            held.observe(activity::BEFORE_TIMERS);
             // A fired timer is not a handled *source*: `returnAfterSourceHandled`
             // concerns sources alone, and a loop whose timer is always due (tao's
             // `ControlFlow::Poll`) must still reach `BeforeWaiting`, where toolkits
             // drain the work other threads queued for them.
-            for timer in &timers {
+            for timer in timers.iter() {
                 timer.fire(now);
             }
-            self.observe(mode, activity::BEFORE_SOURCES);
-            for source in &sources {
+            held.observe(activity::BEFORE_SOURCES);
+            for source in sources.iter() {
                 handled |= source.fire();
             }
             handled |= self.run_blocks(mode);
@@ -695,13 +732,13 @@ impl RunLoop {
                 handled |= darwin::dispatch::queue::drain_main();
             }
             if handled && return_after_source {
-                self.observe(mode, activity::EXIT);
+                held.observe(activity::EXIT);
                 return result::HANDLED_SOURCE;
             }
             if let Some(deadline) = deadline
                 && Instant::now() >= deadline
             {
-                self.observe(mode, activity::EXIT);
+                held.observe(activity::EXIT);
                 return result::TIMED_OUT;
             }
 
@@ -718,11 +755,11 @@ impl RunLoop {
             // is announced before the sleep and `AfterWaiting` after it - and an
             // observer that signals a source from here is why the sleep may end up
             // being no sleep at all.
-            self.observe(mode, activity::BEFORE_WAITING);
+            held.observe(activity::BEFORE_WAITING);
             self.waiting.store(true, Ordering::Release);
             self.wait_until(wait_until);
             self.waiting.store(false, Ordering::Release);
-            self.observe(mode, activity::AFTER_WAITING);
+            held.observe(activity::AFTER_WAITING);
         }
     }
 
@@ -748,17 +785,14 @@ impl RunLoop {
     }
 
     fn wait_until(&self, deadline: Instant) {
-        let (lock, condition) = &*self.waker;
-        let mut woken = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if *woken {
-            *woken = false;
-            return;
+        if self.waker.swap(0, Ordering::SeqCst) == 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            // SAFETY: the word is this loop's own.
+            let _ = unsafe {
+                wait_word::wait_u32(&self.waker, 0, Some(left.as_nanos() as u64), Scope::Private)
+            };
+            self.waker.store(0, Ordering::SeqCst);
         }
-        let timeout = deadline.saturating_duration_since(Instant::now());
-        let (mut woken, _) = condition
-            .wait_timeout(woken, timeout)
-            .unwrap_or_else(|e| e.into_inner());
-        *woken = false;
     }
 }
 
