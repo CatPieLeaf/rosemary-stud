@@ -507,6 +507,8 @@ pub unsafe extern "C" fn mmap(
 ///
 /// The guest's own request.
 pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> i32 {
+    #[cfg(target_os = "linux")]
+    crate::freed::forget(addr, len);
     // SAFETY: the caller's own range.
     changing(
         addr as u64,
@@ -535,6 +537,14 @@ pub unsafe extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i
 ///
 /// The guest's own request; advice never dereferences the range.
 pub unsafe extern "C" fn madvise(addr: *mut c_void, len: usize, adv: i32) -> i32 {
+    #[cfg(target_os = "linux")]
+    if adv == darwin::MADV_FREE_REUSABLE {
+        // SAFETY: as below.
+        return unsafe { libc::madvise(addr, len, crate::freed::hand_back(addr, len)) };
+    } else if adv == darwin::MADV_FREE_REUSE {
+        crate::freed::take(addr, len);
+        return 0;
+    }
     let adv = match advice(adv) {
         Advice::Host(adv) => adv,
         Advice::Nothing => return 0,

@@ -960,6 +960,8 @@ pub unsafe extern "C" fn vm_deallocate(task: Name, address: u64, size: u64) -> i
         Ok(Target::Local) => {
             if let Some((start, len)) = local::pages(address, size) {
                 entry::forget(start, len);
+                #[cfg(target_os = "linux")]
+                crate::freed::forget(start as *mut _, len as usize);
             }
             // SAFETY: the caller's obligation.
             unsafe { local::deallocate(address, size) }

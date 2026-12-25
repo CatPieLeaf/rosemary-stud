@@ -61,6 +61,8 @@ pub mod fenv;
 pub mod filesec;
 pub mod fmtcheck;
 pub mod fortify;
+#[cfg(target_os = "linux")]
+mod freed;
 pub mod fs;
 pub mod fts;
 #[cfg(target_os = "linux")]
