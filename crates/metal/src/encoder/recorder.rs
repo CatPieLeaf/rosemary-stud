@@ -244,6 +244,48 @@ std::thread_local! {
     static IS_RECORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// How many spins one [`rest`] lasts as long as.
+const REST_SPINS: u32 = 8;
+
+/// Rests the processor until `word` is written to or `REST_SPINS` spins' time passes,
+/// where it can (`umwait`): as quick to notice a change as spinning, without
+/// taking the core's units from its other hardware thread or heating it. False where it
+/// cannot.
+fn rest(word: &AtomicU64, seen: u64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
+        #[static_init::dynamic]
+        static CAN: bool = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ecx & 1 << 5 != 0;
+        // A pause takes about 150 on the processors which have this.
+        const CYCLES: u64 = 150 * REST_SPINS as u64;
+        if !*CAN {
+            return false;
+        }
+        // SAFETY: `umonitor` watches the line of a live word and `umwait` ends by itself
+        // at the deadline; both exist where the processor says so.
+        unsafe {
+            std::arch::asm!("umonitor {}", in(reg) word.as_ptr(), options(nostack, preserves_flags));
+            if word.load(Ordering::Acquire) <= seen {
+                let until = _rdtsc() + CYCLES;
+                std::arch::asm!(
+                    "umwait {:e}",
+                    in(reg) 0,
+                    in("eax") until as u32,
+                    in("edx") (until >> 32) as u32,
+                    options(nostack),
+                );
+            }
+        }
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (word, seen);
+        false
+    }
+}
+
 impl Recorder {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("Metal recorder")
@@ -342,11 +384,14 @@ impl Recorder {
         IS_RECORDER.set(true);
         let mut done = 0;
         loop {
-            for _ in 0..IDLE_SPINS {
-                if self.published.load(Ordering::Acquire) > done {
-                    break;
+            let mut spins = 0;
+            while spins < IDLE_SPINS && self.published.load(Ordering::Acquire) <= done {
+                if rest(&self.published, done) {
+                    spins += REST_SPINS;
+                } else {
+                    std::hint::spin_loop();
+                    spins += 1;
                 }
-                std::hint::spin_loop();
             }
             let mut state = self.lock();
             let mut chunk = loop {
