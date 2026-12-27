@@ -75,6 +75,11 @@ fn lock() -> std::sync::MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The registry's lock, for [`super::fork`].
+pub(super) fn hold_for_fork() -> impl std::any::Any {
+    lock()
+}
+
 /// Keep `moved` open until the far end of `token` has been closed by whoever
 /// ends up with the message it was sent in.
 pub fn hold(token: Token, moved: Vec<Moved>) {

@@ -178,6 +178,11 @@ pub fn track(address: Address, listener: c_int, complete: bool, claims: Vec<c_in
     wake(&registry);
 }
 
+/// The registry's lock, for [`super::fork`].
+pub(super) fn hold_for_fork() -> impl std::any::Any {
+    lock()
+}
+
 pub fn untrack(address: Address) -> Option<Taken> {
     let mut registry = lock();
     let at = registry.entries.iter().position(|e| e.address == address)?;

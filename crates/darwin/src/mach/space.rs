@@ -141,6 +141,11 @@ fn space() -> &'static RwLock<Space> {
     })
 }
 
+/// The table's lock, for [`super::fork`].
+pub(super) fn hold_for_fork() -> impl std::any::Any {
+    space().write().unwrap_or_else(|e| e.into_inner())
+}
+
 fn with<R>(f: impl FnOnce(&mut Space) -> R) -> R {
     let mut guard = space().write().unwrap_or_else(|e| e.into_inner());
     f(&mut guard)
