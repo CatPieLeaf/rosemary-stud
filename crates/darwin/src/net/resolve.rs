@@ -160,6 +160,129 @@ unsafe fn node_from_host(host: &libc::addrinfo) -> Option<*mut AddrInfo> {
     Some(node)
 }
 
+/// The host's `getaddrinfo`, asked for one address family at a time.
+///
+/// glibc sorts a list of both families by connecting a socket of its own to
+/// each address, and aborts the whole process when that socket is not the one
+/// it opened. The guest can cause that: Darwin's `getaddrinfo` holds no
+/// descriptor, so a guest that closes one twice is harmless there, while here
+/// the second close can land on glibc's. A list of one family never reaches
+/// that check.
+///
+/// # Safety
+///
+/// `node` and `service` are NUL-terminated or null; `hints` is readable or null.
+unsafe fn host_lookup(
+    node: *const c_char,
+    service: *const c_char,
+    hints: *const libc::addrinfo,
+) -> Result<*mut libc::addrinfo, i32> {
+    // SAFETY: zeroed is a valid `struct addrinfo`; `hints` is readable or null.
+    let hints: libc::addrinfo = unsafe {
+        match hints.is_null() {
+            true => core::mem::zeroed(),
+            false => *hints,
+        }
+    };
+    // glibc looks for the machine's addresses through a descriptor it aborts
+    // over in the same way. The order below puts a family without a route last.
+    let mut flags = hints.ai_flags & !libc::AI_ADDRCONFIG;
+    let any = hints.ai_family == libc::AF_UNSPEC;
+    if any {
+        // It has no meaning for a lookup of both families, and in the IPv6
+        // half would repeat every IPv4 address as a mapped one.
+        flags &= !(libc::AI_V4MAPPED | libc::AI_ALL);
+    }
+    let (socktype, protocol) = (hints.ai_socktype, hints.ai_protocol);
+    let (name, port) = (node as usize, service as usize);
+    // Plain numbers in and out, which may cross to another thread.
+    let half = move |family: i32| -> Result<usize, i32> {
+        // SAFETY: zeroed is a valid `struct addrinfo`.
+        let mut hints: libc::addrinfo = unsafe { core::mem::zeroed() };
+        hints.ai_family = family;
+        hints.ai_flags = flags;
+        hints.ai_socktype = socktype;
+        hints.ai_protocol = protocol;
+        let mut list = core::ptr::null_mut();
+        // SAFETY: the caller's two strings, and a live slot.
+        match unsafe { libc::getaddrinfo(name as _, port as _, &hints, &mut list) } {
+            0 => Ok(list as usize),
+            rc => Err(rc),
+        }
+    };
+    if !any {
+        return half(hints.ai_family).map(|list| list as *mut libc::addrinfo);
+    }
+    // At once, as the host asks for both: one after the other would take twice
+    // as long.
+    let (four, six) = std::thread::scope(|scope| {
+        let six = std::thread::Builder::new().spawn_scoped(scope, move || half(libc::AF_INET6));
+        let four = half(libc::AF_INET);
+        let six = match six.map(|thread| thread.join()) {
+            Ok(Ok(answer)) => answer,
+            _ => half(libc::AF_INET6),
+        };
+        (four, six)
+    });
+    let (four, six) = (
+        four.map(|list| list as *mut libc::addrinfo),
+        six.map(|list| list as *mut libc::addrinfo),
+    );
+    let (first, second) = match (four, six) {
+        (Ok(four), Ok(six)) => match prefers_ipv6(six) {
+            true => (six, four),
+            false => (four, six),
+        },
+        (Ok(list), Err(_)) | (Err(_), Ok(list)) => return Ok(list),
+        // The name may exist where one half could not find out.
+        (Err(four), Err(six)) => {
+            return Err(if six == libc::EAI_AGAIN { six } else { four });
+        }
+    };
+    // SAFETY: two live lists, each owned here; joined, one free covers both.
+    unsafe {
+        let mut last = first;
+        while !(*last).ai_next.is_null() {
+            last = (*last).ai_next;
+        }
+        (*last).ai_next = second;
+    }
+    Ok(first)
+}
+
+/// Whether this machine reaches the first address of `list` over IPv6 from an
+/// address of the same reach. Without a route, or with only a local address
+/// for a public destination, IPv4 goes first, as in RFC 6724.
+fn prefers_ipv6(list: *const libc::addrinfo) -> bool {
+    // The calls themselves, not `std`'s socket, whose drop objects to a
+    // descriptor the guest has closed.
+    // SAFETY: a live list of IPv6 addresses, and this function's own locals.
+    let (to, from) = unsafe {
+        let mut to = *(*list).ai_addr.cast::<libc::sockaddr_in6>();
+        // Any port: a datagram socket's connect sends nothing, and only picks
+        // the route and the source address.
+        to.sin6_port = 53u16.to_be();
+        let mut from: libc::sockaddr_in6 = core::mem::zeroed();
+        let mut len = core::mem::size_of_val(&from) as libc::socklen_t;
+        let fd = libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return false;
+        }
+        let routed = libc::connect(fd, (&raw const to).cast(), len) == 0
+            && libc::getsockname(fd, (&raw mut from).cast(), &mut len) == 0;
+        libc::close(fd);
+        if !routed || i32::from(from.sin6_family) != libc::AF_INET6 {
+            return false;
+        }
+        (to.sin6_addr.s6_addr, from.sin6_addr.s6_addr)
+    };
+    let local = |ip: [u8; 16]| {
+        let ip = std::net::Ipv6Addr::from(ip);
+        ip.is_unique_local() || ip.is_unicast_link_local()
+    };
+    local(to) == local(from)
+}
+
 /// `int getaddrinfo(const char *, const char *, const struct addrinfo *,
 /// struct addrinfo **)`
 ///
@@ -203,14 +326,15 @@ unsafe extern "C" fn getaddrinfo(
         hints_ptr = &raw const host_hints;
     }
 
-    let mut list: *mut libc::addrinfo = core::ptr::null_mut();
     // SAFETY: the caller's two strings and hints this function owns.
-    let rc = unsafe { libc::getaddrinfo(node, service, hints_ptr, &mut list) };
-    if rc != 0 {
-        // SAFETY: a writable slot, per the caller's guarantee.
-        unsafe { *out = core::ptr::null_mut() };
-        return error_from_host(rc);
-    }
+    let list = match unsafe { host_lookup(node, service, hints_ptr) } {
+        Ok(list) => list,
+        Err(rc) => {
+            // SAFETY: a writable slot, per the caller's guarantee.
+            unsafe { *out = core::ptr::null_mut() };
+            return error_from_host(rc);
+        }
+    };
 
     let mut head: *mut AddrInfo = core::ptr::null_mut();
     let mut tail: *mut AddrInfo = core::ptr::null_mut();
@@ -605,6 +729,63 @@ mod tests {
             assert_eq!(core::slice::from_raw_parts(bytes.add(4), 4), [127, 0, 0, 1]);
             freeaddrinfo(list);
         }
+    }
+
+    /// A lookup of both families answers both, survives a guest closing
+    /// descriptors it does not own, and frees as one list.
+    #[test]
+    fn a_lookup_of_both_families_survives_stray_closes() {
+        // In a process of its own: the closes would hit other tests' files.
+        const ALONE: &str = "ROSEMARY_TEST_STRAY_CLOSES";
+        if std::env::var_os(ALONE).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["a_lookup_of_both_families_survives_stray_closes", "--test-threads=1"])
+                .env(ALONE, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // The lowest free descriptor is the one the lookup is given next.
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    // SAFETY: closes only a descriptor this process has just reused.
+                    unsafe {
+                        let fd = libc::dup(2);
+                        libc::close(fd);
+                        let mut kind: libc::sockaddr_storage = core::mem::zeroed();
+                        let mut len = core::mem::size_of_val(&kind) as libc::socklen_t;
+                        if libc::getsockname(fd, (&raw mut kind).cast(), &mut len) == 0 {
+                            libc::close(fd);
+                        }
+                    }
+                }
+            });
+            for _ in 0..2000 {
+                // No name: the loopback of both families, without a network.
+                let mut list = core::ptr::null_mut();
+                // SAFETY: static strings and a live slot.
+                let rc = unsafe {
+                    getaddrinfo(core::ptr::null(), c"443".as_ptr(), core::ptr::null(), &mut list)
+                };
+                assert_eq!(rc, 0);
+                let mut families = Vec::new();
+                let mut at = list;
+                while !at.is_null() {
+                    // SAFETY: a node of the list just returned.
+                    unsafe {
+                        families.push((*at).family);
+                        at = (*at).next;
+                    }
+                }
+                assert!(families.contains(&addr::family::INET), "{families:?}");
+                // SAFETY: the list this call returned.
+                unsafe { freeaddrinfo(list) };
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
     }
 
     /// A name that does not resolve reports Darwin's code, not this host's.
