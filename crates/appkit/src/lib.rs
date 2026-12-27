@@ -49,6 +49,8 @@ pub mod event;
 mod focus_ring;
 mod font;
 mod globalmenu;
+#[cfg(target_os = "linux")]
+pub mod health;
 pub mod hitheme;
 pub mod launch;
 pub mod launchservices;

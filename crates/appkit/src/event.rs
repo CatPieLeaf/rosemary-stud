@@ -34,6 +34,13 @@ pub fn has_focus() -> bool {
     FOCUSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static PUMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times the main thread has come for events.
+pub fn pumps() -> u64 {
+    PUMPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `ROSEMARY_BACKGROUND_FPS` as the time between frames while no window has
 /// focus, or `None` where no limit is set.
 pub fn background_interval() -> Option<f64> {
@@ -103,6 +110,7 @@ fn release_held_keys() -> bool {
 
 pub fn pump(app: Id) -> bool {
     let _ = app;
+    PUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Before anything else: a thread waiting for a GL context this one holds is
     // a thread that is not drawing, and reaching here is what says this one has
     // finished with it. See `opengl::release_for_other_threads`.

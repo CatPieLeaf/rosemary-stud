@@ -2226,6 +2226,8 @@ pub fn present_single_buffered() {
 unsafe extern "C" fn flush_buffer(receiver: Id, _sel: Sel) {
     #[cfg(target_os = "linux")]
     darwin::placement::frame();
+    #[cfg(target_os = "linux")]
+    crate::health::frame();
     let guest = CURRENT.get();
     if guest == receiver {
         restore_current_drawable(receiver);

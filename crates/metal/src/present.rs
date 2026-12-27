@@ -558,6 +558,8 @@ pub(crate) fn submit(drawable: Id) -> bool {
     };
     #[cfg(target_os = "linux")]
     darwin::placement::frame();
+    #[cfg(target_os = "linux")]
+    appkit::health::frame();
     slot.submit()
 }
 
