@@ -804,6 +804,7 @@ fn deliver_mapped(event: sdl3::video::Event, from: Typed) {
             // repair affects only cursor position, not the SDL raw deltas.
             crate::screen::repair_relative_pointer(id);
             if take_warp_echo(x, y) {
+                window::forget_warp();
                 return;
             }
             // The first real motion after a warp is the one that reports it.

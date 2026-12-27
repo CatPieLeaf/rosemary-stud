@@ -1709,11 +1709,13 @@ unsafe fn warp_mouse_cursor(point: foundation::geometry::NSPoint) -> i32 {
     if relative.is_empty() {
         forget_relative_warp();
         if warp_physical(target, point, local) {
+            crate::window::note_warp(point);
             crate::event::expect_warp_echo(from, local);
         }
         return 0;
     }
     // A relative-mode window reports deltas, never the warp: no echo.
+    crate::window::forget_warp();
     let repeated = known_relative_warp() == Some(point);
     for window in &relative {
         let origin = crate::window::global_position(*window).unwrap_or((0, 0));

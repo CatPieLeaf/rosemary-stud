@@ -2172,3 +2172,50 @@ fn fullscreen_screen_visible_frame_ignores_desktop_panel() {
     objc::arc::release(object);
     objc::arc::pool_pop(pool);
 }
+
+/// Roblox's shift lock can warp the pointer to its centre and lock it at once,
+/// before the compositor has reported the move. It is locked where it was put.
+#[test]
+#[ignore = "requires an X11/Wayland window manager; see tests/fixtures/fullscreen-native.md"]
+fn a_pointer_locked_right_after_a_warp_freezes_where_it_was_put() {
+    crate::bootstrap();
+    let pool = objc::arc::pool_push();
+    let object = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+    let content = NSRect {
+        origin: NSPoint { x: 90.0, y: 110.0 },
+        size: NSSize { width: 700.0, height: 480.0 },
+    };
+    assert!(unsafe { init_with_content_rect_for_tests(object, content) });
+    let sdl = window_of(object).sdl;
+    sdl3::video::show_window(sdl);
+    window_of(object).shown = 1;
+    let settle = || {
+        for _ in 0..50 {
+            while let Some(event) = sdl3::video::poll() {
+                crate::event::deliver(event);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    settle();
+    assert!(sdl3::video::present_window(sdl, |_| true));
+    settle();
+    let origin = global_position(sdl).unwrap();
+    let at = |x: i32, y: i32| NSPoint {
+        x: f64::from(origin.0 + x),
+        y: f64::from(origin.1 + y),
+    };
+    let warp = |point| unsafe { crate::screen::CGWarpMouseCursorPosition(point) };
+    let associate = |on| unsafe { crate::screen::CGAssociateMouseAndMouseCursorPosition(on) };
+    warp(at(120, 130));
+    settle();
+    warp(at(350, 240));
+    associate(0);
+    let frozen = crate::event::frozen_pointer().unwrap();
+    associate(1);
+    let to = at(350, 240);
+    assert_eq!(frozen, (to.x as f32, to.y as f32));
+    settle();
+    objc::arc::release(object);
+    unsafe { objc::arc::pool_pop(pool) };
+}
