@@ -927,6 +927,7 @@ fn say_caller(out: &mut Buffer, context: *mut libc::c_void) {
         if !say_scanned_callers(out, sp) {
             out.str("\n  reached from: no host frame returns into guest code");
         }
+        say_host_callers(out, sp);
         return;
     };
     out.str("\n  reached from host pc ");
@@ -1105,6 +1106,55 @@ fn say_scanned_callers(out: &mut Buffer, sp: u64) -> bool {
     }
     shown > 0
 }
+
+/// Name the host functions a fault in a host library was likely reached from:
+/// the words on the stack that follow a call instruction. A library built
+/// without frame pointers, as the C library's `abort` is, ends the frame walk
+/// at once, and this is then all that says who called it.
+#[cfg(target_os = "linux")]
+fn say_host_callers(out: &mut Buffer, sp: u64) {
+    const WORDS: usize = 2048;
+    const SHOWN: usize = 12;
+    // Through the kernel, so that an address which is not one is an error and
+    // not a second fault.
+    fn copy(from: u64, to: &mut [u8]) -> usize {
+        let local = libc::iovec {
+            iov_base: to.as_mut_ptr().cast(),
+            iov_len: to.len(),
+        };
+        let remote = libc::iovec {
+            iov_base: from as *mut libc::c_void,
+            iov_len: to.len(),
+        };
+        // SAFETY: `local` is `to`, writable; the kernel checks `remote`.
+        let read = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+        usize::try_from(read).unwrap_or(0)
+    }
+    let mut shown = 0;
+    let mut word = [0; 8];
+    for index in 0..WORDS as u64 {
+        if shown == SHOWN || copy(sp + index * 8, &mut word) != word.len() {
+            break;
+        }
+        let address = u64::from_le_bytes(word);
+        let mut before = [0; 7];
+        if address < 4096
+            || copy(address - 7, &mut before) != before.len()
+            || !appkit::health::follows_call(&before)
+        {
+            continue;
+        }
+        if shown == 0 {
+            out.str("\n  host return addresses found on the stack (stale ones possible):");
+        }
+        say_host_mapping(out, address);
+        out.flush();
+        shown += 1;
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn say_host_callers(_out: &mut Buffer, _sp: u64) {}
 
 #[cfg(not(target_os = "linux"))]
 fn say_scanned_callers(_out: &mut Buffer, _sp: u64) -> bool {

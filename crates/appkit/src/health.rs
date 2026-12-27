@@ -312,7 +312,7 @@ fn place(code: &[Code], address: u64) -> Option<String> {
 
 /// Whether the seven bytes before an address end in a call instruction, which
 /// tells a return address from any other number on a stack.
-fn follows_call(before: &[u8; 7]) -> bool {
+pub fn follows_call(before: &[u8; 7]) -> bool {
     // `call rel32`, and `call r/m64` in each length it has.
     before[2] == 0xe8
         || [5, 4, 3, 1, 0]
