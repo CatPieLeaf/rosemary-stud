@@ -882,7 +882,7 @@ type Handler3 = extern "C" fn(c_int, *mut Siginfo, *mut Ucontext);
 /// the signal: a store to a page the code cache write-protected. Zero when unset.
 static FAULT_FILTER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Have [`deliver`] ask `filter` about every `SIGSEGV` and `SIGBUS` first, with
+/// Have [`deliver`] ask `filter` about every signal a crash raises first, with
 /// the kernel's `siginfo_t` and context, and return without delivering when it
 /// answers true. `filter` must be async-signal-safe.
 pub fn set_fault_filter(filter: FaultFilter) {
@@ -917,7 +917,14 @@ fn termination_filtered(host: c_int) -> bool {
 pub type FaultFilter = fn(c_int, *mut libc::siginfo_t, *mut c_void) -> bool;
 
 fn filtered(host: c_int, info: *mut libc::siginfo_t, context: *mut c_void) -> bool {
-    if host != libc::SIGSEGV && host != libc::SIGBUS {
+    let faults = [
+        libc::SIGSEGV,
+        libc::SIGBUS,
+        libc::SIGABRT,
+        libc::SIGTRAP,
+        libc::SIGILL,
+    ];
+    if !faults.contains(&host) {
         return false;
     }
     match FAULT_FILTER.load(Ordering::Acquire) {

@@ -264,7 +264,8 @@ fn gpu_time() -> Option<u64> {
     for (name, busy) in clients.into_values().flatten() {
         *engines.entry(name).or_default() += busy;
     }
-    engines.into_values().max()
+    // Nothing counted: the frames are drawn by a driver that does not say.
+    engines.into_values().max().filter(|&busy| busy > 0)
 }
 
 /// The first word after `name`.

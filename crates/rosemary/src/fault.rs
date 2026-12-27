@@ -391,6 +391,11 @@ pub fn install() {
         return;
     }
     darwin::signal::set_fault_filter(fault_filter);
+    if std::env::var_os("ROSEMARY_HEALTH_LOG").is_some_and(|v| v == "1") {
+        REPORT_HANDLED.store(true, Ordering::Relaxed);
+        // The report needs more stack than a program's handler asks for.
+        darwin::signal::retain_altstack();
+    }
     // The main thread runs the guest too, and still has the 8 KiB stack the
     // Rust runtime gave it.
     install_alternate_stack();
@@ -756,8 +761,23 @@ pub(crate) fn fault_filter(
     info: *mut libc::siginfo_t,
     context: *mut libc::c_void,
 ) -> bool {
-    is_guarded_write(signal, info) || crate::recover::intercept(signal, info, context)
+    let memory = signal == libc::SIGSEGV || signal == libc::SIGBUS;
+    if memory
+        && (is_guarded_write(signal, info) || crate::recover::intercept(signal, info, context))
+    {
+        return true;
+    }
+    // The program's own reporter runs next, and says nothing in this log.
+    if REPORT_HANDLED.load(Ordering::Relaxed) {
+        describe(signal, info, context);
+    }
+    false
 }
+
+/// Whether a fault the program has a handler for is reported before that
+/// handler runs: with `ROSEMARY_HEALTH_LOG=1`, whose log is to say why a
+/// program ended.
+static REPORT_HANDLED: AtomicBool = AtomicBool::new(false);
 
 /// The handler. Prints, restores the previous disposition, and returns.
 extern "C" fn report(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
@@ -772,6 +792,12 @@ extern "C" fn report(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
     if crate::recover::intercept(signal, info, context) {
         return;
     }
+    describe(signal, info, context);
+    restore(signal);
+}
+
+/// Print the report.
+fn describe(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     // A fault *inside* this handler would recurse until the alternate stack ran
     // out, which would replace one unexplained crash with another.
     static REPORTING: AtomicBool = AtomicBool::new(false);
@@ -880,7 +906,6 @@ extern "C" fn report(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
     // gets a report of its own rather than the line above.
     REPORTER.store(0, Ordering::SeqCst);
     REPORTING.store(false, Ordering::SeqCst);
-    restore(signal);
 }
 
 /// Byte offset of `uc_mcontext` within Darwin's `ucontext_t`, where it is a

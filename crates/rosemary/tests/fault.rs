@@ -48,3 +48,46 @@ fn the_report_names_the_thread_that_faulted() {
         "the main thread is a guest thread here; stderr: {err}"
     );
 }
+
+const HANDLED_C: &str = r#"
+#include <signal.h>
+#include <unistd.h>
+
+static void mine(int signum, siginfo_t *info, void *context) {
+    write(1, "handled\n", 8);
+    _exit(7);
+}
+
+int main(void) {
+    static char stack[MINSIGSTKSZ];
+    stack_t alternate = { .ss_sp = stack, .ss_size = sizeof stack };
+    sigaltstack(&alternate, 0);
+    struct sigaction act = { .sa_sigaction = mine, .sa_flags = SA_SIGINFO | SA_ONSTACK };
+    sigaction(SIGSEGV, &act, 0);
+    *(volatile int *)16 = 1;
+    return 0;
+}
+"#;
+
+#[test]
+fn a_health_log_has_the_fault_a_program_handles_itself() {
+    let Some(path) = common::build_x86_64("guest_handled_fault", HANDLED_C, &[]) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    for log in ["0", "1"] {
+        let out = common::driver_command()
+            .args(["run", "--native", &path])
+            .env("ROSEMARY_HEALTH_LOG", log)
+            .output()
+            .expect("running the driver");
+        let err = String::from_utf8_lossy(&out.stderr);
+        // The program's handler runs either way.
+        assert_eq!(out.stdout, b"handled\n", "stderr: {err}");
+        assert_eq!(out.status.code(), Some(7), "stderr: {err}");
+        assert_eq!(
+            err.contains("rosemary: fault: SIGSEGV at 0x10"),
+            log == "1",
+            "stderr: {err}"
+        );
+    }
+}
