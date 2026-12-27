@@ -1269,6 +1269,13 @@ fn covers_display(sdl: sdl3::Window) -> bool {
     sdl3::video::display_bounds(display).is_some_and(|b| (b.x, b.y, b.w, b.h) == (x, y, w, h))
 }
 
+/// Whether gamescope is the desktop, whose window manager advertises the
+/// full-screen state and never applies it.
+fn in_gamescope() -> bool {
+    std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
+        || std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.eq_ignore_ascii_case("gamescope"))
+}
+
 /// Whether a shown fullscreen window covers `display`. Hidden and minimized
 /// ones leave the desktop panels visible.
 pub(crate) fn fullscreen_on(display: u32) -> bool {
@@ -4445,7 +4452,10 @@ unsafe extern "C" fn toggle_full_screen(receiver: Id, _sel: Sel, _sender: Id) {
     let live = window_of(receiver).sdl;
     let cancelled = live.is_null() || (was_shown && window_of(receiver).shown == 0);
     let covering = window_of(receiver).covering_fullscreen != 0;
-    if !cancelled && (wanted && !is_fullscreen(live) && covers_display(live) || !wanted && covering) {
+    if !cancelled
+        && (wanted && in_gamescope() && !is_fullscreen(live) && covers_display(live)
+            || !wanted && covering)
+    {
         let window = window_of(receiver);
         window.covering_fullscreen = wanted as usize;
         window.fullscreen = wanted as usize;
