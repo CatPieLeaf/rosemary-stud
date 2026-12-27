@@ -315,6 +315,35 @@ impl Gpu {
         budget.heap_usage[heap].saturating_add(length) <= limit
     }
 
+    /// Has the health log say how much of the device's own memory is in use.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn log_memory_use(&self) {
+        if !self.memory_budget {
+            return;
+        }
+        let physical = self.physical;
+        appkit::health::video_memory_from(move || {
+            let Some(instance) = crate::vulkan::instance() else {
+                return (0, 0);
+            };
+            let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut properties =
+                vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+            // SAFETY: the extension is enabled on this device, and both
+            // structures live across the call.
+            unsafe { instance.get_physical_device_memory_properties2(physical, &mut properties) };
+            let memory = properties.memory_properties;
+            (0..memory.memory_heap_count as usize)
+                .filter(|&heap| {
+                    let flags = memory.memory_heaps[heap].flags;
+                    flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                })
+                .fold((0, 0), |(used, most), heap| {
+                    (used + budget.heap_usage[heap], most + budget.heap_budget[heap])
+                })
+        });
+    }
+
     /// The heap private buffers are cut from, of `private_memory_type`.
     /// Every buffer reports the same admissible types, so one heap serves.
     fn private_buffer_heap(&self, bits: u32) -> Result<&Heap, String> {

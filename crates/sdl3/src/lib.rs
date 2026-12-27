@@ -1979,6 +1979,7 @@ pub mod video {
         pub const MOUSE_GRABBED: u64 = 0x0000_0100;
         pub const INPUT_FOCUS: u64 = 0x0000_0200;
         pub const HIGH_PIXEL_DENSITY: u64 = 0x0000_2000;
+        pub const MOUSE_RELATIVE: u64 = 0x0000_8000;
         pub const ALWAYS_ON_TOP: u64 = 0x0001_0000;
         pub const UTILITY: u64 = 0x0002_0000;
         pub const TOOLTIP: u64 = 0x0004_0000;
@@ -6999,7 +7000,18 @@ pub fn set_cursor(cursor: Cursor) -> bool {
         // Leaving the mode warps the pointer back to SDL's position.
         let _commits = crate::compositor::guard();
         // SAFETY: a window from SDL.
-        unsafe { f(window, enabled) }
+        let done = unsafe { f(window, enabled) };
+        RELATIVE_CHANGES[usize::from(!done)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        done
+    }
+
+    /// Changes of the relative mouse mode, made and refused.
+    static RELATIVE_CHANGES: [std::sync::atomic::AtomicU64; 2] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+    pub fn relative_mouse_changes() -> (u64, u64) {
+        let count = |at: usize| RELATIVE_CHANGES[at].load(std::sync::atomic::Ordering::Relaxed);
+        (count(0) + count(1), count(1))
     }
 
     /// Keep the pointer inside `window` while it has focus, still moving and
@@ -7180,6 +7192,24 @@ pub mod audio {
         // SAFETY: a live spec for the duration of the call, and the caller's
         // obligation for the callback.
         let stream = unsafe { open(device, &spec, callback, userdata) };
+        // Not the device's name, which often holds its owner's.
+        let state = match stream.is_null() {
+            true => format!("could not be opened: {}", crate::error()),
+            false => format!(
+                "opened at {} Hz for {} channel(s), on a device at {}",
+                spec.freq,
+                spec.channels,
+                format_of(device).map_or("an unknown rate".into(), |d| format!("{} Hz for {}", d.freq, d.channels))
+            ),
+        };
+        static LAST: std::sync::Mutex<[String; 2]> = std::sync::Mutex::new([const { String::new() }; 2]);
+        let recording = device == DEFAULT_RECORDING;
+        let last = &mut LAST.lock().expect("audio log")[usize::from(recording)];
+        if *last != state {
+            let what = if recording { "the microphone" } else { "sound" };
+            eprintln!("rosemary: audio: {what} {state}");
+            *last = state;
+        }
         (!stream.is_null()).then_some(stream)
     }
 

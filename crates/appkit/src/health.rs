@@ -1,6 +1,8 @@
 //! `ROSEMARY_HEALTH_LOG=1`: how the program is doing, for a launcher's log.
 //!
 //! Once a minute, one line with the frame rate and what may be limiting it.
+//! A line when a window, the display or who has the pointer changes, at most
+//! one a second for each. Input is only counted: no key, text or name is kept.
 //! When the program stops answering or drawing, what each of its threads is
 //! waiting in, and a line when it goes on. Everything is read from `/proc`:
 //! no thread is stopped or signalled for it.
@@ -9,8 +11,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs::read_to_string;
 use std::os::unix::fs::FileExt as _;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_secs(1);
@@ -29,11 +31,114 @@ static LONGEST_GAP: AtomicU64 = AtomicU64::new(0);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static FIRST: OnceLock<Option<Instant>> = OnceLock::new();
 
+fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("ROSEMARY_HEALTH_LOG").as_deref() == Ok("1"))
+}
+
+/// What each thing last noted is, and whether that was logged.
+static NOTES: Mutex<BTreeMap<String, (String, bool)>> = Mutex::new(BTreeMap::new());
+
+/// `what` is now `state`: logged at the next tick, if it is news by then.
+pub fn note(what: String, state: String) {
+    if !enabled() {
+        return;
+    }
+    let mut notes = NOTES.lock().expect("health notes");
+    if notes.get(&what).is_none_or(|(known, _)| *known != state) {
+        notes.insert(what, (state, false));
+    }
+}
+
+fn log_notes() {
+    let mut fresh = Vec::new();
+    for (what, (state, logged)) in NOTES.lock().expect("health notes").iter_mut() {
+        if !std::mem::replace(logged, true) {
+            fresh.push(format!("rosemary: health: {what}: {state}\n"));
+        }
+    }
+    if !fresh.is_empty() {
+        eprint!("{}", fresh.concat());
+    }
+}
+
+/// The video memory in use and the most the driver will give, in bytes.
+type VideoMemory = Box<dyn Fn() -> (u64, u64) + Send + Sync>;
+static VIDEO_MEMORY: OnceLock<VideoMemory> = OnceLock::new();
+
+pub fn video_memory_from(source: impl Fn() -> (u64, u64) + Send + Sync + 'static) {
+    if enabled() {
+        let _ = VIDEO_MEMORY.set(Box::new(source));
+    }
+}
+
+static MOUSE_EVENTS: AtomicU64 = AtomicU64::new(0);
+static KEY_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// An event the desktop sent, before the program sees it.
+pub(crate) fn event(event: &sdl3::video::Event) {
+    use sdl3::video::{self, Event, flags};
+    let window = match event {
+        Event::MouseMotion { .. } | Event::MouseButton { .. } | Event::MouseWheel { .. } => {
+            MOUSE_EVENTS.fetch_add(1, Relaxed);
+            return;
+        }
+        Event::Key { .. } => {
+            KEY_EVENTS.fetch_add(1, Relaxed);
+            return;
+        }
+        _ if !enabled() => return,
+        Event::Quit => {
+            eprintln!("rosemary: health: the desktop asked the program to quit");
+            return;
+        }
+        Event::WindowClosed { window } => {
+            eprintln!("rosemary: health: window {window} was asked to close");
+            return;
+        }
+        Event::WindowResized { window, .. }
+        | Event::WindowState { window }
+        | Event::WindowFocus { window, .. }
+        | Event::WindowDisplayChanged { window }
+        | Event::WindowBackingChanged { window } => *window,
+        _ => return,
+    };
+    let handle = video::window_from_id(window);
+    if handle.is_null() {
+        return;
+    }
+    // Menus and tooltips come and go too often to say.
+    let shown = video::window_flags(handle);
+    if shown & (flags::TOOLTIP | flags::POPUP_MENU) != 0 {
+        return;
+    }
+    let mut state = String::new();
+    if let (Some((width, height)), Some((wide, high))) = (
+        video::window_size(handle),
+        video::window_size_in_pixels(handle),
+    ) {
+        let _ = write!(state, "{width}x{height} ({wide}x{high} pixels)");
+    }
+    for (flag, name) in [
+        (flags::FULLSCREEN, "full screen"),
+        (flags::HIDDEN, "hidden"),
+        (flags::MINIMIZED, "minimised"),
+        (flags::MAXIMIZED, "maximised"),
+        (flags::INPUT_FOCUS, "focused"),
+        (flags::MOUSE_RELATIVE, "holds the mouse"),
+    ] {
+        if shown & flag != 0 {
+            let _ = write!(state, ", {name}");
+        }
+    }
+    note(format!("window {window}"), state);
+}
+
 /// The program takes its next frame. The first starts the log, so that only a process
 /// which draws has one.
 pub fn frame() {
     let first = FIRST.get_or_init(|| {
-        if std::env::var("ROSEMARY_HEALTH_LOG").as_deref() != Ok("1") {
+        if !enabled() {
             return None;
         }
         std::thread::Builder::new()
@@ -80,6 +185,7 @@ fn watch() {
     loop {
         std::thread::sleep(TICK);
         minute.tick();
+        log_notes();
         let pump_quiet = pumped.quiet(crate::event::pumps());
         let draw_quiet = drawn.quiet(FRAMES.load(Relaxed));
         // Without focus a program may draw nothing, hidden or minimised.
@@ -173,6 +279,18 @@ fn kilobytes(text: &str, name: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Mouse events, key events, changes of who has the pointer, and how many of
+/// those the desktop refused.
+fn input() -> [u64; 4] {
+    let (locks, refused) = sdl3::video::relative_mouse_changes();
+    [
+        MOUSE_EVENTS.load(Relaxed),
+        KEY_EVENTS.load(Relaxed),
+        locks,
+        refused,
+    ]
+}
+
 /// What one line is counted from.
 struct Minute {
     at: Instant,
@@ -183,6 +301,7 @@ struct Minute {
     scheduled: (u64, u64),
     process: u64,
     gpu: Option<u64>,
+    input: [u64; 4],
     clock: Vec<u64>,
 }
 
@@ -199,6 +318,7 @@ impl Minute {
             scheduled: scheduled(&main),
             process: process_time(),
             gpu: gpu_time(),
+            input: input(),
             clock: Vec::new(),
             main,
         }
@@ -246,6 +366,21 @@ impl Minute {
         if let (Some(now), Some(then)) = (gpu_time(), self.gpu) {
             let _ = write!(line, "; GPU {:.0}%", share(now, then));
         }
+        if let Some(memory) = VIDEO_MEMORY.get() {
+            let (used, most) = memory();
+            let _ = write!(
+                line,
+                "; video memory {:.1} of {:.1} GB",
+                used as f64 / 1e9,
+                most as f64 / 1e9
+            );
+        }
+        let now = input();
+        let [mouse, keys, locks, refused] = std::array::from_fn(|i| now[i] - self.input[i]);
+        let _ = write!(
+            line,
+            "; {mouse} mouse and {keys} key events, mouse lock changed {locks} times, {refused} refused"
+        );
         let status = read_to_string("/proc/self/status").unwrap_or_default();
         let system = read_to_string("/proc/meminfo").unwrap_or_default();
         let _ = write!(

@@ -811,6 +811,7 @@ pub(crate) fn terminate_if_requested() {
     if !TERMINATION_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
+    eprintln!("rosemary: asked to quit by a signal");
     let app = shared();
     if !app.is_null() {
         // SAFETY: the shared application, whose `-terminate:` is this crate's.
@@ -822,8 +823,10 @@ pub(crate) fn terminate_if_requested() {
 unsafe extern "C" fn terminate(receiver: Id, _sel: Sel, _sender: Id) {
     // SAFETY: an application.
     if !unsafe { should_terminate(receiver) } {
+        eprintln!("rosemary: the program was asked to quit and goes on");
         return;
     }
+    eprintln!("rosemary: the program quits");
     // SAFETY: an application.
     let delegate = unsafe { (*(receiver as *const Application)).delegate };
     let notification =

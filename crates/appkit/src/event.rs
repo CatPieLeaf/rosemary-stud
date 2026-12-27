@@ -441,6 +441,8 @@ fn trace_views() {
 }
 
 pub(crate) fn deliver(event: sdl3::video::Event) {
+    #[cfg(target_os = "linux")]
+    crate::health::event(&event);
     if !crate::dialog::deliver_modal(&event) {
         deliver_past_modal(event);
     }

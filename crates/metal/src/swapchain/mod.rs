@@ -5403,6 +5403,20 @@ impl Swapchain {
             self.last_wsi_error = Some(error);
             format!("vkGetSwapchainImagesKHR failed with {error:?}")
         })?;
+        #[cfg(target_os = "linux")]
+        {
+            self.gpu.log_memory_use();
+            appkit::health::note(
+                "display".into(),
+                format!(
+                    "{}x{}, {present_mode:?}, {} images, {:?}",
+                    extent.width,
+                    extent.height,
+                    images.len(),
+                    chosen.format
+                ),
+            );
+        }
         if crate::stats::enabled() {
             eprintln!(
                 "rosemary: Metal: swapchain mode={present_mode:?} images min={} max={} requested={count} actual={}",
