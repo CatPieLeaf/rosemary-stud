@@ -343,14 +343,6 @@ fn show(notification: Id) {
     }
 }
 
-/// Whether the program is in front, where its delegate decides what is shown.
-fn in_front() -> bool {
-    crate::window::all()
-        .into_iter()
-        .filter_map(crate::window::facts)
-        .any(|facts| facts.shown && facts.key)
-}
-
 /// On the main thread: ask the delegate when the program is in front, as a Mac
 /// does, and otherwise show it.
 fn deliver(request: Id) {
@@ -360,7 +352,8 @@ fn deliver(request: Id) {
     set(notification, "date", unsafe {
         objc::msg_send!(objc::class::ptr(class(c"NSDate")) as Id, objc::sel::get("date"); Id)
     });
-    if !in_front() {
+    // The host's focus: the last key window stays key without it, and `-isActive` is always YES.
+    if !crate::window::has_host_focus() {
         return show(notification);
     }
     const WILL_PRESENT: &str =
