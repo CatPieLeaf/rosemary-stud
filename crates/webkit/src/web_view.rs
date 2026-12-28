@@ -1211,18 +1211,25 @@ unsafe extern "C" fn init_with_frame_configuration(
     let mut page = std::ptr::null_mut();
     let mut surface = None;
     if let Some(engine) = engine::get() {
-        // SAFETY: a configuration, made or retained above.
-        page = unsafe { make_page(engine, configuration, id) };
-        if !page.is_null() {
-            surface = map_view(
-                engine,
-                page,
-                frame.size.width.round() as c_int,
-                frame.size.height.round() as c_int,
-            );
-            if surface.is_none() {
-                engine::warn_once("a web view's WPE view has no Wayland surface; it will not show");
+        // WebKit can probe EGL and Vulkan on the small stack of an app's fiber.
+        if let Err(error) = engine::with_large_stack(|| {
+            // SAFETY: a configuration, made or retained above.
+            page = unsafe { make_page(engine, configuration, id) };
+            if !page.is_null() {
+                surface = map_view(
+                    engine,
+                    page,
+                    frame.size.width.round() as c_int,
+                    frame.size.height.round() as c_int,
+                );
+                if surface.is_none() {
+                    engine::warn_once("a web view's WPE view has no Wayland surface; it will not show");
+                }
             }
+        }) {
+            engine::warn_once(&format!(
+                "could not allocate a larger stack for WebKit: {error}"
+            ));
         }
     }
     let surface = surface.unwrap_or(0);
@@ -2269,6 +2276,14 @@ mod tests {
     #[test]
     #[ignore = "requires WPE WebKit and a private compositor; run alone"]
     fn load_request_sends_custom_headers_to_http_server() {
+        let thread = std::thread::Builder::new();
+        // Match the app fiber size only where WebKit can switch stacks.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let thread = thread.stack_size(256 * 1024);
+        thread.spawn(check_request_headers).unwrap().join().unwrap();
+    }
+
+    fn check_request_headers() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::time::{Duration, Instant};
