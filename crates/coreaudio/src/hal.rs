@@ -1187,13 +1187,18 @@ pub unsafe extern "C" fn AudioDeviceStop(object: ObjectId, id: *mut c_void) -> i
 /// # Safety
 ///
 /// No other thread may still use this proc's stream handle.
-unsafe fn stop(registration: &std::sync::Mutex<Proc>) {
+unsafe fn stop(registration: &Mutex<Proc>) {
     let stream = std::mem::replace(
-        &mut registration.lock().unwrap_or_else(|e| e.into_inner()).stream,
+        &mut registration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stream,
         std::ptr::null_mut(),
     );
+    // Outside the lock, for the reason `crate::pause_streams` gives.
     if !stream.is_null() {
-        // SAFETY: the caller's obligation; the handle came from `AudioDeviceStart`.
+        // SAFETY: the caller's obligation; the handle came from
+        // `AudioDeviceStart`.
         unsafe { sdl3::audio::destroy(stream) };
     }
 }
@@ -1254,11 +1259,10 @@ unsafe extern "C" fn drive(
     let Some(registration) = proc_for(userdata) else {
         return;
     };
-    // Held across the guest's call for the reason `render::feed` holds its own:
-    // `AudioDeviceStop` takes it too, so a guest cannot free what it is being
-    // asked to fill.
+    // Held across the guest's call: `AudioDeviceStop` takes it too, so a guest
+    // cannot free what it is being asked to fill.
     let mut registration = registration.lock().unwrap_or_else(|e| e.into_inner());
-    if registration.stream.is_null() {
+    if registration.stream != stream {
         return;
     }
     // On SDL's thread, as in `render::feed`.

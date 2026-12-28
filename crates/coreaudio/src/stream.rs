@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use crate::Unit;
 
@@ -127,19 +129,95 @@ pub fn open(unit: &mut Unit, spec: sdl3::AudioSpec, handle: *mut c_void) -> bool
     let stream = unsafe { sdl3::audio::open_playback(spec, Some(crate::render::feed), handle) };
     match stream {
         Some(stream) => {
-            unit.stream = stream;
+            unit.stream = Some(Stream::new(stream));
             true
         }
         None => false,
     }
 }
 
-/// Detach a unit's playback stream, for the caller to destroy once it has
-/// released the unit's lock: SDL's destroy waits for a callback in flight, and
-/// that callback ([`crate::render::feed`]) takes the lock.
-pub fn detach(unit: &mut Unit) -> sdl3::AudioStream {
-    unit.running = false;
-    std::mem::replace(&mut unit.stream, std::ptr::null_mut())
+thread_local! {
+    /// Whether this thread is SDL's, inside one of a unit's callbacks.
+    static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks this thread as inside a unit's callback until dropped.
+pub(crate) struct CallbackScope(());
+
+impl CallbackScope {
+    pub(crate) fn enter() -> CallbackScope {
+        IN_CALLBACK.set(true);
+        CallbackScope(())
+    }
+}
+
+impl Drop for CallbackScope {
+    fn drop(&mut self) {
+        IN_CALLBACK.set(false);
+    }
+}
+
+/// A stream a unit opened, destroyed with its last user.
+///
+/// None of its calls, nor dropping it, may be made with the unit's lock held:
+/// SDL waits for a callback in flight, which takes it.
+pub(crate) struct Stream(pub(crate) sdl3::AudioStream);
+
+// SAFETY: SDL's audio stream calls lock the stream or its device, and may be
+// made on any thread.
+unsafe impl Send for Stream {}
+// SAFETY: as above.
+unsafe impl Sync for Stream {}
+
+impl Stream {
+    pub(crate) fn new(stream: sdl3::AudioStream) -> Arc<Stream> {
+        Arc::new(Stream(stream))
+    }
+
+    /// Whether `held` is the stream SDL calls `stream`.
+    pub(crate) fn is(held: &Option<Arc<Stream>>, stream: sdl3::AudioStream) -> bool {
+        held.as_ref().is_some_and(|held| held.0 == stream)
+    }
+
+    pub(crate) fn resume(&self) {
+        // SAFETY: a stream this crate opened, alive for as long as `self`.
+        unsafe { sdl3::audio::resume(self.0) };
+    }
+
+    /// Returns once no callback of the stream is running, unless it is called
+    /// from one.
+    pub(crate) fn pause(&self) {
+        // SAFETY: as in `resume`.
+        unsafe { sdl3::audio::pause(self.0) };
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // SAFETY: the last user is gone.
+        unsafe { destroy(self.0) };
+    }
+}
+
+/// Destroy a stream once no callback is inside it.
+///
+/// # Safety
+///
+/// Nothing else may use the stream, and no lock its callback takes may be held.
+unsafe fn destroy(stream: sdl3::AudioStream) {
+    if !IN_CALLBACK.get() {
+        // SAFETY: the caller's obligation.
+        unsafe { sdl3::audio::destroy(stream) };
+        return;
+    }
+    // A guest disposing a unit from a render callback. SDL would free the
+    // stream it is still reading and wait for this very thread, so another one
+    // waits for the callback to return.
+    let stream = stream as usize;
+    std::thread::spawn(move || {
+        // SAFETY: as above.
+        unsafe { sdl3::audio::destroy(stream as sdl3::AudioStream) };
+    });
 }
 
 #[cfg(test)]
