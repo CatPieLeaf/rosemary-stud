@@ -23,6 +23,11 @@ const NO_DEVICE: IOReturn = 0xe000_02c0u32 as i32;
 /// Iterator handles are kept separate from the positive SDL instance ids used
 /// as synthetic `io_service_t`s.
 static NEXT_ITERATOR: AtomicU32 = AtomicU32::new(0x8000_0000);
+
+/// The framebuffer service behind every display: one, as there is one GPU
+/// here. Apart from SDL's instance ids, which count from 1, and the iterators.
+pub const DISPLAY_SERVICE: IoObject = 0x4000_0000;
+
 /// An iterator's services and how far through them it is. Kept whole rather
 /// than consumed, so `IOIteratorReset` can start it over.
 struct Listing {
@@ -302,6 +307,30 @@ fn property(device: &crate::hid::Device, key: &[u8]) -> CFTypeRef {
     }
 }
 
+/// A property of [`DISPLAY_SERVICE`]: `IOFBMemorySize`, the GPU's memory in
+/// bytes. Roblox sizes its light grid by it under OpenGL, and without an
+/// answer lights only a short way around the player.
+fn display_property(key: &[u8]) -> CFTypeRef {
+    match key {
+        b"IOFBMemorySize" => sdl3::gpu_memory::total_bytes().map_or(std::ptr::null(), |bytes| {
+            let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
+            collections::new_number(collections::Number::Integer(bytes))
+        }),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+fn display_properties() -> CFTypeRef {
+    let value = display_property(b"IOFBMemorySize");
+    match value.is_null() {
+        true => empty_dictionary(),
+        false => matching_dictionary(
+            corefoundation::string::from_bytes(b"IOFBMemorySize", false),
+            value,
+        ),
+    }
+}
+
 fn device_usage_pairs(device: &crate::hid::Device) -> CFTypeRef {
     let page = corefoundation::string::from_bytes(b"DeviceUsagePage", false);
     let usage = corefoundation::string::from_bytes(b"DeviceUsage", false);
@@ -409,9 +438,11 @@ pub unsafe extern "C" fn IORegistryEntryCreateCFProperty(
     let key = unsafe { corefoundation::string::as_string(key) }
         .map(|s| s.utf8())
         .unwrap_or_default();
-    let value = crate::api::device_for_service(entry)
-        .map(|device| property(&device, &key))
-        .unwrap_or(std::ptr::null_mut());
+    let value = match entry {
+        DISPLAY_SERVICE => display_property(&key),
+        _ => crate::api::device_for_service(entry)
+            .map_or(std::ptr::null(), |device| property(&device, &key)),
+    };
     crate::trace_hid(format_args!(
         "IORegistryEntryCreateCFProperty entry={entry} key={} -> {}",
         String::from_utf8_lossy(&key),
@@ -443,7 +474,10 @@ pub unsafe extern "C" fn IORegistryEntryCreateCFProperties(
     _allocator: CFTypeRef,
     _options: u32,
 ) -> KernReturn {
-    let values = crate::api::device_for_service(entry).map(|device| registry_properties(&device));
+    let values = match entry {
+        DISPLAY_SERVICE => Some(display_properties()),
+        _ => crate::api::device_for_service(entry).map(|device| registry_properties(&device)),
+    };
     crate::trace_hid(format_args!(
         "IORegistryEntryCreateCFProperties entry={entry} -> {}",
         values.is_some()
@@ -724,9 +758,8 @@ pub unsafe extern "C" fn KextManagerCopyLoadedKextInfo(
 
 /// `CFDictionaryRef IODisplayCreateInfoDictionary(io_service_t, IOOptionBits)`.
 ///
-/// Empty, which is what IOGraphicsLib answers when no display service stands
-/// behind the framebuffer - and `CGDisplayIOServicePort` names none here.
-/// Never null, as on a Mac.
+/// Empty, which is what IOGraphicsLib answers for a framebuffer it knows no
+/// display of. Never null, as on a Mac.
 pub unsafe extern "C" fn IODisplayCreateInfoDictionary(
     _framebuffer: u32,
     _options: u32,
@@ -771,5 +804,37 @@ exports::exports! {
         "IORegisterForSystemPower" => IORegisterForSystemPower,
         "IODeregisterForSystemPower" => IODeregisterForSystemPower,
         "IOAllowPowerChange" | "IOCancelPowerChange" => IOAllowPowerChange,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_display_service_answers_its_memory() {
+        let mut properties: CFTypeRef = std::ptr::null();
+        // SAFETY: a writable out parameter.
+        let result = unsafe {
+            IORegistryEntryCreateCFProperties(
+                DISPLAY_SERVICE,
+                &mut properties,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(result, SUCCESS);
+        let key = corefoundation::string::from_bytes(b"IOFBMemorySize", false);
+        // SAFETY: the dictionary just made, and a string.
+        let value = unsafe { corefoundation::api::CFDictionaryGetValue(properties, key) };
+        // SAFETY: null or the dictionary's number.
+        let answered = unsafe { collections::number_value(value) };
+        match sdl3::gpu_memory::total_bytes() {
+            Some(bytes) => assert!(matches!(
+                answered,
+                Some((collections::Number::Integer(n), _)) if n as u64 == bytes
+            )),
+            None => assert!(answered.is_none()),
+        }
     }
 }

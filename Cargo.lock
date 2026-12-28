@@ -167,6 +167,7 @@ dependencies = [
  "exports",
  "foundation",
  "gamecontroller",
+ "iokit",
  "iosurface",
  "libc",
  "objc",

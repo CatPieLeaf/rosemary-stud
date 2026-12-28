@@ -8,6 +8,7 @@ mod cocoa;
 pub mod compositor;
 pub mod desktop;
 mod glx;
+pub mod gpu_memory;
 #[cfg(any(test, feature = "test-support"))]
 pub mod isolated;
 pub mod input_map;
