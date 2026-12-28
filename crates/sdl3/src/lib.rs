@@ -6352,7 +6352,7 @@ pub mod video {
             (f64::from(hot_x) / scale.0) as i32,
             (f64::from(hot_y) / scale.1) as i32,
         );
-        let (width, height, mut pixels, cropped_hot) =
+        let (width, height, pixels, cropped_hot) =
             crop_cursor(width as usize, height as usize, pixels, bitmap_hot);
         let shown = (
             ((f64::from(width) * scale.0).round() as i32).max(1),
@@ -6362,6 +6362,10 @@ pub mod video {
             (f64::from(cropped_hot.0) * scale.0) as i32,
             (f64::from(cropped_hot.1) * scale.1) as i32,
         );
+        let mut drawn = pixels.clone();
+        if host_is_wayland() {
+            undo_linear_premultiply(&mut drawn);
+        }
         // SAFETY: the buffer is `width * height * 4` bytes, which is what the
         // format and pitch describe, and it outlives the surface.
         let surface = unsafe {
@@ -6369,7 +6373,7 @@ pub mod video {
                 width,
                 height,
                 PIXELFORMAT_RGBA,
-                pixels.as_mut_ptr().cast(),
+                drawn.as_mut_ptr().cast(),
                 width * 4,
             )
         };
@@ -6397,6 +6401,48 @@ pub mod video {
         }
         crate::desktop::colour_cursor_made(cursor, (width, height), &pixels, cropped_hot);
         Some(cursor)
+    }
+
+    /// Make RGBA `pixels` come out of SDL's Wayland cursor with their colour
+    /// times their alpha, as a compositor blends them. SDL multiplies them in
+    /// linear light there (not on X11), which brightens every pixel that is
+    /// partly clear: white at alpha 1 becomes 13, a dot around Roblox's arrow.
+    fn undo_linear_premultiply(pixels: &mut [u8]) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            let alpha = f32::from(pixel[3]) / 255.0;
+            if alpha == 0.0 || alpha == 1.0 {
+                continue;
+            }
+            for channel in &mut pixel[..3] {
+                let wanted = srgb_to_linear(f32::from(*channel) / 255.0 * alpha);
+                *channel = (linear_to_srgb(wanted / alpha) * 255.0).round() as u8;
+            }
+        }
+    }
+
+    fn srgb_to_linear(v: f32) -> f32 {
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    }
+
+    fn linear_to_srgb(v: f32) -> f32 {
+        if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_wayland_cursors_faint_pixels_keep_their_brightness() {
+        for alpha in 0..=255u8 {
+            for colour in 0..=255u8 {
+                let mut pixel = [colour, colour, colour, alpha];
+                undo_linear_premultiply(&mut pixel);
+                assert_eq!(pixel[3], alpha);
+                // What SDL's Wayland cursor does with it.
+                let a = f32::from(alpha) / 255.0;
+                let shown = linear_to_srgb(srgb_to_linear(f32::from(pixel[0]) / 255.0) * a) * 255.0;
+                let wanted = f32::from(colour) * a;
+                assert!((shown - wanted).abs() < 1.0, "{colour} at {alpha}: {shown}, not {wanted}");
+            }
+        }
     }
 
     /// The smallest part of a `width * height` RGBA cursor that holds every
