@@ -188,6 +188,51 @@ fn record_copy_buffer_to_buffer(
     });
 }
 
+/// `-fillBuffer:range:value:`.
+pub(super) unsafe extern "C" fn fill_buffer(
+    receiver: Id,
+    _sel: Sel,
+    destination: Id,
+    range: NsRange,
+    value: u8,
+) {
+    // SAFETY: an encoder of this crate's.
+    unsafe { EncoderHandle::of(receiver) }
+        .call(move |encoder| record_fill_buffer(encoder, destination, range, value));
+}
+
+fn record_fill_buffer(encoder: &mut Encoder, destination: Id, range: NsRange, value: u8) {
+    if destination.is_null() || range.length == 0 {
+        return;
+    }
+    let command = encoder.command();
+    // SAFETY: only buffers of this crate's reach a blit encoder.
+    let buffer = unsafe { object::body::<Buffer>(destination) };
+    let (offset, size) = (range.location, range.length);
+    // macOS asks for multiples of four, as Vulkan does.
+    if !holds(buffer, offset, size) || !(offset | size).is_multiple_of(4) {
+        return refuse(
+            "fillBuffer:range:value:",
+            format!(
+                "{size} bytes at {offset} of a {}-byte buffer",
+                buffer.inner.length
+            ),
+        );
+    }
+    let (to, at) = buffer.device_range(offset, size);
+    encoder.track_fill(Operand::Buffer(to, at, size));
+    // SAFETY: recording into this command buffer.
+    encoder.record_named("blit fillBuffer", || unsafe {
+        command.gpu.device.cmd_fill_buffer(
+            command.command_buffer,
+            to,
+            at,
+            size,
+            u32::from_ne_bytes([value; 4]),
+        );
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe extern "C" fn copy_buffer_to_texture(
     receiver: Id,

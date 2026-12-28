@@ -2206,7 +2206,7 @@ fn a_window_that_covers_its_display_still_asks_the_compositor_for_full_screen() 
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     objc::arc::release(object);
-    unsafe { objc::arc::pool_pop(pool) };
+    objc::arc::pool_pop(pool);
 }
 
 /// Roblox's shift lock can warp the pointer to its centre and lock it at once,
@@ -2253,5 +2253,5 @@ fn a_pointer_locked_right_after_a_warp_freezes_where_it_was_put() {
     assert_eq!(frozen, (to.x as f32, to.y as f32));
     settle();
     objc::arc::release(object);
-    unsafe { objc::arc::pool_pop(pool) };
+    objc::arc::pool_pop(pool);
 }

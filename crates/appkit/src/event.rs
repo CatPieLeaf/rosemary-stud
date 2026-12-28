@@ -631,6 +631,7 @@ fn deliver_mapped(event: sdl3::video::Event, from: Typed) {
         Event::WindowFocus { window, gained } => {
             crate::decor::focus_changed(window, gained);
             crate::cursor::focus_changed();
+            coreservices::process::set_in_front(window::has_host_focus());
             // Control may be let go where this pump never hears of it.
             if !gained {
                 release_mapped(window);

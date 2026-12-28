@@ -383,7 +383,7 @@ impl Encoder {
         let token = unsafe { record.read_unaligned() };
         let gpu = self.command().gpu;
         if token == 0 {
-            return gpu.null_descriptors.then_some((std::ptr::null_mut(), 0));
+            return Some((std::ptr::null_mut(), 0));
         }
         let id = argument::resolve(token, kind, gpu)?;
         // The command buffer's epoch keeps it from here on.
@@ -401,7 +401,10 @@ impl Encoder {
             0
         };
         match kind {
-            Kind::Texture => self.note_read(id),
+            Kind::Texture => {
+                self.command().note_surface_use(id);
+                self.note_read(id);
+            }
             Kind::Buffer => self.note_buffer_read(id),
             _ => {}
         }
@@ -541,6 +544,21 @@ impl Encoder {
                             (0, 0, 0)
                         } else if is_texel_buffer {
                             (texture.texel_view.as_raw(), 0, 0)
+                        } else if binding.cube_faces {
+                            match texture.cube_faces_view() {
+                                Ok(view) => (view.as_raw(), 0, 0),
+                                Err(reason) => {
+                                    unbound(
+                                        binding,
+                                        &format!("is a cube without a view of its faces: {reason}"),
+                                        null_descriptors,
+                                    );
+                                    if !null_descriptors {
+                                        continue;
+                                    }
+                                    (0, 0, 0)
+                                }
+                            }
                         } else {
                             (texture.image.view.as_raw(), 0, 0)
                         }

@@ -64,6 +64,8 @@ pub(super) unsafe extern "C" fn new_command_buffer(receiver: Id, _sel: Sel) -> I
             retained_set: AddressSet::default(),
             arena: UploadArena::default(),
             snapshots: Vec::new(),
+            surface_uses: Vec::new(),
+            surface_writes: Vec::new(),
             framebuffers: Vec::new(),
             secondaries: Vec::new(),
             secondary: false,
@@ -160,6 +162,31 @@ pub(super) unsafe extern "C" fn command_buffer_queue(receiver: Id, _sel: Sel) ->
 
 pub(super) unsafe extern "C" fn command_buffer_status(receiver: Id, _sel: Sel) -> u64 {
     unsafe { CommandHandle::of(receiver) }.completion.get()
+}
+
+/// `-error`: why a command buffer failed, or nil when it has not.
+pub(super) unsafe extern "C" fn command_buffer_error(receiver: Id, sel: Sel) -> Id {
+    /// `MTLCommandBufferStatusError`.
+    const ERROR: u64 = 5;
+    /// `MTLCommandBufferErrorInternal`.
+    const INTERNAL: i64 = 1;
+    // SAFETY: a command buffer of this crate's.
+    if unsafe { command_buffer_status(receiver, sel) } != ERROR {
+        return std::ptr::null_mut();
+    }
+    foundation::error::make(
+        "MTLCommandBufferErrorDomain",
+        INTERNAL,
+        "The command buffer could not be executed.",
+    )
+}
+
+pub(super) unsafe extern "C" fn set_threadgroup_memory(
+    _receiver: Id,
+    _sel: Sel,
+    _length: u64,
+    _index: u64,
+) {
 }
 
 pub(super) unsafe extern "C" fn command_buffer_gpu_start_time(receiver: Id, _sel: Sel) -> f64 {
@@ -426,6 +453,7 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
     // Later submissions, and the presentation of what this one drew, see
     // everything it wrote.
     command.flush_hazards();
+    let surface_copies = command.synchronize_surfaces();
     command.make_writes_host_visible();
     if command.timestamps != vk::QueryPool::null() {
         // SAFETY: recording into this command buffer, which has not ended.
@@ -475,6 +503,7 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
         epoch,
         uploads: arena.chunks,
         staging: arena.staging,
+        surface_copies,
         framebuffers: std::mem::take(&mut command.framebuffers),
         secondaries: std::mem::take(&mut command.secondaries),
         captures: std::mem::take(&mut command.captures),

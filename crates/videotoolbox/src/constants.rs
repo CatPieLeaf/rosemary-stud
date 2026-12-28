@@ -7,6 +7,7 @@ pub const kVTPropertyReadOnlyErr: i32 = -12901;
 pub const kVTParameterErr: i32 = -12902;
 pub const kVTInvalidSessionErr: i32 = -12903;
 pub const kVTAllocationFailedErr: i32 = -12904;
+pub const kVTPixelTransferNotSupportedErr: i32 = -12905;
 pub const kVTCouldNotFindVideoDecoderErr: i32 = -12906;
 pub const kVTCouldNotFindVideoEncoderErr: i32 = -12908;
 pub const kVTVideoDecoderBadDataErr: i32 = -12909;

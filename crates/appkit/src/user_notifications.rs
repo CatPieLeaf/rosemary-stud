@@ -676,6 +676,7 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         ("_UNNotificationDefaultActionIdentifier", DEFAULT_ACTION),
         ("_UNNotificationDismissActionIdentifier", DISMISS_ACTION),
         ("_UNErrorDomain", "UNErrorDomain"),
+        ("_UNNotificationAttachmentOptionsTypeHintKey", "typeHint"),
     ]);
     for (name, _) in CLASSES {
         let (name, class) = (name.to_string_lossy(), class(name));

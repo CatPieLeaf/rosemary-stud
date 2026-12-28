@@ -38,6 +38,7 @@ mod cf_attributed_string;
 pub mod characterset;
 mod constant;
 pub mod cookies;
+mod date_symbols;
 pub mod decimal;
 pub mod defaults;
 mod define;
@@ -124,6 +125,7 @@ pub fn bootstrap() {
         keyedarchiver::install();
         locale::install();
         formatter::install();
+        date_symbols::install();
         timer::install();
         timezone::install();
         thread::install();
@@ -295,12 +297,15 @@ pub const CLASSES: &[&str] = &[
     "NSIndexSet",
     "NSMutableIndexSet",
     "NSURLComponents",
+    "NSURLQueryItem",
     "NSHTTPCookie",
     "NSHTTPCookieStorage",
     "NSUserDefaults",
     "NSMutableString",
     "NSArray",
     "NSMutableArray",
+    "NSConstantArray",
+    "NSConstantDictionary",
     // CoreFoundation's, as on macOS, where a read stream is toll-free bridged.
     "NSStream",
     "NSInputStream",
@@ -459,6 +464,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "_NSFileHandleNotificationFileHandleItem",
         "NSFileHandleNotificationFileHandleItem",
     ),
+    ("_NSGregorianCalendar", "gregorian"),
     ("_NSCalendarIdentifierGregorian", "gregorian"),
     ("_NSCalendarIdentifierISO8601", "iso8601"),
     ("_NSURLIsWritableKey", "NSURLIsWritableKey"),
@@ -543,6 +549,25 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "NSUserActivityTypeBrowsingWeb",
     ),
     ("_NSUserNotificationDefaultSoundName", "DefaultSoundName"),
+    // Archiving, errors and proxies.
+    ("_NSDebugDescriptionErrorKey", "NSDebugDescription"),
+    ("_NSKeyedArchiveRootObjectKey", "root"),
+    (
+        "_kCFProxyTypeAutoConfigurationJavaScript",
+        "kCFProxyTypeAutoConfigurationJavaScript",
+    ),
+    (
+        "_kCFProxyAutoConfigurationURLKey",
+        "kCFProxyAutoConfigurationURLKey",
+    ),
+    (
+        "_kCFProxyAutoConfigurationJavaScriptKey",
+        "kCFProxyAutoConfigurationJavaScriptKey",
+    ),
+    (
+        "_kCFProxyTypeAutoConfigurationURL",
+        "kCFProxyTypeAutoConfigurationURL",
+    ),
 ];
 
 pub const NOTIFICATION_NAMES: &[&str] = &[

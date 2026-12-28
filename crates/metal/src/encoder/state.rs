@@ -126,12 +126,15 @@ pub(super) unsafe extern "C" fn order_after_earlier_passes(receiver: Id, _sel: S
 /// `-useResource:usage:` and its form with stages: as
 /// [`order_after_earlier_passes`], and a texture may be read from here on.
 pub(super) unsafe extern "C" fn use_resource(receiver: Id, sel: Sel, resource: Id) {
-    if object::is_kind(resource, c"RosemaryMTLTexture")
-        && let Some(image) = hazards::tracked_image(resource)
-    {
+    if object::is_kind(resource, c"RosemaryMTLTexture") {
+        let image = hazards::tracked_image(resource);
         // SAFETY: an encoder of this crate's.
-        unsafe { EncoderHandle::of(receiver) }
-            .call(move |encoder| encoder.note_indirect_read(image));
+        unsafe { EncoderHandle::of(receiver) }.call(move |encoder| {
+            encoder.command().note_surface_use(resource);
+            if let Some(image) = image {
+                encoder.note_indirect_read(image);
+            }
+        });
     }
     // SAFETY: as the caller guarantees.
     unsafe { order_after_earlier_passes(receiver, sel) };
@@ -145,6 +148,27 @@ pub(super) unsafe extern "C" fn set_sampler<const STAGE: usize>(
 ) {
     // SAFETY: an encoder of this crate's.
     unsafe { EncoderHandle::of(receiver) }.set_sampler(STAGE, index, sampler);
+}
+
+/// `-setSamplerState:lodMinClamp:lodMaxClamp:atIndex:` and its per-stage
+/// spellings.
+pub(super) unsafe extern "C" fn set_sampler_clamped<const STAGE: usize>(
+    receiver: Id,
+    sel: Sel,
+    sampler: Id,
+    min: f32,
+    max: f32,
+    index: u64,
+) {
+    let sampler = match sampler.is_null() {
+        true => sampler,
+        // SAFETY: a sampler state of this crate's, which only this crate makes.
+        false => {
+            unsafe { object::body_ref::<SamplerState>(sampler) }.with_clamps(sampler, min, max)
+        }
+    };
+    // SAFETY: the plain setter's own arguments.
+    unsafe { set_sampler::<STAGE>(receiver, sel, sampler, index) };
 }
 
 pub(super) unsafe extern "C" fn set_stencil_reference(receiver: Id, _sel: Sel, value: u32) {
@@ -347,6 +371,7 @@ impl Encoder {
             *slot = texture;
             self.dirty.insert(Table::Textures, stage, index);
         }
+        self.command().note_surface_use(texture);
         self.note_read(texture);
     }
 

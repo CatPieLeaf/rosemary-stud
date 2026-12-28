@@ -489,7 +489,7 @@ mod tests {
         // the other way round below.
         assert_eq!(reason("getdirentries"), Some(DIRENT));
         // A Mach call that `crate::mach` does not answer.
-        assert_eq!(reason("mach_vm_purgable_control"), Some(MACH));
+        assert_eq!(reason("mach_vm_behavior_set"), Some(MACH));
         assert_eq!(
             reason("strlen"),
             None,
@@ -539,9 +539,9 @@ mod tests {
         // And the families around them are still shut: a member of one that this
         // crate has *not* implemented is refused rather than passed through.
         assert!(contains("dispatch_io_create"));
-        // The half of Mach that is still refused: purgeable memory, and ending
+        // The half of Mach that is still refused: advice on memory use, and ending
         // another task.
-        assert!(contains("mach_vm_purgable_control"));
+        assert!(contains("mach_vm_behavior_set"));
         assert!(contains("task_terminate"));
         for name in ["task_for_pid", "task_threads", "pid_for_task"] {
             assert!(!contains(name), "{name} is answered by the process server");

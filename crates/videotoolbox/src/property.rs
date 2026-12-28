@@ -53,5 +53,7 @@ exports::exports! {
     functions {
         "VTSessionSetProperty" => VTSessionSetProperty,
         "VTSessionCopyProperty" => VTSessionCopyProperty,
+        "VTSessionSetProperties" => VTSessionSetProperties,
+        "VTSessionCopySupportedPropertyDictionary" => VTSessionCopySupportedPropertyDictionary,
     }
 }

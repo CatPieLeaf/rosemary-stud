@@ -5,6 +5,7 @@ pub mod constants;
 pub mod decompression;
 pub mod property;
 pub mod types;
+pub mod unsupported;
 
 pub fn data_symbols() -> Vec<(String, u64)> {
     corefoundation::bootstrap();
@@ -18,5 +19,6 @@ exports::exports! {
         compression,
         decompression,
         property,
+        unsupported,
     }
 }

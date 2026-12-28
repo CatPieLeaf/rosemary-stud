@@ -4,7 +4,7 @@
 //! WPE takes each screen's physical size and refresh rate from its output,
 //! and paces the pages shown on it by them.
 
-use std::os::fd::{AsFd, BorrowedFd};
+use libc::os::fd::{AsFd, BorrowedFd};
 
 use smithay::reexports::drm::control::{Device as ControlDevice, connector};
 

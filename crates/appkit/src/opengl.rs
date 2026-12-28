@@ -515,7 +515,10 @@ fn apply(format: Id) -> bool {
 /// Ask SDL for a core profile of `major.minor`.
 fn request_core(major: i32, minor: i32) -> bool {
     use sdl3::video::attr;
-    sdl3::video::gl_set_attribute(attr::CONTEXT_PROFILE_MASK, sdl3::video::profile::CORE)
+    // As every core context on a Mac is, and as a Mac's own driver, which is under
+    // Wine there, insists.
+    sdl3::video::gl_set_attribute(attr::CONTEXT_FLAGS, sdl3::video::FORWARD_COMPATIBLE_CONTEXT)
+        && sdl3::video::gl_set_attribute(attr::CONTEXT_PROFILE_MASK, sdl3::video::profile::CORE)
         && sdl3::video::gl_set_attribute(attr::CONTEXT_MAJOR_VERSION, major)
         && sdl3::video::gl_set_attribute(attr::CONTEXT_MINOR_VERSION, minor)
 }
@@ -2528,9 +2531,9 @@ pub(crate) fn mask_logical_frame_for_test(object: Id, window: sdl3::Window) {
 /// guest's context as it left it once the handful of bindings below are put
 /// back.
 pub(crate) mod chrome_blit {
+    use libc::os::fd::IntoRawFd;
     use std::cell::RefCell;
     use std::ffi::{CStr, c_void};
-    use std::os::fd::IntoRawFd;
 
     pub(crate) mod compositor;
     pub(super) mod painter;
@@ -3818,6 +3821,10 @@ mod tests {
     const GREEN: [u8; 4] = [0, 255, 0, 255];
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows gives a hidden window no framebuffer to draw in"
+    )]
     fn shrinking_a_full_window_gl_view_restores_compositing() {
         let Some((window, panel)) = panels() else {
             return;
@@ -3842,6 +3849,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows gives a hidden window no framebuffer to draw in"
+    )]
     fn a_second_gl_panel_moves_the_full_window_view_to_its_own_surface() {
         let Some((window, panel)) = panels() else {
             return;
@@ -3949,6 +3960,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows gives a hidden window no framebuffer to draw in"
+    )]
     fn a_collapsed_gl_view_never_covers_its_window() {
         let Some((window, panel)) = panels() else {
             return;
@@ -4009,6 +4024,10 @@ mod tests {
     /// Flushed the way a program with one renderer for many panels does: the
     /// context drawn last stays current while every panel's is flushed.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows gives a hidden window no framebuffer to draw in"
+    )]
     fn views_sharing_a_window_show_their_own_frames_in_place() {
         let Some((window, panel)) = panels() else {
             return;
@@ -4154,6 +4173,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "only Wayland's and X11's windows are composited with OpenGL"
+    )]
     fn a_flush_keeps_the_guests_state() {
         assert_a_flush_keeps_the_guests_state(&[], 0);
     }
@@ -4165,6 +4188,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "only Wayland's and X11's windows are composited with OpenGL"
+    )]
     fn a_multisampled_view_is_shown_with_opengl() {
         assert_a_flush_keeps_the_guests_state(&[], 4);
     }
@@ -4177,6 +4204,10 @@ mod tests {
 
     /// A web view over a 3D one, whose frame shows through it.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "only Wayland's and X11's windows are composited with OpenGL"
+    )]
     fn pixels_over_a_gl_view_are_blended_with_its_frame() {
         let Some((window, panel)) = panels() else {
             return;
@@ -4245,6 +4276,10 @@ mod tests {
 
     /// What a frame hides is not uploaded until it no longer does.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "only Wayland's and X11's windows are composited with OpenGL"
+    )]
     fn a_change_under_a_frame_shows_once_the_frame_is_gone() {
         let Some((window, panel)) = panels() else {
             return;
