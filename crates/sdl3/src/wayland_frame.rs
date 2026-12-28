@@ -824,6 +824,7 @@ static SDL_LISTENER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 static mut WATCHING_LISTENER: [usize; MAX_TOPLEVEL_EVENTS] = [0; MAX_TOPLEVEL_EVENTS];
 /// xdg_toplevel's events up to version 6: configure, close, configure_bounds, wm_capabilities.
 const MAX_TOPLEVEL_EVENTS: usize = 4;
+const XDG_TOPLEVEL_STATE_MAXIMIZED: u32 = 1;
 const XDG_TOPLEVEL_STATE_RESIZING: u32 = 3;
 /// `tiled_left`, `tiled_right`, `tiled_top`, `tiled_bottom` (since xdg_toplevel v2).
 const XDG_TOPLEVEL_STATES_TILED: [u32; 4] = [5, 6, 7, 8];
@@ -871,21 +872,17 @@ pub(crate) unsafe fn watch_configure(c: &Client, xdg_toplevel: Proxy) {
 
 unsafe extern "C" fn configure(data: *mut c_void, toplevel: Proxy, width: i32, height: i32, states: *const WlArray) {
     // SAFETY: libwayland hands the event's array, alive for this call.
-    let resizing = unsafe {
-        states.as_ref().is_some_and(|states| {
-            !states.data.is_null()
-                && std::slice::from_raw_parts(states.data, states.size / size_of::<u32>()).contains(&XDG_TOPLEVEL_STATE_RESIZING)
-        })
+    let current = unsafe {
+        match states.as_ref() {
+            Some(states) if !states.data.is_null() => {
+                std::slice::from_raw_parts(states.data, states.size / size_of::<u32>())
+            }
+            _ => &[],
+        }
     };
-    // SAFETY: libwayland hands the event's array, alive for this call.
-    let tiled = unsafe {
-        states.as_ref().is_some_and(|states| {
-            !states.data.is_null()
-                && std::slice::from_raw_parts(states.data, states.size / size_of::<u32>())
-                    .iter()
-                    .any(|state| XDG_TOPLEVEL_STATES_TILED.contains(state))
-        })
-    };
+    let maximized = current.contains(&XDG_TOPLEVEL_STATE_MAXIMIZED);
+    let resizing = current.contains(&XDG_TOPLEVEL_STATE_RESIZING);
+    let tiled = current.iter().any(|state| XDG_TOPLEVEL_STATES_TILED.contains(state));
     let _commits = crate::compositor::guard();
     POLLING.with_borrow_mut(|polling| {
         if let Some(held) = polling {
@@ -911,6 +908,13 @@ unsafe extern "C" fn configure(data: *mut c_void, toplevel: Proxy, width: i32, h
         unsafe {
             let sdl: unsafe extern "C" fn(*mut c_void, Proxy, i32, i32, *const WlArray) =
                 std::mem::transmute(*(original as *const usize));
+            // SDL drops a size equal to the last one configured, even when the program has
+            // resized the window since: maximized, made normal at a size of its own and
+            // maximized again, the window counted as maximized but stayed small. Another
+            // height first makes it take the real one.
+            if maximized && width > 0 && height > 0 {
+                sdl(data, toplevel, width, height.saturating_add(1), states);
+            }
             sdl(data, toplevel, width, height, states);
         }
     }
