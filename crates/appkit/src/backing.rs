@@ -1377,8 +1377,6 @@ pub fn shows_dmabufs_for_view(sdl: sdl3::Window, view: usize) -> bool {
     picture.is_none_or(|picture| !dmabuf_producer_refused(sdl, view, &picture))
 }
 
-/// The presenter could not draw a dma-buf overlay on `sdl`'s window; from
-/// now on it is given pixels there.
 /// Views whose dma-bufs the presenter cannot import, until their overlay or
 /// the view itself goes. A refusal per buffer is not enough for a producer
 /// which draws into several: its first picture in pixels would turn them on.
@@ -1407,6 +1405,8 @@ fn forget_refused_view(view: usize) {
         .remove(&view);
 }
 
+/// The presenter could not draw a dma-buf overlay on `sdl`'s window; from
+/// now on it is given pixels there.
 pub fn refuse_dmabufs(sdl: sdl3::Window) {
     let mut windows = GPU_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
     gpu_window_mut(&mut windows, sdl).refused = true;

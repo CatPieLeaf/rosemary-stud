@@ -1257,12 +1257,12 @@ unsafe extern "C" fn named_cursor(_class: Id, sel: Sel) -> Id {
 /// pick a menu item with, so the chrome always gets the desktop's arrow.
 static OVER_CHROME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Record whether the pointer is on the chrome, putting the arrow up on the
-/// way in and the program's cursor and hide level back on the way out.
 pub fn over_chrome() -> bool {
     OVER_CHROME.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Record whether the pointer is on the chrome, putting the arrow up on the
+/// way in and the program's cursor and hide level back on the way out.
 pub fn set_over_chrome(over: bool) {
     if OVER_CHROME.swap(over, std::sync::atomic::Ordering::AcqRel) == over {
         return;

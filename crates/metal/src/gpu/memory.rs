@@ -38,9 +38,7 @@ impl Gpu {
         })
     }
 
-    /// Device-local memory the host cannot see where there is some, which on
-    /// a discrete adapter is video memory rather than the small mappable
-    /// window into it; otherwise any device-local type, otherwise any.
+    /// Memory outside the GPU's own, for a texture which no longer fits there.
     fn system_memory_type(&self, bits: u32) -> Option<u32> {
         (0..self.memory.memory_type_count).find(|index| {
             let kind = self.memory.memory_types[*index as usize];
@@ -51,6 +49,9 @@ impl Gpu {
         })
     }
 
+    /// Device-local memory the host cannot see where there is some, which on
+    /// a discrete adapter is video memory rather than the small mappable
+    /// window into it; otherwise any device-local type, otherwise any.
     pub(crate) fn private_memory_type(&self, bits: u32) -> Option<u32> {
         let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
         (0..self.memory.memory_type_count)

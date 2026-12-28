@@ -2480,8 +2480,6 @@ fn delegate_selector(name: &str) -> &'static str {
 mod tests {
     use super::*;
 
-    /// Closing a dialog from its own key handler drops the view and the window
-    /// the key is still being delivered through.
     #[test]
     fn a_wheel_steps_by_a_hundred_and_twentieth_and_a_touchpad_does_not() {
         for notch in [0.0, 1.0, -3.0, 0.125, -0.25, 7.0 / 120.0] {
@@ -2492,6 +2490,8 @@ mod tests {
         }
     }
 
+    /// Closing a dialog from its own key handler drops the view and the window
+    /// the key is still being delivered through.
     #[test]
     fn a_view_and_window_dropped_by_their_key_handler_live_until_the_pool_drains() {
         use objc::sel::Sel;
