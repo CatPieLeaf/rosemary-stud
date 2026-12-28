@@ -27,6 +27,16 @@ fn a_fork_child_does_not_inherit_a_held_mach_lock() {
     let fork: unsafe extern "C" fn() -> libc::pid_t =
         unsafe { std::mem::transmute(address as usize) };
 
+    let symbol = SymbolRef { name: "_madvise", ..symbol };
+    let address = darwin::provider().resolve(&symbol).expect("_madvise").addr;
+    // SAFETY: `_madvise` is published as `int madvise(void *, size_t, int)`.
+    let madvise: unsafe extern "C" fn(*mut libc::c_void, usize, i32) -> i32 =
+        unsafe { std::mem::transmute(address as usize) };
+    // Taking memory back only looks it up, with no system call to wait in.
+    const FREE_REUSE: i32 = 8;
+    // SAFETY: the advice touches no memory.
+    let take = move || unsafe { madvise(std::ptr::null_mut(), 4096, FREE_REUSE) };
+
     // The senders registry, the port space, and a receive right's destruction,
     // which takes the second and then the first. They run until the process ends.
     std::thread::spawn(|| {
@@ -45,6 +55,13 @@ fn a_fork_child_does_not_inherit_a_held_mach_lock() {
         }
     });
 
+    // An allocator taking memory it had handed back to the system.
+    std::thread::spawn(move || {
+        loop {
+            take();
+        }
+    });
+
     // On a thread of its own, so that a deadlock in the parent fails too.
     let (done, finished) = mpsc::channel();
     let forking = std::thread::spawn(move || {
@@ -52,6 +69,7 @@ fn a_fork_child_does_not_inherit_a_held_mach_lock() {
             // SAFETY: the child only exits.
             let child = unsafe { fork() };
             if child == 0 {
+                take();
                 // SAFETY: ends the child without the test harness's cleanup.
                 unsafe { libc::_exit(0) };
             }

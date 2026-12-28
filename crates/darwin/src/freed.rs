@@ -123,6 +123,12 @@ fn freed() -> MutexGuard<'static, Freed> {
     FREED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The table's lock, for [`crate::mach::fork`]: the child of a fork may use its
+/// allocator before it starts another program.
+pub(crate) fn hold_for_fork() -> impl std::any::Any {
+    freed()
+}
+
 /// The advice for memory the program hands back.
 pub(crate) fn hand_back(at: *mut c_void, len: usize) -> i32 {
     match freed().hand_back(at as usize, (at as usize).saturating_add(len)) {

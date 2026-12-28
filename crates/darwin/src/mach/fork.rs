@@ -18,6 +18,8 @@ extern "C" fn before_fork() {
         super::space::hold_for_fork(),
         super::senders::hold_for_fork(),
         super::handoff::hold_for_fork(),
+        #[cfg(target_os = "linux")]
+        crate::freed::hold_for_fork(),
     ))));
 }
 
