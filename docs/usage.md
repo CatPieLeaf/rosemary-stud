@@ -344,7 +344,8 @@ of a newer function such as `glDispatchCompute` is null, as on a Mac. Each GL
 name binds to the driver function of the same name or to Rosemary's own. A
 context reports a Mac's profile: core contexts are GL 4.1 with GLSL 4.10, legacy
 contexts GL 2.1 with GLSL 1.20, and both list only the extensions a Mac lists
-for that profile and the driver also has. `ROSEMARY_GL_HOST_FEATURES=1` offers
+for that profile and the driver also has, plus `GL_ARB_copy_image` and its
+`glCopyImageSubData` in core contexts. `ROSEMARY_GL_HOST_FEATURES=1` offers
 the driver's own version, extensions and functions instead.
 
 GLU is the Darwin base's `/usr/lib/libGLU.1.dylib`, which the framework

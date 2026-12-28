@@ -81,6 +81,19 @@ const MAC_CORE_EXTENSIONS: &[&str] = &[
     "GL_NV_texture_barrier",
 ];
 
+/// Listed in a core context although no Mac has it. Roblox copies one texture
+/// into another, and shrinks the ones over its memory budget, with this
+/// extension; without it the copy goes through `glFramebufferTextureLayer`,
+/// which refuses a 2D texture, and the new texture is left without contents.
+pub const COPY_IMAGE: &str = "GL_ARB_copy_image";
+/// The one function of [`COPY_IMAGE`].
+pub const COPY_IMAGE_FUNCTION: &str = "glCopyImageSubData";
+
+/// Whether a core context lists `extension`, where the driver has it.
+fn lists_in_core(extension: &str) -> bool {
+    extension == COPY_IMAGE || MAC_CORE_EXTENSIONS.contains(&extension)
+}
+
 /// The extensions macOS lists for a 2.1 legacy context, across its GPU vendors.
 const MAC_LEGACY_EXTENSIONS: &[&str] = &[
     "GL_APPLE_aux_depth_stencil",
@@ -309,7 +322,7 @@ fn replace_version(text: &str, (major, minor): (u32, u32)) -> String {
     }
 }
 
-/// The driver's extension indices that a Mac core context would also list.
+/// The driver's extension indices that a core context lists here.
 fn core_extension_indices() -> Vec<u32> {
     let (Some(get_stringi), Some(get_integerv)) = (GET_STRINGI.get(), GET_INTEGERV.get()) else {
         return Vec::new();
@@ -322,9 +335,7 @@ fn core_extension_indices() -> Vec<u32> {
             // SAFETY: an index below the driver's own count.
             let name = unsafe { get_stringi(EXTENSIONS, i) };
             // SAFETY: the driver's NUL-terminated string.
-            !name.is_null()
-                && MAC_CORE_EXTENSIONS
-                    .contains(&&*unsafe { CStr::from_ptr(name) }.to_string_lossy())
+            !name.is_null() && lists_in_core(&unsafe { CStr::from_ptr(name) }.to_string_lossy())
         })
         .collect()
 }
@@ -505,6 +516,13 @@ mod tests {
                     .any(|e| e.contains("direct_state_access"))
             );
         }
+    }
+
+    #[test]
+    fn a_core_context_lists_copy_image_beyond_the_macs() {
+        assert!(lists_in_core("GL_ARB_copy_image"));
+        assert!(lists_in_core("GL_ARB_texture_storage"));
+        assert!(!lists_in_core("GL_ARB_direct_state_access"));
     }
 
     #[test]

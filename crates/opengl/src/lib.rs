@@ -8,7 +8,8 @@
 //! ran. So the framework answers exactly Apple's export list (see [`names`]),
 //! each name bound to an implementation here or to the driver's function of the
 //! same name, and reports Apple's version and extensions (see [`profile`]).
-//! [`HOST_FEATURES`] lifts both limits.
+//! [`profile::COPY_IMAGE`] is the one addition, and [`HOST_FEATURES`] lifts
+//! both limits.
 
 pub mod cgl;
 mod driver;
@@ -66,6 +67,7 @@ pub fn symbol(name: &str) -> Option<u64> {
         Some(Library::Gl) => cgl::symbol(name).or_else(|| gl(name)),
         // Answered by [`LIBGLU`], never by this crate or the host.
         Some(Library::Glu) => None,
+        None if name == profile::COPY_IMAGE_FUNCTION => gl(name),
         None if host_features() && is_gl_function(name) => gl(name),
         None => None,
     }
@@ -100,7 +102,7 @@ mod tests {
 
     #[test]
     fn functions_a_mac_lacks_are_not_answered() {
-        for name in ["glDispatchCompute", "glBufferStorage", "glCopyImageSubData"] {
+        for name in ["glDispatchCompute", "glBufferStorage", "glTextureView"] {
             assert!(owns(name), "{name}");
             assert_eq!(symbol(name), None, "{name}");
         }
