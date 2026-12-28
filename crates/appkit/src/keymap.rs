@@ -509,12 +509,18 @@ fn chord_place(scancode: u32, key: u32) -> u32 {
 }
 
 /// [`chord_step`] for this key event, or [`ChordStep::Keep`] when
-/// `ROSEMARY_COMMAND_KEY` names no Control chords.
+/// `ROSEMARY_COMMAND_KEY` names no Control chords. In a game with no text box in use there
+/// is nothing to edit and no chord key, so Control held to run stays held with A.
 pub fn edit_chord_step(scancode: u32, key: u32, sdl_modifiers: u16, down: bool) -> ChordStep {
     match command_key().control_keys {
         0 => ChordStep::Keep,
         keys => chord_step(
-            keys,
+            match crate::text::outside_text_box(crate::window::first_responder_of(
+                crate::window::key_window(),
+            )) {
+                true => 0,
+                false => keys,
+            },
             edit_chord(),
             chord_place(scancode, key),
             sdl_modifiers,

@@ -204,6 +204,21 @@ pub(crate) fn accepts_host_text(receiver: Id) -> bool {
             .unwrap_or(false)
 }
 
+/// Whether `responder` is a text view that says none of its program's text boxes is in use.
+///
+/// Roblox keeps one hidden text view focused for its game keys and its text boxes alike, and
+/// sends every key with Control or Command around the text system, so neither the focus nor
+/// [`accepts_host_text`] tells them apart; the view's own flag does. A view without the flag
+/// is taken to be editing.
+pub(crate) fn outside_text_box(responder: Id) -> bool {
+    // SAFETY: null or the live first responder, and a `BOOL` inside its allocation.
+    unsafe {
+        objc::object::class_of(responder)
+            .and_then(|class| class.ivar(c"_hasFocusedTextbox"))
+            .is_some_and(|flag| responder.cast::<u8>().offset(flag.offset()).read_volatile() == 0)
+    }
+}
+
 fn read(receiver: Id) -> Contents {
     contents()
         .lock()
@@ -2722,5 +2737,27 @@ mod tests {
         unsafe { crate::cgcontext::CGContextScaleCTM(port, 2.0, 2.0) };
         assert_eq!(port_density(port), 2.0);
         clear_current_context(port);
+    }
+
+    /// Control with A is select all in a text box and a held Control in a game.
+    #[test]
+    fn a_text_view_says_whether_a_text_box_is_in_use() {
+        crate::bootstrap();
+        let parent = objc::class::lookup(c"NSTextView").expect("NSTextView");
+        assert!(!outside_text_box(std::ptr::null_mut()));
+        assert!(!outside_text_box(objc::object::create_instance(parent, 0)));
+        let class =
+            objc::class::allocate_pair(Some(parent), c"TextBoxFlagView", 0).expect("a subclass");
+        assert!(class.add_ivar(c"_hasFocusedTextbox", 1, 0, c"B"));
+        objc::class::register_pair(class);
+        let view = objc::object::create_instance(class, 0);
+        assert!(outside_text_box(view));
+        let offset = class
+            .ivar(c"_hasFocusedTextbox")
+            .expect("the flag")
+            .offset();
+        // SAFETY: the flag is inside the view made above.
+        unsafe { view.cast::<u8>().offset(offset).write(1) };
+        assert!(!outside_text_box(view));
     }
 }
