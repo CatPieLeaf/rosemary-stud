@@ -4531,6 +4531,7 @@ const MTL_PIXEL_FORMAT_DEPTH32_FLOAT: u64 = 252;
 const MTL_PIXEL_FORMAT_STENCIL8: u64 = 253;
 const MTL_STORAGE_MODE_PRIVATE: u64 = 2;
 const MTL_COMPARE_FUNCTION_LESS_EQUAL: u64 = 3;
+const MTL_LOAD_ACTION_LOAD: u64 = 1;
 const MTL_LOAD_ACTION_CLEAR: u64 = 2;
 const MTL_STORE_ACTION_STORE: u64 = 1;
 
@@ -5030,6 +5031,91 @@ fn repeated_depth_bias_preserves_changed_depth_tests() {
             .map(|index| result_at(results, index))
             .collect::<Vec<_>>(),
         [filled, filled, 0, 0, filled, filled],
+    );
+}
+
+/// Depth drawn in the attachment layout survives a pass which begins to read
+/// it, the pass after, and a copy.
+#[test]
+fn depth_in_its_attachment_layout_is_kept_between_uses() {
+    isolate_metal_fixture!();
+    gpu::TEST_DEPTH_ATTACHMENT_LAYOUT.store(true, Ordering::Release);
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const DEPTH: f32 = 0.5;
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    let Some(fixture) = covering_draw_with_depth(device, MTL_PIXEL_FORMAT_DEPTH32_FLOAT, DEPTH)
+    else {
+        return;
+    };
+    let depth = resource::new_texture(
+        gpu,
+        resource::TextureDescriptor {
+            texture_type: MTL_TEXTURE_TYPE_2D,
+            pixel_format: MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
+            width: COVERING_SIZE,
+            height: COVERING_SIZE,
+            depth: 1,
+            mipmap_level_count: 1,
+            sample_count: 1,
+            array_length: 1,
+            storage_mode: MTL_STORAGE_MODE_PRIVATE,
+            usage: gpu::USAGE_RENDER_TARGET | gpu::USAGE_SHADER_READ,
+            swizzle: Default::default(),
+        },
+    );
+    let less = resource::new_depth_stencil_state(resource::DepthStencilState {
+        depth_compare: 1, // MTLCompareFunctionLess
+        depth_write: true,
+        ..resource::DepthStencilState::default()
+    });
+    let results = results_buffer(device, 4, 0);
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let readback = new_buffer(
+            device,
+            std::ptr::null(),
+            (COVERING_SIZE * COVERING_SIZE * 4) as usize,
+            0,
+        );
+        let command = send(fixture.queue, "commandBuffer");
+        for (load, first) in [(MTL_LOAD_ACTION_CLEAR, 0), (MTL_LOAD_ACTION_LOAD, 2)] {
+            let pass = fixture.pass(results);
+            let attachment = send(pass, "depthAttachment");
+            send_with_object(attachment, "setTexture:", depth);
+            send_number(attachment, "setLoadAction:", load);
+            send_number(attachment, "setStoreAction:", MTL_STORE_ACTION_STORE);
+            let render = render_encoder(command, pass);
+            fixture.bind(render);
+            send_with_object(render, "setDepthStencilState:", less);
+            set_visibility_mode(render, VISIBILITY_COUNTING, first * 8);
+            draw(render, 3);
+            let (set_texture, sel) = method::<unsafe extern "C" fn(Id, Sel, Id, u64)>(
+                render,
+                "setFragmentTexture:atIndex:",
+            );
+            set_texture(render, sel, depth, 0);
+            set_visibility_mode(render, VISIBILITY_COUNTING, (first + 1) * 8);
+            draw(render, 3);
+            send_void(render, "endEncoding");
+        }
+        let blit = send(command, "blitCommandEncoder");
+        copy_texture_to_buffer(blit, depth, readback, COVERING_SIZE);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        let contents = object::body::<resource::Buffer>(readback).inner.contents as *const f32;
+        for texel in 0..(COVERING_SIZE * COVERING_SIZE) as usize {
+            assert_eq!(contents.add(texel).read(), DEPTH);
+        }
+    }
+    // Only the first draw is nearer than what the depth held.
+    assert_eq!(
+        (0..4)
+            .map(|index| result_at(results, index))
+            .collect::<Vec<_>>(),
+        [COVERING_SIZE * COVERING_SIZE, 0, 0, 0],
     );
 }
 

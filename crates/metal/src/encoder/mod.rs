@@ -995,7 +995,7 @@ pub(crate) fn install() {
         "memoryBarrierWithResources:count:" => memory_barrier, c"v32@0:8^@16Q24";
         "memoryBarrierWithResources:count:afterStages:beforeStages:" => memory_barrier,
             c"v48@0:8^@16Q24Q32Q40";
-        "useResource:usage:stages:" => order_after_earlier_passes, c"v40@0:8@16Q24Q32";
+        "useResource:usage:stages:" => use_resource, c"v40@0:8@16Q24Q32";
         "useHeap:" => order_after_earlier_passes, c"v24@0:8@16";
         "setStencilFrontReferenceValue:backReferenceValue:" => set_stencil_references,
             c"v24@0:8I16I20";
@@ -1018,7 +1018,7 @@ pub(crate) fn install() {
         "popDebugGroup" => crate::no_op, c"v16@0:8";
         "insertDebugSignpost:" => crate::no_op, c"v24@0:8@16";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
-        "useResource:usage:" => order_after_earlier_passes, c"v32@0:8@16Q24";
+        "useResource:usage:" => use_resource, c"v32@0:8@16Q24";
         "setVisibilityResultMode:offset:" => set_visibility_result_mode, c"v32@0:8Q16Q24";
     });
 

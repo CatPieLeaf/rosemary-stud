@@ -11,6 +11,7 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) struct RenderingAttachment {
     view: vk::ImageView,
+    layout: vk::ImageLayout,
     load: vk::AttachmentLoadOp,
     store: vk::AttachmentStoreOp,
     clear: vk::ClearValue,
@@ -28,7 +29,7 @@ impl RenderingAttachment {
         };
         vk::RenderingAttachmentInfo::default()
             .image_view(self.view)
-            .image_layout(vk::ImageLayout::GENERAL)
+            .image_layout(self.layout)
             .load_op(load)
             .store_op(self.store)
             .clear_value(self.clear)
@@ -126,6 +127,7 @@ impl PassTarget {
                 };
                 RenderingAttachment {
                     view: views[index],
+                    layout: vk::ImageLayout::GENERAL,
                     load,
                     store,
                     clear: clears[index],
@@ -141,6 +143,7 @@ impl PassTarget {
                 Some(index) => packed_colors[*index as usize],
                 None => RenderingAttachment {
                     view: vk::ImageView::null(),
+                    layout: vk::ImageLayout::GENERAL,
                     load: vk::AttachmentLoadOp::DONT_CARE,
                     store: vk::AttachmentStoreOp::DONT_CARE,
                     clear: vk::ClearValue::default(),
@@ -162,6 +165,7 @@ impl PassTarget {
                           resolve_view: Option<vk::ImageView>| {
             RenderingAttachment {
                 view: views[index],
+                layout: vk::ImageLayout::GENERAL,
                 load,
                 store,
                 clear: clears[index],
@@ -198,6 +202,16 @@ impl PassTarget {
         match self {
             Self::RenderPass { framebuffer, .. } => Some(*framebuffer),
             Self::Rendering { .. } => None,
+        }
+    }
+
+    /// Name the layout the depth and stencil attachments are in when the pass
+    /// begins or continues.
+    pub(super) fn set_depth_layout(&mut self, layout: vk::ImageLayout) {
+        if let Self::Rendering { depth, stencil, .. } = self {
+            for attachment in [depth, stencil].into_iter().flatten() {
+                attachment.layout = layout;
+            }
         }
     }
 

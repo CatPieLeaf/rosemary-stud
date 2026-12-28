@@ -1200,6 +1200,28 @@ pub(super) fn record_pass_defaults(
     }
 }
 
+/// The depth attachment to draw in the layout for one, where the device gains
+/// by it and nothing else can reach the image's memory.
+fn pass_depth(gpu: &Gpu, attachment: &AttachmentDescriptor) -> Option<PassDepth> {
+    if !gpu.depth_attachment_layout || attachment.texture.is_null() {
+        return None;
+    }
+    let image = hazards::tracked_image(attachment.texture)?;
+    // SAFETY: only a texture of this crate's is attached.
+    let texture = unsafe { object::body_ref::<Texture>(attachment.texture) };
+    Some(PassDepth {
+        image,
+        range: vk::ImageSubresourceRange {
+            aspect_mask: gpu::aspect_of(texture.image.format),
+            base_mip_level: attachment.level as u32 + texture.image.base_level,
+            level_count: 1,
+            base_array_layer: attachment.slice as u32 + texture.image.base_layer,
+            layer_count: 1,
+        },
+        attached: false,
+    })
+}
+
 /// Begin the pass `descriptor` describes on `encoder`'s command
 /// buffer. A parallel encoder's pass is begun for secondary command buffers,
 /// so nothing else is recorded into it here.
@@ -1311,6 +1333,7 @@ pub(crate) fn begin_render_pass(
             works_undrawn,
             reads: Vec::new(),
             read_hazard: false,
+            depth: pass_depth(gpu, &descriptor.depth),
         });
         encoder.pending_copies = copies;
         encoder.capture_targets = capture_targets;

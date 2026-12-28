@@ -281,6 +281,101 @@ pub(super) struct LazyPass {
     /// Whether a texture an earlier pass wrote has been bound since this
     /// pass was last ordered after the passes before it.
     pub read_hazard: bool,
+    /// The depth attachment, where it changes layout for the pass.
+    pub depth: Option<PassDepth>,
+}
+
+/// The level and slice of an image a pass draws depth to in the layout for
+/// that. Outside the pass, and in one which also reads it, it is in `GENERAL`.
+pub(super) struct PassDepth {
+    pub image: vk::Image,
+    pub range: vk::ImageSubresourceRange,
+    /// Whether the Vulkan pass began with it in the attachment layout.
+    pub attached: bool,
+}
+
+impl PassDepth {
+    /// Record the move between two layouts, outside a Vulkan pass. Work which
+    /// uses the image otherwise is ordered by the pass's hazards.
+    fn change(
+        &self,
+        gpu: &Gpu,
+        command_buffer: vk::CommandBuffer,
+        old: vk::ImageLayout,
+        new: vk::ImageLayout,
+    ) {
+        let barrier = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            )
+            .old_layout(old)
+            .new_layout(new)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(self.image)
+            .subresource_range(self.range);
+        // SAFETY: recording into this command buffer, outside a render pass;
+        // the image is in `old`, as `LazyPass` keeps it.
+        unsafe {
+            gpu.device.cmd_pipeline_barrier(
+                command_buffer,
+                ATTACHMENT_STAGES,
+                ATTACHMENT_STAGES,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            )
+        };
+    }
+}
+
+impl LazyPass {
+    /// Choose the depth attachment's layout for the Vulkan pass about to begin
+    /// or continue: a pass which reads its own depth can only use `GENERAL`.
+    fn attach_depth(&mut self, gpu: &Gpu, command_buffer: vk::CommandBuffer) {
+        let Some(depth) = &mut self.depth else {
+            return;
+        };
+        depth.attached = !self.reads.contains(&depth.image);
+        let layout = match depth.attached {
+            true => vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            false => vk::ImageLayout::GENERAL,
+        };
+        if depth.attached {
+            depth.change(gpu, command_buffer, vk::ImageLayout::GENERAL, layout);
+        }
+        self.target.set_depth_layout(layout);
+    }
+
+    /// End the Vulkan pass, which leaves the depth attachment in `GENERAL`.
+    fn end(&mut self, gpu: &Gpu, command_buffer: vk::CommandBuffer) {
+        end_pass(gpu, command_buffer);
+        if let Some(depth) = &mut self.depth
+            && std::mem::take(&mut depth.attached)
+        {
+            depth.change(
+                gpu,
+                command_buffer,
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+            );
+        }
+    }
+
+    /// Note that the pass reads `image`. One it is drawing depth to has to
+    /// change layout first, which splits the pass.
+    fn note_image_read(&mut self, image: vk::Image) {
+        self.read_hazard |= self
+            .depth
+            .as_ref()
+            .is_some_and(|depth| depth.attached && depth.image == image);
+        if !self.reads.contains(&image) {
+            self.reads.push(image);
+        }
+    }
 }
 
 /// The image a texture's memory is reached through, where no other image
@@ -467,8 +562,14 @@ impl Encoder {
         let lazy = self.lazy.as_mut().expect("a lazy pass");
         lazy.read_hazard |= wrote;
         // Every image can be a blit's destination.
-        if !lazy.reads.contains(&image) {
-            lazy.reads.push(image);
+        lazy.note_image_read(image);
+    }
+
+    /// Note that the render pass being recorded may read `image` through an
+    /// argument buffer.
+    pub(super) fn note_indirect_read(&mut self, image: vk::Image) {
+        if let Some(lazy) = &mut self.lazy {
+            lazy.note_image_read(image);
         }
     }
 
@@ -513,7 +614,8 @@ impl Encoder {
             {
                 self.visibility_run = Some(run);
             }
-            end_pass(command.gpu, command.command_buffer);
+            let lazy = self.lazy.as_mut().expect("a lazy pass");
+            lazy.end(command.gpu, command.command_buffer);
             // What the pass drew so far is what its continuation loads.
             for &(image, aspect) in &self.attachments {
                 command
@@ -523,6 +625,7 @@ impl Encoder {
             command.flush_hazards();
             let lazy = self.lazy.as_mut().expect("a lazy pass");
             lazy.read_hazard = false;
+            lazy.attach_depth(command.gpu, command.command_buffer);
             let resumed = lazy
                 .target
                 .resume(command.gpu, command.command_buffer, lazy.area);
@@ -571,6 +674,7 @@ impl Encoder {
         let lazy = self.lazy.as_mut().expect("a lazy pass");
         lazy.read_hazard = false;
         lazy.begun = true;
+        lazy.attach_depth(command.gpu, command.command_buffer);
         lazy.target
             .begin(command.gpu, command.command_buffer, lazy.area, false);
         true
@@ -593,7 +697,9 @@ impl Encoder {
             self.ensure_pass();
         }
         let command = self.command();
-        end_pass(command.gpu, command.command_buffer);
+        if let Some(lazy) = &mut self.lazy {
+            lazy.end(command.gpu, command.command_buffer);
+        }
         true
     }
 
