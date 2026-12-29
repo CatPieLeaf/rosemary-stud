@@ -192,13 +192,52 @@ fn convert_int_to_uint(source: String) -> String {
     out
 }
 
+/// Make a vertex shader's position the same in every shader that computes it alike.
+///
+/// Roblox draws a surface's depth and its colour with two shaders, neither of
+/// which asks for this. GLSL then lets a driver round each its own way, and the
+/// surface loses to its own depth where depth is coarsest, far from the camera.
+///
+/// On `main`'s own line, so that the driver's messages keep their line numbers.
+fn keep_position_invariant(source: String) -> String {
+    let (Some(main), Some(position)) = (source.find("void main"), source.find("gl_Position"))
+    else {
+        return source;
+    };
+    // Used or declared before `main`, or a geometry shader's, or already asked for.
+    if position < main || words(&source).any(|word| word == "gl_in" || word == "invariant") {
+        return source;
+    }
+    let (declarations, body) = source.split_at(main);
+    format!("{declarations}invariant gl_Position; {body}")
+}
+
 fn rewrite(source: &str) -> String {
-    convert_int_to_uint(drop_unused_bindable_uniform(source.to_string()))
+    keep_position_invariant(convert_int_to_uint(drop_unused_bindable_uniform(
+        source.to_string(),
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vertex_shaders_position_is_invariant() {
+        let vertex = "#version 150\nin vec4 POSITION;\nvoid main()\n{\n    gl_Position = POSITION;\n}\n";
+        let after = rewrite(vertex);
+        assert!(after.contains("\ninvariant gl_Position; void main()\n"));
+        assert_eq!(after.lines().count(), vertex.lines().count());
+        assert_eq!(rewrite(&after), after);
+
+        for other in [
+            "#version 150\nout vec4 colour;\nvoid main() { colour = vec4(1.0); }\n",
+            "#version 150\nvoid place() { gl_Position = vec4(0.0); }\nvoid main() { place(); }\n",
+            "#version 150\nvoid main() { gl_Position = gl_in[0].gl_Position; }\n",
+        ] {
+            assert_eq!(rewrite(other), other);
+        }
+    }
 
     /// The case every shader in the program that prompted this is in: the
     /// declarations are already plain uniforms and the directive is left over.
