@@ -172,12 +172,59 @@ type DrawableCache = (std::sync::Mutex<Vec<Cached>>, std::sync::Condvar);
 
 static CACHE: DrawableCache = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
 
-/// When each layer's latest frame was handed to its window, which a minimum
-/// duration counts from, or when it was due if it waited here for that: the
-/// wait ends late, and frames counted from its end would each start later
-/// still, below the rate the guest asked for. Only the presentation worker, which hands a layer's
-/// frames over in order, writes it.
-static SHOWN: Mutex<Vec<(usize, f64)>> = Mutex::new(Vec::new());
+/// When each layer's latest frame was shown, which a minimum duration counts
+/// from. Only the presentation worker, which hands a layer's frames over in
+/// order, writes it.
+static SHOWN: Mutex<Vec<(usize, Pace)>> = Mutex::new(Vec::new());
+
+/// A layer's latest frame, as the next one's minimum duration counts from it.
+#[derive(Clone, Copy, Debug)]
+struct Pace {
+    /// When it was handed to its window, or when it was due if it waited here
+    /// for that: the wait ends late, and frames counted from its end would
+    /// each start later still, below the rate the guest asked for.
+    shown: f64,
+    /// When it would have been shown had no frame before it been late.
+    ///
+    /// The frames after a late one are drawn on time all the same. Counted
+    /// from it, each would wait here as long as it was late, for good.
+    planned: f64,
+}
+
+impl Pace {
+    fn first(shown: f64) -> Self {
+        Self {
+            shown,
+            planned: shown,
+        }
+    }
+
+    /// When a frame at least `duration` after this one is due. Time a late
+    /// frame lost is made up by frames no closer than the display's `refresh`
+    /// apart, so that each is still seen; without one, none is made up.
+    fn due(&self, duration: f64, refresh: Option<f64>) -> f64 {
+        let closest = refresh.map_or(duration, |refresh| refresh.min(duration));
+        (self.planned + duration).max(self.shown + closest)
+    }
+
+    /// The frame after this one, asked for with `duration` and shown at
+    /// `shown`. No more time is made up than a full ring of drawables can
+    /// have waited, or a long hitch would be followed by a long rush.
+    fn next(&self, duration: f64, shown: f64) -> Self {
+        let waiting = (DRAWABLES_IN_FLIGHT - 1) as f64 * duration;
+        Self {
+            shown,
+            planned: (self.planned + duration).clamp(shown - waiting, shown),
+        }
+    }
+}
+
+/// How long the display `layer` is on shows a frame, where that is known.
+fn refresh_interval(layer: Id) -> Option<f64> {
+    let window = layer_window(layer)? as sdl3::Window;
+    let rate = sdl3::video::cached_window_refresh_rate(window)?;
+    (rate > 0.0).then(|| 1.0 / f64::from(rate))
+}
 
 /// `-[CAMetalLayer nextDrawable]`.
 /// Held where every frame passes whatever drives it - a display link, a timer
@@ -597,13 +644,13 @@ fn held_back(described: &Drawable) -> Option<PresentAttempt> {
         Timing::AfterMinimumDuration(duration) => {
             let layer = described.layer as usize;
             // A layer which has never shown a frame has nothing to wait for.
-            let shown = SHOWN
+            let pace = SHOWN
                 .lock()
                 .expect("shown frames")
                 .iter()
                 .find(|&&(shown, _)| shown == layer)
-                .map(|&(_, time)| time)?;
-            shown + duration
+                .map(|&(_, pace)| pace)?;
+            pace.due(duration, refresh_interval(described.layer))
         }
     };
     // A time already past, or NaN, is due now.
@@ -674,11 +721,16 @@ pub(crate) fn complete(drawable: Id) {
     retired.release();
 }
 
-fn record_shown(layer: usize, time: f64) {
+fn record_shown(layer: usize, time: f64, timing: Option<Timing>) {
     let mut shown = SHOWN.lock().expect("shown frames");
     match shown.iter_mut().find(|(shown, _)| *shown == layer) {
-        Some((_, last)) => *last = time,
-        None => shown.push((layer, time)),
+        Some((_, last)) => {
+            *last = match timing {
+                Some(Timing::AfterMinimumDuration(duration)) => last.next(duration, time),
+                _ => Pace::first(time),
+            }
+        }
+        None => shown.push((layer, Pace::first(time))),
     }
 }
 
@@ -1400,17 +1452,19 @@ pub(crate) fn enqueue_swapchain(drawable: Id) -> PresentAttempt {
     // before `show` returns.
     set_shown(described, Some(handed_over));
     // Taken, so a frame its window then turns away counts from when it is shown.
-    let held_until = described
-        .presentation
-        .lock()
-        .expect("drawable presentation")
-        .held_until
-        .take();
+    let (held_until, timing) = {
+        let mut presentation = described
+            .presentation
+            .lock()
+            .expect("drawable presentation");
+        (presentation.held_until.take(), presentation.timing)
+    };
     let result = show(drawable, described);
     match result {
         PresentAttempt::Deferred | PresentAttempt::DeferredBusy => set_shown(described, None),
         PresentAttempt::Handled | PresentAttempt::Readback => {
-            record_shown(described.layer as usize, held_until.unwrap_or(handed_over))
+            let shown = held_until.unwrap_or(handed_over);
+            record_shown(described.layer as usize, shown, timing)
         }
         PresentAttempt::Scheduled(_) => unreachable!("only timing schedules a drawable"),
     }
@@ -4128,4 +4182,70 @@ fn failed_readback_fence_wait_retains_texture_and_buffer_past_drawable_release()
         "readback owner not retired after actual completion"
     );
     assert_eq!(gpu.immediate_quarantine_count_for_test(), 0);
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::Pace;
+
+    const DURATION: f64 = 1.0 / 60.0;
+    const REFRESH: f64 = 1.0 / 144.0;
+
+    /// Shows a frame ready at each of `ready`, and answers how long the last
+    /// one waited and the shortest time between two.
+    fn show(ready: impl Iterator<Item = f64>, refresh: Option<f64>) -> (f64, f64) {
+        let (mut waited, mut shortest) = (0.0, f64::MAX);
+        let mut last: Option<Pace> = None;
+        for ready in ready {
+            last = Some(match last {
+                None => Pace::first(ready),
+                Some(pace) => {
+                    let shown = pace.due(DURATION, refresh).max(ready);
+                    waited = shown - ready;
+                    shortest = f64::min(shortest, shown - pace.shown);
+                    pace.next(DURATION, shown)
+                }
+            });
+        }
+        (waited, shortest)
+    }
+
+    /// Frames at the asked rate, the tenth of them late.
+    fn one_late_frame(late: f64) -> impl Iterator<Item = f64> {
+        (0..60).map(move |at| {
+            let on_time = f64::from(at) * DURATION;
+            match at {
+                10 => on_time + late,
+                _ => on_time,
+            }
+        })
+    }
+
+    #[test]
+    fn frames_after_a_late_one_stop_waiting() {
+        let (waited, shortest) = show(one_late_frame(0.015), Some(REFRESH));
+        assert!(waited < 1e-9, "still waits {waited} s");
+        assert!(shortest > REFRESH - 1e-9, "{shortest} s apart");
+    }
+
+    #[test]
+    fn no_time_is_made_up_faster_than_the_display() {
+        for refresh in [None, Some(DURATION), Some(2.0 * DURATION)] {
+            let (_, shortest) = show(one_late_frame(0.015), refresh);
+            assert!(shortest > DURATION - 1e-9, "{shortest} s with {refresh:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_hitch_is_not_made_up_in_full() {
+        // A program which only waits for the frame before it.
+        let mut pace = Pace::first(0.0);
+        pace = pace.next(DURATION, 5.0);
+        let frames = 60;
+        for _ in 0..frames {
+            pace = pace.next(DURATION, pace.due(DURATION, Some(REFRESH)));
+        }
+        let shown = (pace.shown - 5.0) / DURATION;
+        assert!(shown > f64::from(frames) - 2.0 - 1e-6, "{shown} durations");
+    }
 }
