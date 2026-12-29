@@ -568,6 +568,9 @@ fn deliver_mapped(event: sdl3::video::Event, from: Typed) {
                 // SAFETY: object resolves this SDL window's live NSWindow.
                 window::refresh_idle_opengl_clip(unsafe { window::sdl_window(object) });
                 window::fit_content_view(object);
+                // A resized store shows the old frame at the new size until
+                // its views draw again.
+                crate::backing::needs_display_in_tree(content, 0);
                 crate::screen::confine_pointer(object);
                 crate::screen::refresh_relative_pointer(window);
             }
