@@ -91,10 +91,16 @@ craneLib.buildPackage (common // {
     # WPE WebKit's network stack finds TLS through a GIO module. A host
     # GStreamer plugin path (NixOS sets one per system) would load plugins
     # built against another GStreamer, so ours replaces it.
-    wrapProgram $out/bin/rosemary \
-      --prefix GIO_EXTRA_MODULES : ${glib-networking}/lib/gio/modules \
-      --set GST_PLUGIN_SYSTEM_PATH_1_0 ${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstPlugins} \
+    wrap=(
+      --prefix GIO_EXTRA_MODULES : ${glib-networking}/lib/gio/modules
+      --set GST_PLUGIN_SYSTEM_PATH_1_0 ${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstPlugins}
       --set-default ROSEMARY_STEAM_CLIENT ${steamclient}/lib/steamclient.dylib
+    )
+    # A second name for the program, by which Discord knows Roblox. Discord reads
+    # the running file's name, so the wrapper needs a file of that name to start.
+    install -Dm755 $out/bin/rosemary $out/libexec/rosemary/roblox.app
+    makeWrapper $out/libexec/rosemary/roblox.app $out/libexec/roblox.app "''${wrap[@]}"
+    wrapProgram $out/bin/rosemary "''${wrap[@]}"
   '' + lib.optionalString stdenv.hostPlatform.isDarwin ''
     wrapProgram $out/bin/rosemary \
       --set-default ROSEMARY_STEAM_CLIENT ${steamclient}/lib/steamclient.dylib \
