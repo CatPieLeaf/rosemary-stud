@@ -215,6 +215,7 @@ pub fn bootstrap() {
         pasteboard::install();
         // After the views and windows: it replaces their registration stubs.
         dragging::install();
+        pasteboard_manager::install();
         nsevent::install();
         monitor::install();
         status::install();
