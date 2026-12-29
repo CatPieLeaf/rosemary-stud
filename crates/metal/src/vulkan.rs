@@ -517,6 +517,18 @@ fn query_target(
         target.storage_push_constant8 = v12.storage_push_constant8 == vk::TRUE;
         target.shader_float16 = v12.shader_float16 == vk::TRUE;
         target.shader_int8 = v12.shader_int8 == vk::TRUE;
+        // Metal's constant buffers are laid out as storage buffers are, which
+        // a uniform buffer may be only with this feature.
+        if v12.uniform_buffer_standard_layout == vk::TRUE
+            && std::env::var("ROSEMARY_METAL_UNIFORM_BUFFERS").as_deref() != Ok("0")
+        {
+            target.max_uniform_buffer_range = properties.limits.max_uniform_buffer_range;
+            // The vertex and the fragment stage share one descriptor set.
+            target.max_uniform_buffers = properties
+                .limits
+                .max_per_stage_descriptor_uniform_buffers
+                .min(properties.limits.max_descriptor_set_uniform_buffers / 2);
+        }
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
         // SAFETY: driver properties are core in Vulkan 1.2; the chain lives here.
@@ -623,6 +635,8 @@ fn target_profile(version: (u8, u8)) -> metal_translate::TargetProfile {
         image_query: true,
         variable_pointers_storage_buffer: false,
         variable_pointers: false,
+        max_uniform_buffer_range: 0,
+        max_uniform_buffers: 0,
         fmix_is_metal_mix: false,
     }
 }

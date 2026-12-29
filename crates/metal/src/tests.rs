@@ -34,6 +34,7 @@ mod short_fallback;
 mod source_constants;
 mod surfaces;
 mod texture_threads;
+mod uniform_buffers;
 mod viewports;
 
 fn device_for_tests() -> Id {

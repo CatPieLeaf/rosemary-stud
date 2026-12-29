@@ -296,6 +296,7 @@ pub(crate) struct RenderPipeline {
     variants: Mutex<crate::hash::FastMap<RenderVariantKey, vk::Pipeline>>,
     /// `ROSEMARY_METAL_PROFILE`: what its draws are totalled under.
     pub profile_label: Option<std::sync::Arc<str>>,
+    pub plain: Plain,
 }
 
 /// `format` as `gpu` can fetch it from a vertex buffer.
@@ -486,6 +487,7 @@ impl RenderPipeline {
                     metal_translate::ir::Access::Write | metal_translate::ir::Access::ReadWrite
                 )
             }),
+            plain: Plain::new(&resources, &[&vertex.words, fragment_words]),
             resources,
             inline_samplers,
             vertex_streams,
@@ -532,6 +534,47 @@ impl RenderPipeline {
             }
         }
         Ok(pipeline)
+    }
+
+    /// See [`Plain`].
+    pub fn plain(&self) -> Id {
+        self.plain.get(
+            c"RosemaryMTLRenderPipelineState",
+            &self.resources,
+            |words, resources| {
+                let module = |words, name: &std::ffi::CStr| {
+                    self.gpu
+                        .create_shader_module(words, &name.to_string_lossy())
+                };
+                Ok(Self {
+                    gpu: self.gpu,
+                    vertex_module: module(&words[0], &self.vertex_name)?,
+                    fragment_module: module(&words[1], &self.fragment_name)?,
+                    vertex_name: self.vertex_name.clone(),
+                    fragment_name: self.fragment_name.clone(),
+                    layouts: layouts_for(self.gpu, &[&resources])?,
+                    resources,
+                    writes_resources: self.writes_resources,
+                    inline_samplers: self.inline_samplers.clone(),
+                    vertex_streams: self.vertex_streams.clone(),
+                    bindings: self.bindings.clone(),
+                    attributes: self.attributes.clone(),
+                    divisors: self.divisors.clone(),
+                    colors: self.colors.clone(),
+                    depth_format: self.depth_format,
+                    stencil_format: self.stencil_format,
+                    samples: self.samples,
+                    alpha_to_coverage: self.alpha_to_coverage,
+                    alpha_to_one: self.alpha_to_one,
+                    rasterization: self.rasterization,
+                    pass: self.pass.clone(),
+                    precompiled: None,
+                    variants: Mutex::new(Default::default()),
+                    profile_label: self.profile_label.clone(),
+                    plain: Plain::default(),
+                })
+            },
+        )
     }
 
     pub fn variant(&self, key: &RenderVariantKey) -> Result<vk::Pipeline, String> {
@@ -878,6 +921,7 @@ fn vertex_input_rate(
 pub(super) unsafe extern "C" fn render_pipeline_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: a render pipeline state of this crate's.
     let state = unsafe { object::body::<RenderPipeline>(receiver) };
+    state.plain.release();
     if !crate::resource::leaking() {
         let variants = std::mem::take(&mut *state.variants.lock().expect("render pipeline cache"));
         let precompiled = state.precompiled.take().map(|(_, pipeline)| pipeline);

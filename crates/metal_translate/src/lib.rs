@@ -27,7 +27,7 @@ pub use specialize::{
 pub use spirv::{
     EntryArtifact, FunctionConstantInfo, FunctionReflection, RejectedEntry, RequiredFeatures,
     ResourceBinding, SAMPLE_COUNT_SPEC_ID, StageVariable, TargetProfile, TranslatedLibrary,
-    WORKGROUP_SIZE_SPEC_IDS, emit_spirv,
+    WORKGROUP_SIZE_SPEC_IDS, emit_spirv, uniforms_as_storage,
 };
 
 /// One entry point declared by a parsed source library.

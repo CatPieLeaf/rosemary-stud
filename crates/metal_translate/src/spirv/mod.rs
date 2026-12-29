@@ -2,10 +2,12 @@ mod address;
 mod cfg;
 mod emit;
 mod structurize;
+mod uniform;
 mod widen;
 
 use cfg::{Merge, control_flow_merges};
 use emit::Emitter;
+pub use uniform::uniforms_as_storage;
 use structurize::{
     hoist_phis, isolate_loop_merges, isolate_shared_selection_paths, limit, normalize_loop_headers,
     reverse_post_order, separate_loop_latches, single_exit, split_shared_merges,
@@ -75,6 +77,11 @@ pub struct TargetProfile {
     /// `variablePointers`, which widens the above to `Workgroup` memory - a
     /// pointer into a Metal `threadgroup` array.
     pub variable_pointers: bool,
+    /// The largest uniform buffer a shader may declare, laid out as a storage
+    /// buffer is. Zero declares every buffer a storage buffer.
+    pub max_uniform_buffer_range: u32,
+    /// How many uniform buffers one shader stage may declare.
+    pub max_uniform_buffers: u32,
     /// The driver compiles SPIR-V to Metal Shading Language (MoltenVK), so
     /// GLSL's `FMix` becomes Metal's own `mix`.
     pub fmix_is_metal_mix: bool,
@@ -116,6 +123,8 @@ impl TargetProfile {
             image_query: true,
             variable_pointers_storage_buffer: false,
             variable_pointers: false,
+            max_uniform_buffer_range: 0,
+            max_uniform_buffers: 0,
             fmix_is_metal_mix: false,
         }
     }
@@ -243,6 +252,9 @@ pub struct ResourceBinding {
     pub inline_sampler: Option<crate::ir::InlineSampler>,
     /// Byte offset of an indirect resource in the Metal buffer at this index.
     pub argument_offset: Option<u32>,
+    /// For a buffer Vulkan carries as a uniform buffer, how many bytes of it
+    /// the shader declares. See [`uniforms_as_storage`].
+    pub uniform_size: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

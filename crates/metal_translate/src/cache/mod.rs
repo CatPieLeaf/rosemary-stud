@@ -27,7 +27,7 @@ use store::{entry_path, pending_entry, queue_entry, read_entry, root};
 pub const CACHE_VERSION: &str = env!("METAL_TRANSLATE_CACHE_VERSION");
 
 /// The container magic, which changes when the entry encoding does.
-const MAGIC: &[u8; 8] = b"RMMTLC03";
+const MAGIC: &[u8; 8] = b"RMMTLC04";
 
 /// Directory to hold the cache, overriding the user's cache directory.
 ///
@@ -409,6 +409,8 @@ fn encode_target(target: &TargetProfile) -> Vec<u8> {
         image_query,
         variable_pointers_storage_buffer,
         variable_pointers,
+        max_uniform_buffer_range,
+        max_uniform_buffers,
         fmix_is_metal_mix,
     } = target;
 
@@ -416,6 +418,8 @@ fn encode_target(target: &TargetProfile) -> Vec<u8> {
     bytes.extend_from_slice(&[vulkan_version.0, vulkan_version.1]);
     bytes.extend_from_slice(&[spirv_version.0, spirv_version.1]);
     bytes.extend_from_slice(&max_bound_descriptor_sets.to_le_bytes());
+    bytes.extend_from_slice(&max_uniform_buffer_range.to_le_bytes());
+    bytes.extend_from_slice(&max_uniform_buffers.to_le_bytes());
     for flag in [
         shader,
         shader_int8,

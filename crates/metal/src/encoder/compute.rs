@@ -65,7 +65,15 @@ fn dispatch(encoder: &mut Encoder, per_group: MtlSize, groups: Groups) {
         return;
     }
     // SAFETY: only a compute pipeline state of this crate's is ever bound.
-    let state = unsafe { object::body::<ComputePipeline>(encoder.compute_pipeline) };
+    let mut state = unsafe { object::body::<ComputePipeline>(encoder.compute_pipeline) };
+    if encoder.misplaces_a_uniform(&state.plain.slots) {
+        encoder.compute_pipeline = state.plain();
+        if encoder.compute_pipeline.is_null() {
+            return;
+        }
+        // SAFETY: as above.
+        state = unsafe { object::body::<ComputePipeline>(encoder.compute_pipeline) };
+    }
     let size = [
         per_group.width.max(1) as u32,
         per_group.height.max(1) as u32,

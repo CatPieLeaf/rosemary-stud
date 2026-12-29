@@ -31,9 +31,10 @@ pub(super) struct Emitter {
     pub(super) types: HashMap<Type, u32>,
     pub(super) constants: HashMap<(Type, u64), u32>,
     pub(super) composites: HashMap<Operand, u32>,
-    pub(super) buffer_types: HashMap<Type, (u32, u32)>,
+    pub(super) buffer_types: HashMap<(Type, StorageClass), (u32, u32)>,
     pub(super) interface: Vec<u32>,
-    pub(super) parameter_pointers: HashMap<ValueId, u32>,
+    /// Each resource parameter's variable and the storage class it lives in.
+    pub(super) parameter_pointers: HashMap<ValueId, (u32, StorageClass)>,
     /// The descriptor variable of each sampled cube texture's faces, for the
     /// ones whose texels are read, and the id they are loaded under.
     pub(super) cube_faces: HashMap<ValueId, (u32, u32)>,
@@ -333,7 +334,7 @@ impl Emitter {
         self.variable_pointer(storage, what)?;
         self.pointer_storage.insert(result, storage);
         let pointee = match storage {
-            StorageClass::StorageBuffer => self.type_id(pointee)?,
+            StorageClass::StorageBuffer | StorageClass::Uniform => self.type_id(pointee)?,
             _ => self.unlaid_type_id(pointee)?,
         };
         Ok(self.builder.type_pointer(None, storage, pointee))
@@ -349,12 +350,12 @@ impl Emitter {
                 .get(index)
                 .map(|(_, storage)| *storage)
                 .ok_or_else(|| emission("pointer value refers to a missing global variable")),
-            Operand::Value(value) if self.parameter_pointers.contains_key(value) => {
-                Ok(StorageClass::StorageBuffer)
-            }
-            Operand::Value(value) => self.pointer_storage.get(value).copied().ok_or_else(|| {
-                emission("pointer value's Vulkan storage class has not been established")
-            }),
+            Operand::Value(value) => match self.parameter_pointers.get(value) {
+                Some((_, storage)) => Ok(*storage),
+                None => self.pointer_storage.get(value).copied().ok_or_else(|| {
+                    emission("pointer value's Vulkan storage class has not been established")
+                }),
+            },
             _ => Err(emission(
                 "pointer phi or select operand is not a pointer value",
             )),
@@ -624,10 +625,10 @@ impl Emitter {
                 .map(|(variable, storage)| (*variable, *storage, false))
                 .ok_or_else(|| emission("access chain base is a missing global variable")),
             Operand::Value(value) => {
-                if let Some(variable) = self.parameter_pointers.get(value).copied() {
+                if let Some((variable, storage)) = self.parameter_pointers.get(value).copied() {
                     // A buffer resource is a block with the buffer as its one
                     // member, so every chain into it starts with that member.
-                    return Ok((variable, StorageClass::StorageBuffer, true));
+                    return Ok((variable, storage, true));
                 }
                 let storage =
                     self.pointer_storage.get(value).copied().ok_or_else(|| {
@@ -644,7 +645,7 @@ impl Emitter {
     }
 }
 
-fn small_storage_widths(ty: &Type, widths: &mut BTreeSet<u8>) {
+pub(in crate::spirv) fn small_storage_widths(ty: &Type, widths: &mut BTreeSet<u8>) {
     match ty {
         Type::Int { bits: 8 | 16, .. } | Type::Float { bits: 16 } => {
             let bits = match ty {

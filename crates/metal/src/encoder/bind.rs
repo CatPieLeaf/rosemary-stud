@@ -463,7 +463,11 @@ impl Encoder {
                 )?),
                 None => None,
             };
-            let dynamic = kind == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC;
+            let dynamic = matches!(
+                kind,
+                vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
+                    | vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+            );
             let mut dynamic_offset = 0;
             let (handle, offset, range) = match binding.kind {
                 ResourceKind::Buffer => {
@@ -492,6 +496,13 @@ impl Encoder {
                             continue;
                         }
                     }
+                    // A uniform buffer is no longer than its shader declares:
+                    // the rest of a guest's buffer can be more than a device
+                    // takes.
+                    let range = match binding.uniform_size {
+                        Some(size) => u64::from(size).min(bound.end.saturating_sub(bound.offset)),
+                        None => bound.range,
+                    };
                     use vk::Handle;
                     if bound.buffer == vk::Buffer::null() {
                         (bound.buffer.as_raw(), 0, vk::WHOLE_SIZE)
@@ -500,13 +511,9 @@ impl Encoder {
                         // dynamic offset: the descriptor is then the same for
                         // every copy in the chunk.
                         dynamic_offset = bound.offset as u32;
-                        (bound.buffer.as_raw(), 0, bound.range)
+                        (bound.buffer.as_raw(), 0, range)
                     } else {
-                        (
-                            bound.buffer.as_raw(),
-                            bound.offset.min(bound.end),
-                            bound.range,
-                        )
+                        (bound.buffer.as_raw(), bound.offset.min(bound.end), range)
                     }
                 }
                 ResourceKind::Texture => {
@@ -697,7 +704,9 @@ impl Encoder {
                             texel_views.push(vk::BufferView::from_raw(entry.handle))
                         }
                         vk::DescriptorType::STORAGE_BUFFER
-                        | vk::DescriptorType::STORAGE_BUFFER_DYNAMIC => buffer_infos.push(
+                        | vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
+                        | vk::DescriptorType::UNIFORM_BUFFER
+                        | vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC => buffer_infos.push(
                             vk::DescriptorBufferInfo::default()
                                 .buffer(vk::Buffer::from_raw(entry.handle))
                                 .offset(entry.offset)
@@ -732,7 +741,9 @@ impl Encoder {
                             ))
                         }
                         vk::DescriptorType::STORAGE_BUFFER
-                        | vk::DescriptorType::STORAGE_BUFFER_DYNAMIC => {
+                        | vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
+                        | vk::DescriptorType::UNIFORM_BUFFER
+                        | vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC => {
                             next_buffer += 1;
                             write.buffer_info(std::slice::from_ref(&buffer_infos[next_buffer - 1]))
                         }
@@ -808,12 +819,14 @@ impl Encoder {
                 | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
                     texel_views.push(vk::BufferView::from_raw(entry.handle))
                 }
-                vk::DescriptorType::STORAGE_BUFFER => buffer_infos.push(
-                    vk::DescriptorBufferInfo::default()
-                        .buffer(vk::Buffer::from_raw(entry.handle))
-                        .offset(entry.offset)
-                        .range(entry.range),
-                ),
+                vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER => {
+                    buffer_infos.push(
+                        vk::DescriptorBufferInfo::default()
+                            .buffer(vk::Buffer::from_raw(entry.handle))
+                            .offset(entry.offset)
+                            .range(entry.range),
+                    )
+                }
                 vk::DescriptorType::SAMPLER => image_infos.push(
                     vk::DescriptorImageInfo::default().sampler(vk::Sampler::from_raw(entry.handle)),
                 ),
@@ -836,7 +849,7 @@ impl Encoder {
                     next_texel += 1;
                     write.texel_buffer_view(std::slice::from_ref(&texel_views[next_texel - 1]))
                 }
-                vk::DescriptorType::STORAGE_BUFFER => {
+                vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER => {
                     next_buffer += 1;
                     write.buffer_info(std::slice::from_ref(&buffer_infos[next_buffer - 1]))
                 }
@@ -1031,6 +1044,24 @@ impl Encoder {
         Some((pipeline, wanted))
     }
 
+    /// Whether a buffer bound to one of `slots` starts where a uniform buffer
+    /// cannot. The state's plain form reads it instead, until the guest sets
+    /// a pipeline state again.
+    pub(super) fn misplaces_a_uniform(&self, slots: &[(usize, usize)]) -> bool {
+        slots.iter().any(|&(stage, index)| {
+            let Some(bound) = self.buffers[stage].get(index) else {
+                return false;
+            };
+            let alignment = self
+                .command()
+                .gpu
+                .limits
+                .min_uniform_buffer_offset_alignment;
+            bound.buffer != vk::Buffer::null()
+                && (!bound.offset.is_multiple_of(alignment.max(1)) || bound.offset >= bound.end)
+        })
+    }
+
     /// Bind the pipeline variant and the resources one draw needs.
     pub(super) fn prepare_draw(
         &mut self,
@@ -1041,7 +1072,16 @@ impl Encoder {
             return None;
         }
         // SAFETY: only a render pipeline state of this crate's is ever bound.
-        let state = unsafe { object::body::<RenderPipeline>(self.render_pipeline) };
+        let mut state = unsafe { object::body::<RenderPipeline>(self.render_pipeline) };
+        if self.misplaces_a_uniform(&state.plain.slots) {
+            self.render_pipeline = state.plain();
+            self.variant_stale = true;
+            if self.render_pipeline.is_null() {
+                return None;
+            }
+            // SAFETY: as above.
+            state = unsafe { object::body::<RenderPipeline>(self.render_pipeline) };
+        }
         self.writes_elsewhere |= state.writes_resources;
         if !state.supports_base_instance(base_instance) {
             gpu::trace_once(

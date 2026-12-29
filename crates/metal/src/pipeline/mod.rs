@@ -174,7 +174,10 @@ pub(super) fn destroy_variants(gpu: &Gpu, variants: impl IntoIterator<Item = vk:
 
 pub(crate) fn descriptor_type(binding: &ResourceBinding) -> Option<vk::DescriptorType> {
     match binding.kind {
-        ResourceKind::Buffer => Some(vk::DescriptorType::STORAGE_BUFFER),
+        ResourceKind::Buffer => Some(match binding.uniform_size {
+            Some(_) => vk::DescriptorType::UNIFORM_BUFFER,
+            None => vk::DescriptorType::STORAGE_BUFFER,
+        }),
         ResourceKind::Texture => Some(match (binding.texel_buffer, binding.sampled) {
             (true, true) => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
             (true, false) => vk::DescriptorType::STORAGE_TEXEL_BUFFER,
@@ -229,6 +232,7 @@ pub(crate) fn layouts_for(gpu: &Gpu, resources: &[&[ResourceBinding]]) -> Result
         false => dynamic_bindings(
             &mut per_set[BUFFER_SET],
             gpu.limits.max_descriptor_set_storage_buffers_dynamic as usize,
+            gpu.limits.max_descriptor_set_uniform_buffers_dynamic as usize,
         ),
     };
     let mut sets = [vk::DescriptorSetLayout::null(); SETS];
@@ -249,29 +253,126 @@ pub(crate) fn layouts_for(gpu: &Gpu, resources: &[&[ResourceBinding]]) -> Result
     })
 }
 
-/// Make the buffer set's storage buffers dynamic, as many as `limit` allows,
-/// lowest binding first, and answer which.
+/// Make the buffer set's buffers dynamic, as many of each kind as its limit
+/// allows, lowest binding first, and answer which.
 ///
 /// A `-setBytes:` copy lands at a new offset of an upload chunk on every
 /// call, so a set holding it is a fresh allocation and write on every draw.
 /// As a dynamic buffer the descriptor names the chunk, which stays the same,
 /// and the offset is handed over when the set is bound. A pushed set needs
 /// none of this - pushing is the write - and cannot hold dynamic descriptors.
-fn dynamic_bindings(bindings: &mut [(u32, vk::DescriptorType)], limit: usize) -> Vec<u32> {
-    let mut dynamic = bindings
-        .iter()
-        .filter(|(_, kind)| *kind == vk::DescriptorType::STORAGE_BUFFER)
-        .map(|(binding, _)| *binding)
-        .collect::<Vec<_>>();
+fn dynamic_bindings(
+    bindings: &mut [(u32, vk::DescriptorType)],
+    storage_limit: usize,
+    uniform_limit: usize,
+) -> Vec<u32> {
+    let mut dynamic = Vec::new();
+    for (of, limit) in [
+        (vk::DescriptorType::STORAGE_BUFFER, storage_limit),
+        (vk::DescriptorType::UNIFORM_BUFFER, uniform_limit),
+    ] {
+        let mut chosen = bindings
+            .iter()
+            .filter(|(_, kind)| *kind == of)
+            .map(|(binding, _)| *binding)
+            .collect::<Vec<_>>();
+        chosen.sort_unstable();
+        chosen.dedup();
+        chosen.truncate(limit);
+        dynamic.extend(chosen);
+    }
     dynamic.sort_unstable();
-    dynamic.dedup();
-    dynamic.truncate(limit);
     for (binding, kind) in bindings {
         if dynamic.binary_search(binding).is_ok() {
-            *kind = vk::DescriptorType::STORAGE_BUFFER_DYNAMIC;
+            *kind = dynamic_type(*kind);
         }
     }
     dynamic
+}
+
+/// The descriptor type a buffer of type `kind` has with a dynamic offset.
+fn dynamic_type(kind: vk::DescriptorType) -> vk::DescriptorType {
+    match kind {
+        vk::DescriptorType::UNIFORM_BUFFER => vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+        _ => vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+    }
+}
+
+/// The buffer slots, by stage and index, `resources` reads through a uniform
+/// buffer.
+fn uniform_slots(resources: &[ResourceBinding]) -> Vec<(usize, usize)> {
+    resources
+        .iter()
+        .filter(|binding| binding.uniform_size.is_some())
+        .map(|binding| (stage_slot(binding.stage), binding.metal_index as usize))
+        .collect()
+}
+
+/// The same pipeline state with storage buffers in place of its uniform ones,
+/// made when a binding first needs it: a uniform buffer starts only at some
+/// offsets, and Metal lets a constant buffer start at others.
+#[derive(Default)]
+pub(crate) struct Plain {
+    /// The slots of the uniform buffers. A pipeline without any is plain.
+    pub slots: Vec<(usize, usize)>,
+    /// What the pipeline's shader modules were made from, where it has any.
+    words: Vec<Vec<u32>>,
+    made: std::sync::OnceLock<Option<usize>>,
+}
+
+impl Plain {
+    fn new(resources: &[ResourceBinding], words: &[&[u32]]) -> Self {
+        let slots = uniform_slots(resources);
+        let words = match slots.is_empty() {
+            true => Vec::new(),
+            false => words.iter().map(|words| words.to_vec()).collect(),
+        };
+        Self {
+            slots,
+            words,
+            made: Default::default(),
+        }
+    }
+
+    /// The plain pipeline state, which this one owns, or null where it could
+    /// not be made. `make` answers one from the plain words and resources.
+    fn get<T>(
+        &self,
+        class: &std::ffi::CStr,
+        resources: &[ResourceBinding],
+        make: impl FnOnce(&[Vec<u32>], Vec<ResourceBinding>) -> Result<T, String>,
+    ) -> Id {
+        let made = self.made.get_or_init(|| {
+            let words = self
+                .words
+                .iter()
+                .map(|words| metal_translate::uniforms_as_storage(words))
+                .collect::<Vec<_>>();
+            let resources = resources
+                .iter()
+                .map(|binding| ResourceBinding {
+                    uniform_size: None,
+                    ..binding.clone()
+                })
+                .collect();
+            gpu::trace("a constant buffer starts where no uniform buffer can");
+            match make(&words, resources) {
+                Ok(state) => Some(object::make(class, state) as usize),
+                Err(reason) => {
+                    gpu::trace(format!("plain pipeline creation failed: {reason}"));
+                    None
+                }
+            }
+        });
+        made.map_or(std::ptr::null_mut(), |id| id as Id)
+    }
+
+    /// Give the plain pipeline state back with the one which owns it.
+    fn release(&mut self) {
+        if let Some(Some(id)) = self.made.take() {
+            objc::arc::release(id as Id);
+        }
+    }
 }
 
 /// The descriptor type one binding has under `layouts`.
@@ -283,7 +384,7 @@ pub(crate) fn binding_type(
     let dynamic = binding.descriptor_set as usize == BUFFER_SET
         && layouts.dynamic.binary_search(&binding.binding).is_ok();
     Some(match dynamic {
-        true => vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+        true => dynamic_type(kind),
         false => kind,
     })
 }
@@ -656,6 +757,7 @@ mod tests {
             cube_faces: false,
             inline_sampler: None,
             argument_offset: None,
+            uniform_size: None,
         }
     }
 
@@ -707,12 +809,24 @@ mod tests {
         let buffer = vk::DescriptorType::STORAGE_BUFFER;
         let dynamic = vk::DescriptorType::STORAGE_BUFFER_DYNAMIC;
         let mut bindings = vec![(5, buffer), (1, buffer), (3, buffer), (1, buffer)];
-        assert_eq!(dynamic_bindings(&mut bindings, 2), [1, 3]);
+        assert_eq!(dynamic_bindings(&mut bindings, 2, 0), [1, 3]);
         assert_eq!(
             bindings,
             [(5, buffer), (1, dynamic), (3, dynamic), (1, dynamic)]
         );
-        assert!(dynamic_bindings(&mut [(0, buffer)], 0).is_empty());
+        assert!(dynamic_bindings(&mut [(0, buffer)], 0, 1).is_empty());
+
+        let uniform = vk::DescriptorType::UNIFORM_BUFFER;
+        let mut bindings = vec![(4, uniform), (2, buffer), (0, uniform)];
+        assert_eq!(dynamic_bindings(&mut bindings, 1, 1), [0, 2]);
+        assert_eq!(
+            bindings,
+            [
+                (4, uniform),
+                (2, dynamic),
+                (0, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+            ]
+        );
     }
 
     #[test]

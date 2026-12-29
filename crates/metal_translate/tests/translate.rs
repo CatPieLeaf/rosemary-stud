@@ -3664,3 +3664,100 @@ fn an_index_computed_in_64_bits_still_needs_shader_int64() {
     let error = emit_wide_index(sum, false).unwrap_err();
     assert!(error.to_string().contains("Int64"));
 }
+
+/// The uniform size of each buffer of the one fragment function `body` and
+/// `arguments` make, on a device which takes uniform buffers of `range`.
+fn uniform_sizes(declarations: &str, arguments: &str, body: &str, range: u32) -> Vec<Option<u32>> {
+    let source = format!(
+        "#include <metal_stdlib>\nusing namespace metal;\n{declarations}\n\
+         fragment float4 shade({arguments}, float4 at [[position]]) {{ {body} }}\0"
+    );
+    let target = TargetProfile {
+        max_uniform_buffer_range: range,
+        max_uniform_buffers: 2,
+        ..TargetProfile::vulkan_1_3()
+    };
+    let entry = translate_msl(&source, &target).unwrap().entries.remove(0);
+    // As many variables are uniform as the reflection says, and none are once
+    // they are declared storage buffers.
+    let uniforms = |words: &[u32]| {
+        rspirv::dr::load_words(words)
+            .unwrap()
+            .types_global_values
+            .iter()
+            .filter(|instruction| {
+                instruction.class.opcode == Op::Variable
+                    && instruction.operands[0].unwrap_storage_class()
+                        == rspirv::spirv::StorageClass::Uniform
+            })
+            .count()
+    };
+    let sizes: Vec<_> = entry.resources.iter().map(|r| r.uniform_size).collect();
+    assert_eq!(uniforms(&entry.words), sizes.iter().flatten().count());
+    assert_eq!(
+        uniforms(&metal_translate::uniforms_as_storage(&entry.words)),
+        0
+    );
+    sizes
+}
+
+#[test]
+fn a_constant_buffer_read_as_one_block_is_a_uniform_buffer() {
+    let block = "struct Block { float4 tint; float4 rows[4]; };";
+    let one = "constant Block &block [[buffer(0)]]";
+    for (body, size) in [
+        ("return block.tint;", Some(80)),
+        ("return block.rows[int(at.x)];", Some(80)),
+        ("Block copy = block; return copy.rows[1];", Some(80)),
+    ] {
+        assert_eq!(uniform_sizes(block, one, body, 1 << 16), [size], "{body}");
+    }
+    // A device which takes none, or none this large.
+    for range in [0, 64] {
+        assert_eq!(uniform_sizes(block, one, "return block.tint;", range), [None]);
+    }
+}
+
+#[test]
+fn a_constant_buffer_of_unknown_length_stays_a_storage_buffer() {
+    let many = "constant float4 *many [[buffer(0)]]";
+    assert_eq!(
+        uniform_sizes("", many, "return many[int(at.x)];", 1 << 16),
+        [None]
+    );
+    assert_eq!(uniform_sizes("", many, "return many[1];", 1 << 16), [None]);
+    // The last member stands for any number of elements.
+    assert_eq!(
+        uniform_sizes(
+            "struct List { uint count; float4 items[1]; };",
+            "constant List &list [[buffer(0)]]",
+            "return list.items[int(at.x)];",
+            1 << 16
+        ),
+        [None]
+    );
+    // One the shader could write.
+    assert_eq!(
+        uniform_sizes(
+            "",
+            "device float4 &tint [[buffer(0)]]",
+            "return tint;",
+            1 << 16
+        ),
+        [None]
+    );
+}
+
+#[test]
+fn a_stage_declares_no_more_uniform_buffers_than_the_target_takes() {
+    assert_eq!(
+        uniform_sizes(
+            "",
+            "constant float4 &a [[buffer(0)]], constant float4 &b [[buffer(1)]], \
+             constant float4 &c [[buffer(2)]]",
+            "return a + b + c;",
+            1 << 16
+        ),
+        [Some(16), Some(16), None]
+    );
+}

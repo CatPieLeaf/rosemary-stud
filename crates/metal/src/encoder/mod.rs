@@ -805,11 +805,10 @@ impl UploadArena {
     /// Set aside `length` bytes of the upload chunks for the device to write,
     /// answering where they are and the mapping of their first byte.
     pub fn reserve(&mut self, gpu: &Gpu, length: u64) -> Option<(vk::Buffer, u64, *mut u8)> {
-        // Every upload is read through a storage descriptor, a vertex or
-        // index binding, or a copy; none is a uniform buffer.
         let alignment = gpu
             .limits
             .min_storage_buffer_offset_alignment
+            .max(gpu.limits.min_uniform_buffer_offset_alignment)
             .max(UPLOAD_ALIGNMENT);
         let offset = self.used.next_multiple_of(alignment);
         let offset = match self.chunks.last() {

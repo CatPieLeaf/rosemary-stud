@@ -24,6 +24,8 @@ pub(super) fn encode(key: &[u8; 32], library: &TranslatedLibrary) -> Vec<u8> {
             payload.push(u8::from(resource.cube_faces));
             write_inline_sampler(&mut payload, resource.inline_sampler.as_ref());
             write_u32(&mut payload, resource.argument_offset.unwrap_or(u32::MAX));
+            // No uniform buffer is empty.
+            write_u32(&mut payload, resource.uniform_size.unwrap_or(0));
         }
         write_u32(&mut payload, entry.argument_buffers.len() as u32);
         for buffer in &entry.argument_buffers {
@@ -131,6 +133,10 @@ pub(super) fn decode(bytes: &[u8], key: &[u8; 32]) -> Option<TranslatedLibrary> 
                 argument_offset: match reader.u32()? {
                     u32::MAX => None,
                     offset => Some(offset),
+                },
+                uniform_size: match reader.u32()? {
+                    0 => None,
+                    size => Some(size),
                 },
             });
         }

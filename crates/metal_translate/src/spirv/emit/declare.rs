@@ -8,6 +8,7 @@ impl Emitter {
         function: &Function,
     ) -> Result<Vec<ResourceBinding>, TranslateError> {
         let mut reflected = Vec::new();
+        let mut uniform_buffers = 0;
         use crate::ir::BINDINGS_PER_STAGE;
         let mut used = std::collections::BTreeSet::new();
         for direct in entry
@@ -27,17 +28,20 @@ impl Emitter {
                 .parameters
                 .get(resource.argument as usize)
                 .ok_or_else(|| emission("resource refers to a missing function parameter"))?;
+            let uniform_size = (uniform_buffers < self.target.max_uniform_buffers)
+                .then(|| uniform::block_size(function, resource, &self.target))
+                .flatten();
+            uniform_buffers += u32::from(uniform_size.is_some());
             let (variable, storage_class) = match (&resource.kind, &parameter.ty) {
                 (ResourceKind::Buffer, Type::Pointer { pointee, .. }) => {
-                    let (_block_type, pointer_type) = self.buffer_type(pointee)?;
+                    let storage = match uniform_size {
+                        Some(_) => StorageClass::Uniform,
+                        None => StorageClass::StorageBuffer,
+                    };
+                    let (_block_type, pointer_type) = self.buffer_type(pointee, storage)?;
                     (
-                        self.builder.variable(
-                            pointer_type,
-                            None,
-                            StorageClass::StorageBuffer,
-                            None,
-                        ),
-                        StorageClass::StorageBuffer,
+                        self.builder.variable(pointer_type, None, storage, None),
+                        storage,
                     )
                 }
                 (ResourceKind::Texture, resource @ Type::Texture(_))
@@ -81,11 +85,13 @@ impl Emitter {
             self.decorate_descriptor(variable, descriptor_set, binding);
             match (storage_class, resource.access) {
                 // SPIR-V only permits these decorations on memory objects.
-                (StorageClass::StorageBuffer, Access::Read) => self.builder.decorate(
-                    variable,
-                    Decoration::NonWritable,
-                    std::iter::empty::<SpirvOperand>(),
-                ),
+                (StorageClass::StorageBuffer | StorageClass::Uniform, Access::Read) => {
+                    self.builder.decorate(
+                        variable,
+                        Decoration::NonWritable,
+                        std::iter::empty::<SpirvOperand>(),
+                    )
+                }
                 (StorageClass::StorageBuffer, Access::Write) => self.builder.decorate(
                     variable,
                     Decoration::NonReadable,
@@ -101,7 +107,8 @@ impl Emitter {
             }
             // The parameter pointer is materialized in the entry block after the
             // function has begun. Temporarily retain the descriptor variable.
-            self.parameter_pointers.insert(parameter.value, variable);
+            self.parameter_pointers
+                .insert(parameter.value, (variable, storage_class));
             reflected.push(ResourceBinding {
                 stage: entry.stage,
                 kind: resource.kind,
@@ -121,6 +128,7 @@ impl Emitter {
                 cube_faces: false,
                 inline_sampler: resource.inline_sampler,
                 argument_offset: resource.argument_offset,
+                uniform_size,
             });
             let Some(faces) = read_cube_faces(function, parameter) else {
                 continue;
@@ -190,13 +198,26 @@ impl Emitter {
         Ok(())
     }
 
-    pub(super) fn buffer_type(&mut self, pointee: &Type) -> Result<(u32, u32), TranslateError> {
-        if let Some(ids) = self.buffer_types.get(pointee) {
+    pub(super) fn buffer_type(
+        &mut self,
+        pointee: &Type,
+        storage: StorageClass,
+    ) -> Result<(u32, u32), TranslateError> {
+        let key = (pointee.clone(), storage);
+        if let Some(ids) = self.buffer_types.get(&key) {
             return Ok(*ids);
         }
-        self.storage_type(pointee, StorageClass::StorageBuffer)?;
+        self.storage_type(pointee, storage)?;
         let element_type = self.type_id(pointee)?;
-        let array_type = self.builder.type_runtime_array(element_type);
+        // A uniform buffer has a size, and a shader reads one element of it.
+        let array_type = match storage {
+            StorageClass::Uniform => {
+                let one = self.constant(&Type::u32(), 1)?;
+                let id = self.builder.id();
+                self.builder.type_array_id(Some(id), element_type, one)
+            }
+            _ => self.builder.type_runtime_array(element_type),
+        };
         self.builder.decorate(
             array_type,
             Decoration::ArrayStride,
@@ -217,9 +238,8 @@ impl Emitter {
         );
         let pointer_type = self
             .builder
-            .type_pointer(None, StorageClass::StorageBuffer, block_type);
-        self.buffer_types
-            .insert(pointee.clone(), (block_type, pointer_type));
+            .type_pointer(None, storage, block_type);
+        self.buffer_types.insert(key, (block_type, pointer_type));
         Ok((block_type, pointer_type))
     }
 
@@ -561,7 +581,7 @@ impl Emitter {
     ) -> Result<(), TranslateError> {
         let zero = self.constant(&Type::u32(), 0)?;
         for parameter in &function.parameters {
-            let Some(variable) = self.parameter_pointers.get(&parameter.value).copied() else {
+            let Some((variable, storage)) = self.parameter_pointers.get(&parameter.value).copied() else {
                 continue;
             };
             // A texture or sampler is a handle, not addressable memory: it
@@ -587,7 +607,7 @@ impl Emitter {
             let pointee_id = self.type_id(pointee)?;
             let pointer_type =
                 self.builder
-                    .type_pointer(None, StorageClass::StorageBuffer, pointee_id);
+                    .type_pointer(None, storage, pointee_id);
             self.builder
                 .access_chain(
                     pointer_type,
