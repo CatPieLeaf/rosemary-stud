@@ -74,7 +74,7 @@ pub fn if_stale<M: Regions>(program: &Program<M>, executable: &str) {
     if !missing {
         return;
     }
-    let Ok(rosemary) = std::env::current_exe() else {
+    let Ok(rosemary) = darwin::exe::current() else {
         return;
     };
     let mut command = Command::new(rosemary);
