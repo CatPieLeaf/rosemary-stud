@@ -614,9 +614,16 @@ impl RenderPipeline {
         }
         let assembly =
             vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology(key.topology));
+        // Where the count is dynamic the pipeline states none, so one pipeline
+        // serves every number of viewports a draw sets.
+        let count = if self.gpu.dynamic_render_state {
+            0
+        } else {
+            key.viewport_count
+        };
         let viewport = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(key.viewport_count)
-            .scissor_count(key.viewport_count);
+            .viewport_count(count)
+            .scissor_count(count);
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
             .depth_clamp_enable(key.depth_clip == MTL_DEPTH_CLIP_MODE_CLAMP)
             .polygon_mode(polygon_mode(key.fill_mode))
@@ -653,9 +660,17 @@ impl RenderPipeline {
             })
             .collect::<Vec<_>>();
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
+        let (viewport_state, scissor_state) = if self.gpu.dynamic_render_state {
+            (
+                vk::DynamicState::VIEWPORT_WITH_COUNT,
+                vk::DynamicState::SCISSOR_WITH_COUNT,
+            )
+        } else {
+            (vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR)
+        };
         let mut dynamic_states = vec![
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
+            viewport_state,
+            scissor_state,
             vk::DynamicState::STENCIL_REFERENCE,
             vk::DynamicState::DEPTH_BIAS,
             vk::DynamicState::BLEND_CONSTANTS,
@@ -744,6 +759,8 @@ impl RenderPipeline {
             shared.cull_mode = 0;
             shared.winding = 0;
             shared.depth = DepthStencilKey::default();
+            // The count is set with the viewports, see `compile`.
+            shared.viewport_count = 1;
         }
         if self.gpu.dynamic_raster.is_some() {
             shared.fill_mode = 0;

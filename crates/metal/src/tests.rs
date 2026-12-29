@@ -614,6 +614,37 @@ fn entry_point_name_getters_hand_back_autoreleased_objects() {
     objc::arc::release(names);
 }
 
+/// Where the viewport count is dynamic one pipeline serves every count.
+#[test]
+fn viewport_counts_share_one_pipeline() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    if !gpu.dynamic_render_state || gpu.max_viewports < 3 {
+        return;
+    }
+    // SAFETY: a render pipeline this test made.
+    let state = unsafe { object::body::<pipeline::RenderPipeline>(resource_draw_pipeline(device)) };
+    let key = |viewport_count| {
+        state.pipeline_key(&pipeline::RenderVariantKey {
+            topology: 3,
+            viewport_count,
+            cull_mode: 0,
+            winding: 0,
+            fill_mode: 0,
+            depth_clip: 0,
+            depth: Default::default(),
+            resolve_mask: 0,
+            depth_resolve: None,
+        })
+    };
+    let one = state.variant(&key(1)).expect("one viewport compiles");
+    let three = state.variant(&key(3)).expect("three viewports compile");
+    assert_eq!(one, three);
+}
+
 /// A `CAMetalLayer` of `device`'s which can vend drawables, in no window.
 fn sized_layer(device: Id) -> Id {
     let class = objc::class::lookup(c"CAMetalLayer").expect("CAMetalLayer");

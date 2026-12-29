@@ -55,7 +55,14 @@ impl ViewportState {
         self.viewports.len() as u32
     }
 
-    pub(super) fn record(&mut self, device: &ash::Device, command: vk::CommandBuffer) {
+    /// `with_count` where the bound pipeline takes the count from the command
+    /// rather than from its own state.
+    pub(super) fn record(
+        &mut self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        with_count: bool,
+    ) {
         if !self.dirty {
             return;
         }
@@ -78,8 +85,13 @@ impl ViewportState {
         }
         // SAFETY: recording owned arrays whose counts fit the enabled device limit.
         unsafe {
-            device.cmd_set_viewport(command, 0, &self.viewports);
-            device.cmd_set_scissor(command, 0, scissors);
+            if with_count {
+                device.cmd_set_viewport_with_count(command, &self.viewports);
+                device.cmd_set_scissor_with_count(command, scissors);
+            } else {
+                device.cmd_set_viewport(command, 0, &self.viewports);
+                device.cmd_set_scissor(command, 0, scissors);
+            }
         }
         self.dirty = false;
     }

@@ -1055,7 +1055,8 @@ impl Encoder {
         let command = self.command();
         let device = &command.gpu.device;
         let vk_command = command.command_buffer;
-        self.viewports.record(device, vk_command);
+        self.viewports
+            .record(device, vk_command, command.gpu.dynamic_render_state);
         if command.gpu.dynamic_render_state && self.render_dynamic != Some(wanted) {
             wanted.record(command.gpu, vk_command, self.render_dynamic.as_ref());
             self.render_dynamic = Some(wanted);
