@@ -491,6 +491,18 @@ static FRAMEWORKS: &[Framework] = &[
         },
     },
     Framework {
+        leaf: "CoreHaptics",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(gamecontroller::haptics::data_symbols),
+        symbol: Some(gamecontroller::haptics::symbol),
+        links: Links {
+            reexports: &[],
+            dependencies: &[framework!("Foundation"), LIBOBJC, LIBSYSTEM],
+        },
+    },
+    Framework {
         leaf: "GameController",
         version: 'A',
         umbrellas: &[],
@@ -550,7 +562,6 @@ static FRAMEWORKS: &[Framework] = &[
     unavailable!("AVFAudio"),
     unavailable!("AuthenticationServices"),
     unavailable!("CoreBluetooth"),
-    unavailable!("CoreHaptics"),
     unavailable!("CoreImage"),
     unavailable!("CoreLocation"),
     unavailable!("IOBluetooth"),

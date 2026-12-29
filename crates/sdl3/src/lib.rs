@@ -248,6 +248,8 @@ struct Api {
     SDL_GetJoystickHat: Option<unsafe extern "C" fn(Joystick, c_int) -> u8>,
     SDL_SendJoystickEffect: Option<unsafe extern "C" fn(Joystick, *const c_void, c_int) -> bool>,
     SDL_RumbleJoystick: Option<unsafe extern "C" fn(Joystick, u16, u16, u32) -> bool>,
+    SDL_RumbleGamepad: Option<unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool>,
+    SDL_RumbleGamepadTriggers: Option<unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool>,
     SDL_hid_open_path: Option<unsafe extern "C" fn(*const c_char) -> HidDevice>,
     SDL_hid_close: Option<unsafe extern "C" fn(HidDevice)>,
     SDL_hid_get_input_report: Option<unsafe extern "C" fn(HidDevice, *mut u8, usize) -> c_int>,
@@ -529,6 +531,8 @@ fn api() -> Option<&'static Api> {
             SDL_GetJoystickHat,
             SDL_SendJoystickEffect,
             SDL_RumbleJoystick,
+            SDL_RumbleGamepad,
+            SDL_RumbleGamepadTriggers,
             SDL_hid_open_path,
             SDL_hid_close,
             SDL_hid_get_input_report,
@@ -1111,6 +1115,33 @@ pub unsafe fn rumble(
     };
     // SAFETY: the caller guarantees that the joystick is open.
     unsafe { rumble(joystick, low_frequency, high_frequency, duration_ms) }
+}
+
+/// [`rumble`] for a gamepad.
+///
+/// # Safety
+///
+/// As [`close_gamepad`].
+pub unsafe fn rumble_gamepad(gamepad: Gamepad, low: u16, high: u16, duration_ms: u32) -> bool {
+    api()
+        .and_then(|a| a.SDL_RumbleGamepad)
+        .is_some_and(|f| unsafe { f(gamepad, low, high, duration_ms) })
+}
+
+/// [`rumble_gamepad`] for the motors in the triggers.
+///
+/// # Safety
+///
+/// As [`close_gamepad`].
+pub unsafe fn rumble_gamepad_triggers(
+    gamepad: Gamepad,
+    left: u16,
+    right: u16,
+    duration_ms: u32,
+) -> bool {
+    api()
+        .and_then(|a| a.SDL_RumbleGamepadTriggers)
+        .is_some_and(|f| unsafe { f(gamepad, left, right, duration_ms) })
 }
 
 /// SDL's standard gamepad axes.

@@ -56,26 +56,6 @@ const CORE_BLUETOOTH: &[(&str, &str)] = &[
     ),
 ];
 
-const CORE_HAPTICS: &[(&str, &str)] = &[
-    (
-        "_CHHapticDynamicParameterIDHapticIntensityControl",
-        "HapticIntensityControl",
-    ),
-    (
-        "_CHHapticDynamicParameterIDHapticSharpnessControl",
-        "HapticSharpnessControl",
-    ),
-    (
-        "_CHHapticEventParameterIDHapticIntensity",
-        "HapticIntensity",
-    ),
-    (
-        "_CHHapticEventParameterIDHapticSharpness",
-        "HapticSharpness",
-    ),
-    ("_CHHapticEventTypeHapticContinuous", "HapticContinuous"),
-];
-
 const CORE_IMAGE: &[(&str, &str)] = &[
     ("_CIDetectorAccuracy", "CIDetectorAccuracy"),
     ("_CIDetectorAccuracyHigh", "CIDetectorAccuracyHigh"),
@@ -247,7 +227,6 @@ pub fn of(framework: &str) -> Vec<(String, u64)> {
     let strings = match framework {
         "AuthenticationServices" => AUTHENTICATION_SERVICES,
         "CoreBluetooth" => CORE_BLUETOOTH,
-        "CoreHaptics" => CORE_HAPTICS,
         "CoreImage" => CORE_IMAGE,
         "MediaAccessibility" => MEDIA_ACCESSIBILITY,
         "MediaPlayer" => MEDIA_PLAYER,

@@ -1,3 +1,5 @@
+pub mod haptics;
+
 use std::ffi::c_void;
 use std::sync::Mutex;
 
@@ -497,7 +499,7 @@ fn make_controller(
             std::ptr::null_mut()
         };
         (*controller).haptics = if properties.rumble || properties.trigger_rumble {
-            capability(c"GCDeviceHaptics")
+            haptics::make(controller)
         } else {
             std::ptr::null_mut()
         };
@@ -513,6 +515,13 @@ fn gamepad(controller: *mut Controller) -> Option<sdl3::Gamepad> {
     // SAFETY: all callers pass a live controller.
     let raw = unsafe { (*controller).gamepad };
     (raw != 0).then_some(raw as sdl3::Gamepad)
+}
+
+/// Run `f` on a connected controller's handle, which stays open meanwhile.
+fn with_gamepad<T>(id: sdl3::JoystickId, f: impl FnOnce(sdl3::Gamepad) -> T) -> Option<T> {
+    let controllers = CONTROLLERS.lock().unwrap_or_else(|e| e.into_inner());
+    let record = controllers.iter().find(|r| r.id == id)?;
+    gamepad(record.object as *mut Controller).map(f)
 }
 
 fn read_source(controller: *mut Controller, source: Source) -> f32 {
@@ -686,20 +695,6 @@ unsafe extern "C" fn should_monitor_background_events(_class: Id, _sel: Sel) -> 
 
 unsafe extern "C" fn set_should_monitor_background_events(_class: Id, _sel: Sel, value: bool) {
     MONITOR_BACKGROUND_EVENTS.store(value, std::sync::atomic::Ordering::Relaxed);
-}
-
-unsafe extern "C" fn supported_localities(_receiver: Id, _sel: Sel) -> Id {
-    let set = corefoundation::collections::new_set(&[], Policy::from_type_callbacks());
-    unsafe { corefoundation::api::CFAutorelease(set) as Id }
-}
-
-/// There is no CoreHaptics engine to hand out, and `supportedLocalities` is
-/// empty, so every locality is unsupported and the documented answer is nil.
-unsafe extern "C" fn create_engine_with_locality(_receiver: Id, _sel: Sel, locality: Id) -> Id {
-    trace_controller(format_args!(
-        "createEngineWithLocality: {locality:p} unsupported"
-    ));
-    std::ptr::null_mut()
 }
 
 unsafe extern "C" fn set_paused_handler(receiver: Id, _sel: Sel, block: Id) {
@@ -1063,6 +1058,7 @@ pub fn pump() {
     for controller in controllers {
         poll_controller(controller as Id);
     }
+    haptics::poll();
 }
 
 /// Install GameController's classes and methods. Idempotent.
@@ -1092,12 +1088,7 @@ pub fn bootstrap() {
             register(name, Some(extended), size_of::<ExtendedGamepad>());
         }
         register(c"GCColor", None, size_of::<usize>());
-        for name in [
-            c"GCMotion",
-            c"GCDeviceLight",
-            c"GCDeviceHaptics",
-            c"GCDeviceBattery",
-        ] {
+        for name in [c"GCMotion", c"GCDeviceLight", c"GCDeviceBattery"] {
             register(name, None, size_of::<Capability>());
         }
         let controller = register(c"GCController", None, size_of::<Controller>());
@@ -1262,25 +1253,39 @@ pub fn bootstrap() {
                 c"@16@0:8",
             );
         }
-        let haptics = objc::class::lookup(c"GCDeviceHaptics").expect("GCDeviceHaptics");
-        haptics.replace_method(
-            objc::sel::get("supportedLocalities"),
-            supported_localities as *const c_void,
-            c"@16@0:8",
-        );
-        haptics.replace_method(
-            objc::sel::get("createEngineWithLocality:"),
-            create_engine_with_locality as *const c_void,
-            c"@24@0:8@16",
-        );
+        haptics::bootstrap();
     });
+}
+
+fn class_symbols(names: &[&str]) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    for name in names {
+        let c = std::ffi::CString::new(*name).expect("a class name");
+        let class = objc::class::lookup(&c).expect("a registered class");
+        out.push((
+            format!("_OBJC_CLASS_$_{name}"),
+            objc::class::ptr(class) as usize as u64,
+        ));
+        out.push((
+            format!("_OBJC_METACLASS_$_{name}"),
+            objc::class::ptr(class.metaclass()) as usize as u64,
+        ));
+    }
+    out
+}
+
+fn find_symbol(symbols: Vec<(String, u64)>, name: &str) -> Option<u64> {
+    let wanted = name.trim_start_matches('_');
+    symbols
+        .into_iter()
+        .find(|(symbol, _)| symbol.trim_start_matches('_') == wanted)
+        .map(|(_, address)| address)
 }
 
 /// Objective-C class symbols exported by GameController.framework.
 pub fn data_symbols() -> Vec<(String, u64)> {
     bootstrap();
-    let mut out = Vec::new();
-    for name in [
+    let mut out = class_symbols(&[
         "GCController",
         "GCControllerElement",
         "GCControllerAxisInput",
@@ -1296,18 +1301,7 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         "GCDeviceLight",
         "GCDeviceHaptics",
         "GCDeviceBattery",
-    ] {
-        let c = std::ffi::CString::new(name).expect("a class name");
-        let class = objc::class::lookup(&c).expect("a registered GameController class");
-        out.push((
-            format!("_OBJC_CLASS_$_{name}"),
-            objc::class::ptr(class) as usize as u64,
-        ));
-        out.push((
-            format!("_OBJC_METACLASS_$_{name}"),
-            objc::class::ptr(class.metaclass()) as usize as u64,
-        ));
-    }
+    ]);
     out.extend(corefoundation::base::string_globals(STRING_GLOBALS));
     out.push((
         "_GCHapticDurationInfinite".to_string(),
@@ -1322,11 +1316,7 @@ static HAPTIC_DURATION_INFINITE: f32 = f32::INFINITY;
 /// Resolve a GameController data symbol, accepting Mach-O's leading underscore
 /// or the bare spelling used by `dlsym`.
 pub fn symbol(name: &str) -> Option<u64> {
-    let wanted = name.trim_start_matches('_');
-    data_symbols()
-        .into_iter()
-        .find(|(symbol, _)| symbol.trim_start_matches('_') == wanted)
-        .map(|(_, address)| address)
+    find_symbol(data_symbols(), name)
 }
 
 pub const STRING_GLOBALS: &[(&str, &str)] = &[

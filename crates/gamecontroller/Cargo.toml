@@ -10,6 +10,7 @@ exports.workspace = true
 objc.workspace = true
 corefoundation.workspace = true
 foundation.workspace = true
+darwin.workspace = true
 iokit.workspace = true
 sdl3.workspace = true
 
