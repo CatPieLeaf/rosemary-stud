@@ -244,6 +244,107 @@ pub fn api() -> Result<&'static Api, &'static str> {
     .map_err(|missing| *missing)
 }
 
+/// One of the programs WPE WebKit starts that is not where it was built to find
+/// it. It aborts the whole process when it cannot start one.
+///
+/// The library has no call that says where that is, only the paths in its
+/// constants.
+#[cfg(target_os = "linux")]
+pub fn missing_program(api: &Api) -> Option<String> {
+    unsafe extern "C" fn each(info: *mut libc::dl_phdr_info, _: libc::size_t, data: Ptr) -> c_int {
+        // SAFETY: the loader's live description, and the argument given below.
+        let (info, search) = unsafe { (&*info, &mut *data.cast::<(u64, Vec<String>)>()) };
+        // SAFETY: the object's own program headers.
+        let headers = unsafe { std::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize) };
+        let loaded = || headers.iter().filter(|header| header.p_type == libc::PT_LOAD);
+        let inside = |header: &libc::Elf64_Phdr| {
+            let start = info.dlpi_addr + header.p_vaddr;
+            (start..start + header.p_memsz).contains(&search.0)
+        };
+        if !loaded().any(inside) {
+            return 0;
+        }
+        for header in loaded().filter(|header| header.p_flags & (libc::PF_R | libc::PF_W) == libc::PF_R) {
+            // SAFETY: a readable segment of a library that is never closed.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (info.dlpi_addr + header.p_vaddr) as *const u8,
+                    header.p_filesz as usize,
+                )
+            };
+            for name in ["/wpe-webkit-2.0\0", "/bwrap\0"] {
+                search.1.extend(paths_ending(bytes, name.as_bytes()));
+            }
+        }
+        1
+    }
+    let mut search = (api.webkit_network_session_new as usize as u64, Vec::new());
+    // SAFETY: `each` runs before this returns, while `search` is alive.
+    unsafe { libc::dl_iterate_phdr(Some(each), (&raw mut search).cast()) };
+    // WebKit asks Flatpak for a sandbox, and has none inside another container.
+    let sandboxed = !["/.flatpak-info", "/run/.containerenv", "/.dockerenv"]
+        .iter()
+        .any(|marker| std::path::Path::new(marker).exists());
+    missing_of(&search.1, sandboxed, |path| path.exists())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn missing_program(_: &Api) -> Option<String> {
+    None
+}
+
+/// The absolute paths in `bytes` that end in `name`, which ends in a NUL.
+#[cfg(target_os = "linux")]
+fn paths_ending(bytes: &[u8], name: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while from < bytes.len() {
+        // SAFETY: both are live slices, given with their lengths.
+        let at = unsafe {
+            libc::memmem(
+                bytes[from..].as_ptr().cast(),
+                bytes.len() - from,
+                name.as_ptr().cast(),
+                name.len(),
+            )
+        };
+        if at.is_null() {
+            break;
+        }
+        let at = at as usize - bytes.as_ptr() as usize;
+        let end = at + name.len() - 1;
+        let start = bytes[..at].iter().rposition(|byte| *byte == 0).map_or(0, |nul| nul + 1);
+        if bytes[start] == b'/' {
+            found.extend(std::str::from_utf8(&bytes[start..end]).map(str::to_owned));
+        }
+        from = end;
+    }
+    found
+}
+
+/// `paths` hold WebKit's program and data folders, which have one name, and
+/// the sandbox's program. Finding none of a kind says nothing about it.
+#[cfg(target_os = "linux")]
+fn missing_of(
+    paths: &[String],
+    sandboxed: bool,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> Option<String> {
+    let (sandbox, folders): (Vec<_>, Vec<_>) = paths
+        .iter()
+        .map(std::path::PathBuf::from)
+        .partition(|path| path.ends_with("bwrap"));
+    let processes: Vec<_> = folders.iter().map(|folder| folder.join("WPENetworkProcess")).collect();
+    let sandbox = if sandboxed { sandbox } else { Vec::new() };
+    [processes, sandbox]
+        .iter()
+        .find(|kind| !kind.is_empty() && !kind.iter().any(|path| exists(path)))
+        .map(|kind| {
+            let names: Vec<_> = kind.iter().map(|path| path.display().to_string()).collect();
+            names.join(" or ")
+        })
+}
+
 /// A C string the library owns, copied.
 ///
 /// # Safety
@@ -277,4 +378,36 @@ pub unsafe fn take_error(api: &Api, error: *mut GError) -> Option<(c_int, String
     // SAFETY: as above; the error is not read again.
     unsafe { (api.g_error_free)(error) };
     Some(taken)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_webkit_would_abort_without_is_named() {
+        let library = b"\0x\0/usr/share/wpe-webkit-2.0\0/a/libexec/wpe-webkit-2.0\0/a/libexec/wpe-webkit-2.0/more\0no/bwrap\0/a/bin/bwrap\0";
+        let mut paths = paths_ending(library, b"/wpe-webkit-2.0\0");
+        assert_eq!(paths, ["/usr/share/wpe-webkit-2.0", "/a/libexec/wpe-webkit-2.0"]);
+        paths.extend(paths_ending(library, b"/bwrap\0"));
+        assert_eq!(paths.len(), 3);
+        let with = |there: &'static [&'static str]| {
+            let paths = paths.clone();
+            move |sandboxed| missing_of(&paths, sandboxed, |path| there.iter().any(|t| path == std::path::Path::new(t)))
+        };
+        let process = "/a/libexec/wpe-webkit-2.0/WPENetworkProcess";
+        assert_eq!(with(&["/a/libexec/wpe-webkit-2.0/WPENetworkProcess", "/a/bin/bwrap"])(true), None);
+        assert_eq!(with(&["/a/libexec/wpe-webkit-2.0/WPENetworkProcess"])(true).as_deref(), Some("/a/bin/bwrap"));
+        assert_eq!(with(&["/a/libexec/wpe-webkit-2.0/WPENetworkProcess"])(false), None);
+        assert!(with(&["/a/bin/bwrap"])(true).unwrap().contains(process));
+        assert_eq!(missing_of(&[], true, |_| false), None);
+    }
+
+    #[test]
+    fn an_installed_webkit_has_its_programs() {
+        let Ok(api) = api() else {
+            return;
+        };
+        assert_eq!(missing_program(api), None);
+    }
 }

@@ -53,6 +53,9 @@ fn start() -> Result<Engine, String> {
         return Err("disabled by ROSEMARY_WEBKIT=0".to_string());
     }
     let api = wpe::api()?;
+    if let Some(missing) = wpe::missing_program(api) {
+        return Err(format!("WPE WebKit needs {missing}, which is not there"));
+    }
     // WebKit names its sandboxed processes after the program; Flatpak's portal only accepts the app id.
     if let Some(app_id) = std::env::var_os("FLATPAK_ID") {
         let app_id = wpe::c_string(&app_id.to_string_lossy());
