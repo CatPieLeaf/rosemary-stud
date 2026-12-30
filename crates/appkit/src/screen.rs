@@ -1927,12 +1927,15 @@ pub(crate) fn hold_recentred_cursor(window_id: u32) {
     }
 }
 
-/// A Wayland lock already holds the cursor still. SDL's X11 relative mode leaves
-/// the pointer free, so there it is fenced in, or it would roam during the drag
-/// and snap back.
+/// A Wayland lock holds the cursor still, but wherever the hand had it when the
+/// lock took hold. SDL's X11 relative mode leaves the pointer free, so there it is
+/// fenced in, or it would roam during the drag and snap back.
 fn hold(r: &mut Recentring, now: std::time::Instant) {
     r.held = now;
     r.roamed = false;
+    if sdl3::video::is_wayland() {
+        sdl3::pointer::warp(r.window as sdl3::Window, r.local.0, r.local.1);
+    }
     if !sdl3::video::is_x11() {
         return;
     }
