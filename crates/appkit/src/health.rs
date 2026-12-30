@@ -288,7 +288,7 @@ fn input() -> [u64; 4] {
         MOUSE_EVENTS.load(Relaxed),
         KEY_EVENTS.load(Relaxed),
         locks,
-        refused,
+        refused + sdl3::pointer::missed_warps(),
     ]
 }
 

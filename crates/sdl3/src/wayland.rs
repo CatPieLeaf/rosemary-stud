@@ -377,6 +377,8 @@ struct State {
     focus: Vec<(usize, usize, f32, f32)>,
     /// Seats already given a pointer.
     seats: Vec<usize>,
+    /// SDL's `wl_display`, once watched.
+    display: usize,
     /// The display's `zwp_pointer_constraints_v1`, once bound.
     constraints: usize,
     /// The display's `wl_compositor`, once bound.
@@ -436,6 +438,7 @@ pub fn watch(display: *mut c_void) {
     let Some(client) = client() else {
         return;
     };
+    with_state(|state| state.display = display as usize);
     // SAFETY: SDL's live display; `wl_display_get_registry` spelled as the
     // header's inline wrapper spells it.
     unsafe {
@@ -576,19 +579,20 @@ pub(crate) fn set_input_region(surface: *mut c_void, rects: &[crate::Rect]) -> b
 ///
 /// The caller must have lifted every constraint SDL holds on `surface`: a
 /// second one for the seat is a protocol error, which ends the connection.
-/// False when none of this crate's pointers is over `surface` or the
-/// compositor has no pointer constraints.
+/// False when none of this crate's pointers is over `surface`, the compositor
+/// has no pointer constraints, or it did not say the lock took hold: it drops
+/// the hint of a lock that never did, and the pointer may not have moved.
 pub fn warp_through_lock(surface: *mut c_void, x: f32, y: f32) -> bool {
     let Some(client) = client() else {
         return false;
     };
-    let (constraints, pointer) = with_state(|state| {
+    let (display, constraints, pointer) = with_state(|state| {
         let pointer = state
             .focus
             .iter()
             .find(|focus| focus.1 == surface as usize)
             .map(|focus| focus.0);
-        (state.constraints, pointer)
+        (state.display as Proxy, state.constraints, pointer)
     });
     let (Some(pointer), false) = (pointer, constraints == 0) else {
         return false;
@@ -596,11 +600,19 @@ pub fn warp_through_lock(surface: *mut c_void, x: f32, y: f32) -> bool {
     let (constraints, pointer) = (constraints as Proxy, pointer as Proxy);
     // The hint is double-buffered surface state, applied by a commit.
     let _commits = crate::compositor::guard();
+    let mut locked = false;
     // SAFETY: live proxies on SDL's display, with each request spelled as the
-    // protocol's generated inline wrapper spells it.
+    // protocol's generated inline wrapper spells it. The lock's listener only
+    // runs inside the roundtrip, while `locked` is alive.
     unsafe {
+        let queue = lock_queue(client, display);
+        let wrapper = (client.wl_proxy_create_wrapper)(constraints);
+        if queue.is_null() || wrapper.is_null() {
+            return false;
+        }
+        (client.wl_proxy_set_queue)(wrapper, queue);
         let lock = (client.wl_proxy_marshal_flags)(
-            constraints,
+            wrapper,
             ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER,
             (&raw const LOCKED_POINTER_INTERFACE).cast(),
             (client.wl_proxy_get_version)(constraints),
@@ -611,9 +623,16 @@ pub fn warp_through_lock(surface: *mut c_void, x: f32, y: f32) -> bool {
             std::ptr::null_mut::<c_void>(),
             ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT,
         );
+        (client.wl_proxy_wrapper_destroy)(wrapper);
         if lock.is_null() {
             return false;
         }
+        (client.wl_proxy_add_listener)(
+            lock,
+            (&raw const LOCK_LISTENER).cast(),
+            (&raw mut locked).cast(),
+        );
+        (client.wl_display_roundtrip_queue)(display, queue);
         (client.wl_proxy_marshal_flags)(
             lock,
             ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT,
@@ -636,6 +655,9 @@ pub fn warp_through_lock(surface: *mut c_void, x: f32, y: f32) -> bool {
         // for SDL, and the hint is lost to the new lock.
         commit(surface);
     }
+    if !locked {
+        return false;
+    }
     // The compositor need not report the move, and a caller comparing
     // against the old position would warp again every time it asked.
     with_state(|state| {
@@ -644,6 +666,32 @@ pub fn warp_through_lock(surface: *mut c_void, x: f32, y: f32) -> bool {
         }
     });
     true
+}
+
+/// The event queue of [`warp_through_lock`]'s locks, apart from SDL's events.
+unsafe fn lock_queue(client: &Client, display: Proxy) -> *mut c_void {
+    static QUEUE: OnceLock<usize> = OnceLock::new();
+    // SAFETY: the caller's live display.
+    *QUEUE.get_or_init(|| unsafe { (client.wl_display_create_queue)(display) } as usize) as *mut c_void
+}
+
+/// `zwp_locked_pointer_v1_listener`, whose data is the `bool` to set.
+#[repr(C)]
+struct LockListener {
+    locked: unsafe extern "C" fn(*mut c_void, Proxy),
+    unlocked: unsafe extern "C" fn(*mut c_void, Proxy),
+}
+
+static LOCK_LISTENER: LockListener = LockListener { locked, unlocked };
+
+unsafe extern "C" fn locked(data: *mut c_void, _lock: Proxy) {
+    // SAFETY: the flag the listener was added with, alive for the roundtrip.
+    unsafe { *data.cast::<bool>() = true };
+}
+
+unsafe extern "C" fn unlocked(data: *mut c_void, _lock: Proxy) {
+    // SAFETY: as in `locked`.
+    unsafe { *data.cast::<bool>() = false };
 }
 
 /// The events seen since the last call, oldest first.

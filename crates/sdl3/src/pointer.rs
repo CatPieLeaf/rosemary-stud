@@ -13,6 +13,8 @@
 //! mode without being asked, so [`crate::video::init_video`] turns it off.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use crate::video::{self, flags};
 use crate::wayland;
@@ -26,6 +28,8 @@ struct Pin {
     surface: usize,
     window: usize,
     at: (f32, f32),
+    /// When a warp to it was first missed, and when to try again.
+    missed: Option<(Instant, Instant)>,
 }
 
 /// Put the host pointer at `(x, y)` in `window`'s coordinates.
@@ -53,12 +57,38 @@ pub fn warp(window: Window, x: f32, y: f32) -> Option<(f32, f32)> {
     let _commits = crate::compositor::guard();
     let lifted = lift_constraints(window, (x, y));
     let warped = wayland::warp_through_lock(surface, x, y);
+    let focused = video::window_flags(window) & flags::INPUT_FOCUS != 0;
+    note_result(window, warped, focused, Instant::now());
     if lifted.restore(window) {
         // The replacement constraint is pending surface state on KWin too.
         // Commit it before real motion can escape ahead of the next frame.
         wayland::commit(surface);
     }
     warped.then_some(from)
+}
+
+/// Warps the compositor did not make when asked.
+static MISSED: AtomicU64 = AtomicU64::new(0);
+
+pub fn missed_warps() -> u64 {
+    MISSED.load(Ordering::Relaxed)
+}
+
+/// Note whether a warp of `window`'s pointer landed, for its pin to try again.
+fn note_result(window: Window, warped: bool, focused: bool, now: Instant) {
+    MISSED.fetch_add(u64::from(!warped), Ordering::Relaxed);
+    let mut pins = PINS.lock().unwrap_or_else(|e| e.into_inner());
+    for pin in pins.iter_mut().filter(|pin| pin.window == window as usize) {
+        pin.missed = match warped {
+            true => None,
+            // Twice as long after the first miss each time: a compositor
+            // refuses for a moment, or for as long as something holds it.
+            false => {
+                let first = pin.missed.filter(|_| focused).map_or(now, |(first, _)| first);
+                Some((first, now + (now - first)))
+            }
+        };
+    }
 }
 
 /// Keep `window`'s pointer at `at`, in window coordinates, each time it
@@ -77,6 +107,7 @@ pub fn pin(window: Window, at: Option<(f32, f32)>) {
         surface: surface as usize,
         window: window as usize,
         at,
+        missed: None,
     });
 }
 
@@ -88,18 +119,20 @@ pub fn forget(window: Window) {
         .retain(|pin| pin.window != window as usize);
 }
 
-/// Bring pinned pointers that came onto their windows to their points.
+/// Bring pinned pointers that came onto their windows to their points, and
+/// those the compositor did not move when asked.
 ///
 /// After SDL's events are taken: a warp may leave and re-enter relative mode,
 /// which SDL must not do from inside its own dispatch.
 pub fn service() {
     let entered = wayland::take_entered();
-    if entered.is_empty() {
-        return;
-    }
     let pins: Vec<Pin> = PINS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for pin in pins {
-        if entered.contains(&pin.surface) {
+        let window = pin.window as Window;
+        // A compositor locks the pointer only for the window with the keyboard.
+        let focused = || video::window_flags(window) & flags::INPUT_FOCUS != 0;
+        let due = pin.missed.is_some_and(|(_, next)| Instant::now() >= next) && focused();
+        if due || entered.contains(&pin.surface) {
             warp(pin.window as Window, pin.at.0, pin.at.1);
         }
     }
@@ -166,4 +199,37 @@ fn inside(window: Window, (x, y): (f32, f32)) -> bool {
 /// Within half a pixel: window and surface coordinates meet through floats.
 fn same_point(a: (f32, f32), b: (f32, f32)) -> bool {
     (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missed_warp_is_tried_again_ever_later_until_it_lands() {
+        // No window of SDL's: only its address is used.
+        let window = usize::MAX as Window;
+        let missed = || {
+            let pins = PINS.lock().unwrap();
+            pins.iter().find(|pin| pin.window == window as usize).unwrap().missed
+        };
+        PINS.lock().unwrap().push(Pin {
+            surface: 0,
+            window: window as usize,
+            at: (1.0, 1.0),
+            missed: None,
+        });
+        let first = Instant::now();
+        note_result(window, false, true, first);
+        assert_eq!(missed(), Some((first, first)));
+        let later = first + std::time::Duration::from_millis(8);
+        note_result(window, false, true, later);
+        assert_eq!(missed(), Some((first, later + (later - first))));
+        // Without the keyboard the wait starts over, for when it comes back.
+        note_result(window, false, false, later);
+        assert_eq!(missed(), Some((later, later)));
+        note_result(window, true, true, later);
+        assert_eq!(missed(), None);
+        forget(window);
+    }
 }
