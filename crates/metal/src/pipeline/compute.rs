@@ -125,12 +125,12 @@ impl ComputePipeline {
         })
         .map_err(|(_, error)| format!("vkCreateComputePipelines failed with {error:?}"))?[0];
         self.gpu.pipeline_created();
+        self.gpu.shaders.pipeline(pipeline, &[self.module]);
         let mut cache = self.variants.lock().expect("compute pipeline cache");
         match cache.entry(size) {
             std::collections::hash_map::Entry::Occupied(made) => {
                 // Another thread compiled it first; this one was never recorded.
-                // SAFETY: a pipeline of this device's which nothing refers to.
-                unsafe { self.gpu.device.destroy_pipeline(pipeline, None) };
+                self.gpu.destroy_pipeline(pipeline);
                 Ok(*made.get())
             }
             std::collections::hash_map::Entry::Vacant(slot) => Ok(*slot.insert(pipeline)),

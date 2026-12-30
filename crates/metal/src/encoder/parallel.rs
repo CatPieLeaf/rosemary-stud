@@ -89,6 +89,7 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
             hazards: Hazards::default(),
             retained: Vec::new(),
             retained_set: AddressSet::default(),
+            pipelines: Vec::new(),
             arena: UploadArena::default(),
             snapshots: Vec::new(),
             surface_uses: Vec::new(),
@@ -198,6 +199,7 @@ pub(super) unsafe extern "C" fn end_parallel_encoding(receiver: Id, sel: Sel) {
             parent.occlusion.adopt(&mut command.occlusion);
             command.retained_set.clear();
             parent.retained.append(&mut command.retained);
+            parent.pipelines.append(&mut command.pipelines);
             parent.secondaries.push(gpu::SecondaryContext {
                 pool: command.pool,
                 command_buffer: command.command_buffer,

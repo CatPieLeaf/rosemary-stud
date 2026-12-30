@@ -793,6 +793,7 @@ pub(crate) fn record_device_loss(gpu: &Gpu, at: &str) {
         "Vulkan logical device lost; stopping all associated composited windows \
          (found by {at}; native view dma-bufs imported: {imported})"
     ));
+    gpu.report_fault();
     let registry = SWAPCHAINS.lock().expect("window swapchains");
     if let Some(entries) = registry.as_ref() {
         for entry in entries

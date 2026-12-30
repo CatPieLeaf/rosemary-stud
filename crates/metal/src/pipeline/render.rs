@@ -599,8 +599,7 @@ impl RenderPipeline {
         match cache.entry(*key) {
             std::collections::hash_map::Entry::Occupied(made) => {
                 // Another thread compiled it first; this one was never recorded.
-                // SAFETY: a pipeline of this device's which nothing refers to.
-                unsafe { self.gpu.device.destroy_pipeline(pipeline, None) };
+                self.gpu.destroy_pipeline(pipeline);
                 Ok(*made.get())
             }
             std::collections::hash_map::Entry::Vacant(slot) => Ok(*slot.insert(pipeline)),
@@ -763,6 +762,9 @@ impl RenderPipeline {
         })
         .map_err(|(_, error)| format!("vkCreateGraphicsPipelines failed with {error:?}"))?[0];
         self.gpu.pipeline_created();
+        self.gpu
+            .shaders
+            .pipeline(pipeline, &[self.vertex_module, self.fragment_module]);
         Ok(pipeline)
     }
 

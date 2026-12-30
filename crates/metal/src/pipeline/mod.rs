@@ -168,7 +168,7 @@ impl Layouts {
 /// and render forms because the Vulkan objects are the same shape.
 pub(super) fn destroy_variants(gpu: &Gpu, variants: impl IntoIterator<Item = vk::Pipeline>) {
     for pipeline in variants {
-        unsafe { gpu.device.destroy_pipeline(pipeline, None) };
+        gpu.destroy_pipeline(pipeline);
     }
 }
 

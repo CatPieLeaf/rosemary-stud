@@ -949,6 +949,7 @@ impl Encoder {
         }
         bound.pipeline = pipeline;
         let command = self.command();
+        command.pipelines.push(pipeline);
         // SAFETY: recording into this command buffer.
         unsafe {
             command

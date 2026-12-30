@@ -893,8 +893,10 @@ impl Gpu {
         dump_spirv(entry, words);
         let info = vk::ShaderModuleCreateInfo::default().code(words);
         // SAFETY: `words` lives across the call and is SPIR-V this process emitted.
-        unsafe { self.device.create_shader_module(&info, None) }
-            .map_err(|error| format!("vkCreateShaderModule failed with {error:?}"))
+        let module = unsafe { self.device.create_shader_module(&info, None) }
+            .map_err(|error| format!("vkCreateShaderModule failed with {error:?}"))?;
+        self.shaders.module(module, entry, words);
+        Ok(module)
     }
 
     /// One descriptor-set layout per distinct binding shape, shared across the

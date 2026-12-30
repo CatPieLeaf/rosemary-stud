@@ -123,6 +123,8 @@ pub(crate) struct Submission {
     pub(crate) fence: vk::Fence,
     pub(super) descriptor_pools: Vec<vk::DescriptorPool>,
     pub(super) retained: Vec<OwnedObjcRef>,
+    /// The pipelines it binds, until it is submitted.
+    pub(super) pipelines: Vec<vk::Pipeline>,
     /// Keeps every other resource the command names.
     pub(super) epoch: Option<crate::graveyard::Epoch>,
     pub(super) uploads: Vec<GpuBuffer>,
@@ -264,6 +266,7 @@ impl Submission {
                 .event_waits_in_flight
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
+        self.gpu.shaders.finished(self.serial);
         self.retained.clear();
         self.epoch = None;
         if !self.split_buffers.is_empty() {

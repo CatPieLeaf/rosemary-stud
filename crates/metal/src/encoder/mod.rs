@@ -280,6 +280,8 @@ pub(crate) struct CommandBuffer {
     /// pass's internal attachments, retained until the work completes.
     retained: Vec<OwnedObjcRef>,
     retained_set: AddressSet,
+    /// Every pipeline bound, for the report of a lost device.
+    pipelines: Vec<vk::Pipeline>,
     arena: UploadArena,
     /// Blit sources read from host pages at commit; see [`Self::copy_source`].
     snapshots: Vec<Snapshot>,
