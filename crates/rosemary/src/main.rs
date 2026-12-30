@@ -451,6 +451,10 @@ struct AotOptions {
 }
 
 fn main() -> ExitCode {
+    // A library loaded before `main` (an AppImage's preload) may have taken the
+    // user's locale, and with it a decimal comma the guest cannot read back.
+    // SAFETY: a static string, before any other thread.
+    unsafe { libc::setlocale(libc::LC_ALL, c"C".as_ptr()) };
     // Parsed from `args_os`: a process argument is a byte string, and
     // `std::env::args` *panics* on one that is not UTF-8. Some apps spawn
     // with annotations copied out of `sysctl`, so the argument
