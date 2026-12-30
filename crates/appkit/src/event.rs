@@ -765,7 +765,7 @@ fn deliver_mapped(event: sdl3::video::Event, from: Typed) {
                         Typed::AsAnother => sdl3::video::take_next_text().and(None),
                         Typed::Nowhere => None,
                     }
-                    .or_else(|| layout_text(window, &text)),
+                    .or_else(|| layout_text(window, scancode, key, modifiers)),
                 };
                 if let Some(typed) = typed {
                     nsevent::attach_text(event, &typed);
@@ -1900,10 +1900,13 @@ fn focus_clicked(window: Id, view: Id) {
 /// FIXME (ACCURACY): the key that turns the input method back on is not
 /// composed by it, so a dead key or an IME's first keystroke types its plain
 /// character instead.
-fn layout_text(window: Id, characters: &str) -> Option<String> {
+fn layout_text(window: Id, scancode: u32, key: u32, modifiers: u16) -> Option<String> {
     match window::host_text_input_active(window) {
         true => None,
-        false => typed_characters(characters),
+        false => typed_characters(&crate::keymap::characters(
+            scancode,
+            crate::keymap::layout_key(scancode, key, modifiers),
+        )),
     }
 }
 

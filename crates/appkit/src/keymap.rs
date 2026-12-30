@@ -764,11 +764,20 @@ pub fn is_modifier(scancode: u32) -> bool {
 /// `-charactersIgnoringModifiers` both honor shift: Shift-/ is "?", not "/".
 /// A guest that sees "/" there acts on a slash the user never typed.
 pub fn typed_key(scancode: u32, keycode: u32, sdl_modifiers: u16) -> u32 {
-    let shifting = sdl_modifiers & (keymod::SHIFT | keymod::CAPS | keymod::MODE);
-    if shifting == 0 {
+    if sdl_modifiers & SHIFTING == 0 {
         return keycode;
     }
-    sdl3::video::key_from_scancode(scancode, shifting).unwrap_or(keycode)
+    layout_key(scancode, keycode, sdl_modifiers)
+}
+
+const SHIFTING: u16 = keymod::SHIFT | keymod::CAPS | keymod::MODE;
+
+/// The keycode of what a key types on the keyboard layout in use.
+///
+/// SDL's event keycode is a Latin letter on a layout without any, such as a
+/// Cyrillic one, so that shortcuts work there; as text it would be wrong.
+pub fn layout_key(scancode: u32, keycode: u32, sdl_modifiers: u16) -> u32 {
+    sdl3::video::key_from_scancode(scancode, sdl_modifiers & SHIFTING).unwrap_or(keycode)
 }
 
 /// The text `-characters` reports, from SDL's keycode.
@@ -809,6 +818,16 @@ pub fn characters(code: u32, keycode: u32) -> String {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn text_comes_from_the_layout_and_not_from_the_keycode_of_the_event() {
+        // The event's keycode stands for the Latin letter SDL puts there.
+        assert_eq!(layout_key(scancode::W, 'q' as u32, 0), 'w' as u32);
+        assert_eq!(layout_key(scancode::W, 'q' as u32, keymod::LSHIFT), 'W' as u32);
+        assert_eq!(layout_key(scancode::W, 'q' as u32, keymod::LCTRL), 'w' as u32);
+        // Shortcuts keep the event's.
+        assert_eq!(typed_key(scancode::W, 'q' as u32, keymod::LCTRL), 'q' as u32);
+    }
 
     #[test]
     fn keys_keep_their_place_and_keys_off_a_us_keyboard_report_their_symbol() {
