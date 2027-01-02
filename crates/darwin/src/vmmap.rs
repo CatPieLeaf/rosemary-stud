@@ -279,16 +279,14 @@ pub fn advice(advice: i32) -> Advice {
             darwin::MADV_RANDOM => libc::MADV_RANDOM,
             darwin::MADV_SEQUENTIAL => libc::MADV_SEQUENTIAL,
             darwin::MADV_WILLNEED => libc::MADV_WILLNEED,
+            // Darwin's keeps the contents, and Linux's zeroes them.
+            #[cfg(target_os = "linux")]
+            darwin::MADV_DONTNEED => libc::MADV_COLD,
+            #[cfg(not(target_os = "linux"))]
             darwin::MADV_DONTNEED => libc::MADV_DONTNEED,
             // Same meaning, different number: keep the mapping, let the kernel
             // reclaim the pages, and do not promise their contents afterwards.
-            darwin::MADV_FREE => libc::MADV_FREE,
-            // Darwin takes reusable pages off the footprint at once. Linux's
-            // `MADV_FREE` leaves them in RSS until memory runs short.
-            #[cfg(target_os = "linux")]
-            darwin::MADV_FREE_REUSABLE => libc::MADV_DONTNEED,
-            #[cfg(not(target_os = "linux"))]
-            darwin::MADV_FREE_REUSABLE => libc::MADV_FREE,
+            darwin::MADV_FREE | darwin::MADV_FREE_REUSABLE => libc::MADV_FREE,
             // FreeBSD has no `MADV_PAGEOUT`. Its `MADV_DONTNEED` is the BSD
             // one - a hint that the range is not wanted soon, which keeps the
             // contents - so it asks for the same thing Darwin's does.
@@ -540,7 +538,7 @@ pub unsafe extern "C" fn madvise(addr: *mut c_void, len: usize, adv: i32) -> i32
     #[cfg(target_os = "linux")]
     if adv == darwin::MADV_FREE_REUSABLE {
         // SAFETY: as below.
-        return unsafe { libc::madvise(addr, len, crate::freed::hand_back(addr, len)) };
+        return crate::freed::hand_back(addr, len);
     } else if adv == darwin::MADV_FREE_REUSE {
         crate::freed::take(addr, len);
         return 0;
@@ -685,17 +683,17 @@ mod tests {
     /// something here, and the one that does not and must still succeed.
     #[test]
     #[cfg(target_os = "linux")]
-    fn the_reuse_family_maps_onto_dropped_pages_or_onto_nothing() {
+    fn advice_never_empties_pages_the_program_may_still_read() {
         assert_eq!(advice(darwin::MADV_FREE), Advice::Host(libc::MADV_FREE));
         assert_eq!(
             advice(darwin::MADV_FREE_REUSABLE),
-            Advice::Host(libc::MADV_DONTNEED)
+            Advice::Host(libc::MADV_FREE)
         );
         assert_eq!(advice(darwin::MADV_FREE_REUSE), Advice::Nothing);
         assert_eq!(advice(darwin::MADV_CAN_REUSE), Advice::Nothing);
         assert_eq!(
             advice(darwin::MADV_DONTNEED),
-            Advice::Host(libc::MADV_DONTNEED)
+            Advice::Host(libc::MADV_COLD)
         );
         assert_eq!(
             advice(9999),

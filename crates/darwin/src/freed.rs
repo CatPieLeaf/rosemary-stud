@@ -7,8 +7,9 @@
 //! never asks for again. So as much is kept as it was seen to take back: the ceiling
 //! starts at nothing, follows that at once when it grows, and slowly when it shrinks.
 //!
-//! What is kept is marked `MADV_FREE`: the system takes it when memory runs short, and
-//! never a page written since. No mistake made here can cost the program its data.
+//! All of it is marked `MADV_FREE`: the system takes it when memory runs short, and never a
+//! page written since. What is above the ceiling goes at the end of the look, not at once.
+//! No mistake made here can cost the program its data.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -25,6 +26,8 @@ static FREED: Mutex<Freed> = Mutex::new(Freed::new());
 struct Range {
     end: usize,
     kept: bool,
+    /// Not kept, and its pages were dropped.
+    dropped: bool,
 }
 
 /// The memory which was handed back and not taken again.
@@ -52,10 +55,10 @@ impl Freed {
         }
     }
 
-    fn add(&mut self, start: usize, end: usize, kept: bool) {
-        self.ranges.insert(start, Range { end, kept });
-        self.bytes += end - start;
-        self.kept += if kept { end - start } else { 0 };
+    fn add(&mut self, start: usize, range: Range) {
+        self.ranges.insert(start, range);
+        self.bytes += range.end - start;
+        self.kept += if range.kept { range.end - start } else { 0 };
     }
 
     /// Forgets what is known of `start..end`, and returns how many bytes that was.
@@ -69,22 +72,21 @@ impl Freed {
             self.kept -= if range.kept { range.end - at } else { 0 };
             let (left, right) = (at < start, range.end > end);
             if left {
-                self.add(at, start, range.kept);
+                self.add(at, Range { end: start, ..range });
             }
             if right {
-                self.add(end, range.end, range.kept);
+                self.add(end, range);
             }
         }
         before - self.bytes
     }
 
-    /// The program hands `start..end` back. Whether to keep it.
-    fn hand_back(&mut self, start: usize, end: usize) -> bool {
+    /// The program hands `start..end` back.
+    fn hand_back(&mut self, start: usize, end: usize) {
         self.remove(start, end);
-        let keep = self.kept + (end - start) <= self.ceiling;
-        self.add(start, end, keep);
+        let kept = self.kept + (end - start) <= self.ceiling;
+        self.add(start, Range { end, kept, dropped: false });
         self.most = self.most.max(self.bytes);
-        keep
     }
 
     /// The program takes `start..end` for use again.
@@ -101,19 +103,21 @@ impl Freed {
         self.most -= gone;
     }
 
-    /// Ends a look, and returns the ranges which are to be kept no longer.
+    /// Ends a look, and returns the ranges whose pages are to be dropped.
     fn look(&mut self) -> Vec<(usize, usize)> {
         self.ceiling = self.needed + (self.ceiling - self.needed) / 2;
         self.needed = 0;
         self.most = self.bytes;
         let mut dropped = Vec::new();
-        for (&start, range) in self.ranges.iter_mut().filter(|(_, range)| range.kept) {
-            if self.kept <= self.ceiling {
-                break;
+        for (&start, range) in &mut self.ranges {
+            if range.kept && self.kept > self.ceiling {
+                range.kept = false;
+                self.kept -= range.end - start;
             }
-            range.kept = false;
-            self.kept -= range.end - start;
-            dropped.push((start, range.end));
+            if !range.kept && !range.dropped {
+                range.dropped = true;
+                dropped.push((start, range.end));
+            }
         }
         dropped
     }
@@ -129,29 +133,32 @@ pub(crate) fn hold_for_fork() -> impl std::any::Any {
     freed()
 }
 
-/// The advice for memory the program hands back.
+/// The program hands memory back. None of it is dropped at once: a program which reads what it
+/// has just freed finds it unchanged on macOS, and would find zeroes.
 pub(crate) fn hand_back(at: *mut c_void, len: usize) -> i32 {
-    match freed().hand_back(at as usize, (at as usize).saturating_add(len)) {
-        true => libc::MADV_FREE,
-        false => libc::MADV_DONTNEED,
+    freed().hand_back(at as usize, (at as usize).saturating_add(len));
+    start_looking();
+    // SAFETY: the program's own range; the second is for a mapping which has no such advice.
+    unsafe {
+        match libc::madvise(at, len, libc::MADV_FREE) {
+            0 => 0,
+            _ => libc::madvise(at, len, libc::MADV_DONTNEED),
+        }
     }
 }
 
 /// The program uses memory again.
 pub(crate) fn take(at: *mut c_void, len: usize) {
-    let ceiling = {
-        let mut freed = freed();
-        freed.take(at as usize, (at as usize).saturating_add(len));
-        freed.ceiling
-    };
+    freed().take(at as usize, (at as usize).saturating_add(len));
+}
+
+fn start_looking() {
     static LOOKS: Once = Once::new();
-    if ceiling != 0 {
-        LOOKS.call_once(|| {
-            let _ = std::thread::Builder::new()
-                .name("rosemary-freed".into())
-                .spawn(look);
-        });
-    }
+    LOOKS.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("rosemary-freed".into())
+            .spawn(look);
+    });
 }
 
 /// Memory is unmapped.
@@ -194,11 +201,12 @@ mod tests {
     #[test]
     fn the_ceiling_is_what_was_taken_back() {
         let mut freed = Freed::new();
-        assert!(!freed.hand_back(0, 100), "nothing was taken back yet");
+        freed.hand_back(0, 100);
+        assert_eq!(freed.kept, 0, "nothing was taken back yet");
         freed.take(0, 60);
         assert_eq!((freed.ceiling, freed.bytes), (60, 40));
-        assert!(freed.hand_back(0, 60));
-        assert!(!freed.hand_back(200, 300), "above the ceiling");
+        freed.hand_back(0, 60);
+        freed.hand_back(200, 300);
         assert_eq!((freed.kept, freed.bytes), (60, 200));
         freed.take(1000, 2000);
         assert_eq!(freed.ceiling, 60, "memory which was never handed back");
@@ -223,6 +231,34 @@ mod tests {
         assert_eq!(freed.look(), [], "it was used during this look");
         assert_eq!(freed.look(), [(0, 100)]);
         assert_eq!((freed.ceiling, freed.kept, freed.bytes), (50, 0, 100));
+        assert_eq!(freed.look(), [], "its pages are gone already");
+    }
+
+    #[test]
+    fn what_is_above_the_ceiling_stays_until_the_next_look() {
+        let mut freed = Freed::new();
+        freed.hand_back(0, 100);
+        freed.take(20, 40);
+        assert_eq!(freed.look(), [(0, 20), (40, 100)]);
+        freed.take(0, 20);
+        freed.hand_back(0, 20);
+        assert_eq!(freed.look(), [], "it is within the ceiling");
+    }
+
+    #[test]
+    fn handed_back_memory_still_reads_as_it_was() {
+        // SAFETY: a mapping of the test's own, used within its length.
+        unsafe {
+            let len = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let (prot, flags) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS);
+            let at = libc::mmap(std::ptr::null_mut(), len, prot, flags, -1, 0);
+            assert_ne!(at, libc::MAP_FAILED);
+            at.cast::<u8>().write(7);
+            assert_eq!(hand_back(at, len), 0);
+            assert_eq!(at.cast::<u8>().read(), 7);
+            forget(at, len);
+            libc::munmap(at, len);
+        }
     }
 
     #[test]
