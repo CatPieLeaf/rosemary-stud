@@ -546,6 +546,10 @@ fn deliver_mapped(event: sdl3::video::Event, from: Typed) {
             sdl3::video::invalidate_presentation_window(window, &window::sdl_windows());
             sdl3::video::window_display_changed(window, &window::sdl_windows());
             post(window, window::DID_CHANGE_SCREEN);
+            let object = object_for(window);
+            if !object.is_null() {
+                window::remember_state(object);
+            }
         }
         Event::WindowResized {
             window,

@@ -1801,7 +1801,7 @@ pub fn delegate_of(object: Id) -> Id {
 /// is written back to `FILE` as it happens, so a session that is killed
 /// rather than quit still leaves it behind. One line: `normal`, `maximized`
 /// or `fullscreen`, then the content width and height the window had when it
-/// was last neither.
+/// was last neither. A second line has the corner of the display it is on.
 mod remembered {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
@@ -1818,6 +1818,16 @@ mod remembered {
         pub mode: Mode,
         /// The normal (not maximized) size; unknown for a window never seen normal.
         pub size: Option<(i32, i32)>,
+        /// The corner of the display it was on, which tells the displays apart.
+        pub display: Option<(i32, i32)>,
+    }
+
+    /// The display the window was last on, or the primary one when that is gone.
+    pub(super) fn display(saved: Saved) -> u32 {
+        sdl3::video::displays()
+            .into_iter()
+            .find(|&d| saved.display.is_some() && sdl3::video::display_bounds(d).map(|b| (b.x, b.y)) == saved.display)
+            .unwrap_or_else(sdl3::video::primary_display)
     }
 
     /// A size that covers the display's usable width or height is the desktop's
@@ -1847,7 +1857,8 @@ mod remembered {
     }
 
     pub(super) fn parse(text: &str) -> Option<Saved> {
-        let mut words = text.split_whitespace();
+        let mut lines = text.lines();
+        let mut words = lines.next()?.split_whitespace();
         let mode = match words.next()? {
             "normal" => Mode::Normal,
             "maximized" => Mode::Maximized,
@@ -1856,7 +1867,11 @@ mod remembered {
         };
         let width = words.next().and_then(|w| w.parse().ok());
         let height = words.next().and_then(|h| h.parse().ok());
-        Some(Saved { mode, size: width.zip(height).filter(|(w, h)| *w > 0 && *h > 0) })
+        let display = lines
+            .next()
+            .and_then(|l| l.split_once(' '))
+            .and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
+        Some(Saved { mode, size: width.zip(height).filter(|(w, h)| *w > 0 && *h > 0), display })
     }
 
     /// What the file says, read once.
@@ -1874,7 +1889,7 @@ mod remembered {
 
     /// Record `mode`, and the size with it only while the window is normal:
     /// a maximized or fullscreen window goes back to the size it had before.
-    pub(super) fn record(mode: Mode, size: (i32, i32)) {
+    pub(super) fn record(mode: Mode, size: (i32, i32), display: Option<(i32, i32)>) {
         let Some(path) = path() else {
             return;
         };
@@ -1887,8 +1902,8 @@ mod remembered {
             },
             _ => current.and_then(|c| c.size),
         };
-        let next = Saved { mode, size };
-        if current.is_some_and(|c| c.mode == next.mode && c.size == next.size) {
+        let next = Saved { mode, size, display };
+        if current.is_some_and(|c| c.mode == next.mode && c.size == next.size && c.display == next.display) {
             return;
         }
         *current = Some(next);
@@ -1898,10 +1913,13 @@ mod remembered {
             Mode::Fullscreen => "fullscreen",
         };
         let temporary = path.with_extension("new");
-        let line = match size {
+        let mut line = match size {
             Some((width, height)) => format!("{word} {width} {height}\n"),
             None => format!("{word}\n"),
         };
+        if let Some((x, y)) = display {
+            line += &format!("{x} {y}\n");
+        }
         if std::fs::write(&temporary, line).is_ok() {
             let _ = std::fs::rename(&temporary, path);
         }
@@ -1919,6 +1937,8 @@ mod remembered {
         fn a_saved_line_reads_back() {
             let saved = parse("maximized 1600 900\n").unwrap();
             assert_eq!((saved.mode, saved.size), (Mode::Maximized, Some((1600, 900))));
+            assert_eq!(saved.display, None);
+            assert_eq!(parse("maximized\n-1920 0\n").map(|s| (s.size, s.display)), Some((None, Some((-1920, 0)))));
             assert!(parse("tiny 0 0").is_none());
             assert_eq!(parse("normal -5 10").unwrap().size, None);
             assert_eq!(parse("maximized\n").unwrap().size, None);
@@ -1947,7 +1967,7 @@ fn adopt_remembered(receiver: Id, style_mask: usize) -> Option<(NSSize, bool)> {
         .compare_exchange(0, receiver as usize, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
         .ok()?;
     let saved = remembered::saved()?;
-    let display = sdl3::video::primary_display();
+    let display = remembered::display(saved);
     let whole = match saved.mode {
         remembered::Mode::Normal => None,
         remembered::Mode::Maximized => sdl3::video::display_usable_bounds(display),
@@ -1993,6 +2013,24 @@ fn lock_aspect(receiver: Id, sdl: sdl3::Window) {
     sdl3::video::set_window_aspect_ratio(sdl, aspect, aspect);
     if let Some((width, _)) = sdl3::video::window_size(sdl) {
         sdl3::video::set_window_size(sdl, width, (width as f32 / aspect).round() as i32);
+    }
+}
+
+/// Centred on the display it was last on, before it is first shown. Wayland has no
+/// request for that: the compositor places a window.
+fn open_on_remembered_display(receiver: Id, sdl: sdl3::Window, (width, height): (i32, i32)) {
+    if !remembered::is(receiver) || remembered::RESTORED.load(std::sync::atomic::Ordering::Acquire) || sdl3::video::is_wayland() {
+        return;
+    }
+    let Some(saved) = remembered::saved().filter(|s| s.display.is_some()) else {
+        return;
+    };
+    let display = remembered::display(saved);
+    if display == sdl3::video::primary_display() {
+        return;
+    }
+    if let Some(on) = sdl3::video::display_usable_bounds(display) {
+        sdl3::video::set_window_position(sdl, on.x + (on.w - width).max(0) / 2, on.y + (on.h - height).max(0) / 2);
     }
 }
 
@@ -2058,7 +2096,8 @@ pub(crate) fn remember_state(receiver: Id) {
     };
     // The SDL window is the whole frame; what is kept is the content, as the
     // window is made from.
-    remembered::record(mode, (width, height - window.inset.round() as i32));
+    let display = sdl3::video::display_for_window(window.sdl).and_then(sdl3::video::display_bounds).map(|b| (b.x, b.y));
+    remembered::record(mode, (width, height - window.inset.round() as i32), display);
 }
 
 /// `ROSEMARY_WINDOW_SIZE=WIDTHxHEIGHT`, the size every window is created at.
@@ -3433,6 +3472,7 @@ fn order_front(receiver: Id, make_key: bool) {
         let (local_x, local_y) = local_position(sdl, x, y);
         sdl3::video::set_window_size(sdl, width.max(1), height.max(1));
         sdl3::video::set_window_position(sdl, local_x, local_y);
+        open_on_remembered_display(receiver, sdl, (width, height));
     }
     match make_key {
         true => sdl3::video::show_window(sdl),
