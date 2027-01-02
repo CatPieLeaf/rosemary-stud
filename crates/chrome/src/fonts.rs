@@ -148,6 +148,12 @@ fn system_faces() -> &'static [FaceInfo] {
     })
 }
 
+/// Lists the host's fonts, which otherwise whoever asks for one first waits for: each is
+/// read, and a slow disk takes minutes for them.
+pub fn list() {
+    system_faces();
+}
+
 /// A face rust-fontconfig parsed, named the way [`describe`] names one.
 fn face_from_pattern(pattern: &FcPattern, path: &str, index: usize) -> Option<FaceInfo> {
     // owned_ttf_parser cannot read WOFF, so keep to plain sfnt files.

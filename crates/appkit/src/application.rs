@@ -306,6 +306,17 @@ unsafe extern "C" fn is_active(receiver: Id, _sel: Sel) -> u8 {
 /// real Mac receives, and a program that opens its untitled document from the
 /// handler opens nothing without it.
 unsafe extern "C" fn finish_launching(receiver: Id, _sel: Sel) {
+    static FONTS: std::sync::Once = std::sync::Once::new();
+    FONTS.call_once(|| {
+        let _ = std::thread::Builder::new().name("rosemary-fonts".into()).spawn(|| {
+            #[cfg(target_os = "linux")]
+            // SAFETY: names the calling thread; a refusal leaves its priority alone.
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, darwin::pthread::BACKGROUND_NICE)
+            };
+            crate::fonts::list();
+        });
+    });
     // SAFETY: an application.
     let delegate = unsafe { (*(receiver as *const Application)).delegate };
     for name in [

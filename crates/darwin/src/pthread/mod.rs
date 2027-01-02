@@ -963,7 +963,7 @@ pub unsafe extern "C" fn yield_np() -> i32 {
 }
 
 /// Threads at or past this niceness do not hold frames up.
-pub(crate) const BACKGROUND_NICE: i32 = 10;
+pub const BACKGROUND_NICE: i32 = 10;
 
 #[static_init::dynamic]
 static PIN_PERFORMANCE_CORES: bool =
