@@ -263,6 +263,7 @@ struct Api {
     SDL_CloseGamepad: Option<unsafe extern "C" fn(Gamepad)>,
     SDL_GetGamepadNameForID: Option<unsafe extern "C" fn(JoystickId) -> *const c_char>,
     SDL_GetGamepadVendorForID: Option<unsafe extern "C" fn(JoystickId) -> u16>,
+    SDL_GetGamepadProductForID: Option<unsafe extern "C" fn(JoystickId) -> u16>,
     SDL_GetRealGamepadTypeForID: Option<unsafe extern "C" fn(JoystickId) -> c_int>,
     SDL_GetGamepadProperties: Option<unsafe extern "C" fn(Gamepad) -> PropertiesId>,
     SDL_GetBooleanProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, bool) -> bool>,
@@ -546,6 +547,7 @@ fn api() -> Option<&'static Api> {
             SDL_CloseGamepad,
             SDL_GetGamepadNameForID,
             SDL_GetGamepadVendorForID,
+            SDL_GetGamepadProductForID,
             SDL_GetRealGamepadTypeForID,
             SDL_GetGamepadProperties,
             SDL_GetBooleanProperty,
@@ -1191,11 +1193,31 @@ pub mod gamepad_button {
 /// USB vendor identifiers used when SDL's gamepad metadata is interpreted.
 pub mod usb_vendor {
     pub const MICROSOFT: u16 = 0x045e;
+    pub const VALVE: u16 = 0x28de;
 }
 
 pub mod usb_product {
     pub const XBOX_360_CONTROLLER: u16 = 0x028e;
+    pub const STEAM_VIRTUAL_GAMEPAD: u16 = 0x11ff;
     pub const XBOX_SERIES_CONTROLLER: u16 = 0x0b13;
+}
+
+/// The gamepads to use of `ids`: the one Steam draws up for a controller of its own only
+/// while there is no other, as Steam makes one for each pad it reads too.
+fn without_steams(ids: Vec<JoystickId>, steams: impl Fn(JoystickId) -> bool) -> Vec<JoystickId> {
+    let real: Vec<_> = ids.iter().copied().filter(|&id| !steams(id)).collect();
+    if real.is_empty() { ids } else { real }
+}
+
+/// Whether `id` is the gamepad Steam Input shows programs in place of a real one. SDL lists it
+/// only with `SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD` set.
+fn is_steams(id: JoystickId) -> bool {
+    let Some(api) = api() else { return false };
+    let (Some(vendor), Some(product)) = (api.SDL_GetGamepadVendorForID, api.SDL_GetGamepadProductForID) else {
+        return false;
+    };
+    // SAFETY: both accept any instance id and answer zero for an unknown one.
+    unsafe { (vendor(id), product(id)) == (usb_vendor::VALVE, usb_product::STEAM_VIRTUAL_GAMEPAD) }
 }
 
 /// The gamepad instance ids attached right now.
@@ -1218,7 +1240,7 @@ pub fn gamepads() -> Vec<JoystickId> {
         }
         let out = std::slice::from_raw_parts(ids, count as usize).to_vec();
         free(ids.cast());
-        out
+        without_steams(out, is_steams)
     }
 }
 
@@ -1841,6 +1863,14 @@ pub mod virtual_joystick {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steams_gamepad_is_used_only_without_another() {
+        let steams = |id| id == 7;
+        assert_eq!(without_steams(vec![7], steams), [7]);
+        assert_eq!(without_steams(vec![7, 3], steams), [3]);
+        assert_eq!(without_steams(vec![2, 3], steams), [2, 3]);
+    }
 
     #[test]
     fn the_absence_of_sdl_is_an_answer_rather_than_a_crash() {
